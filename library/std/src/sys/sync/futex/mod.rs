@@ -35,5 +35,9 @@ cfg_select! {
     target_os = "motor" => {
         pub use moto_rt::futex::*;
     }
+    target_os = "silica" => {
+        mod silica;
+        pub use silica::*;
+    }
     _ => {}
 }

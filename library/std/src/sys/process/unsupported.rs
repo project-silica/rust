@@ -112,7 +112,15 @@ pub fn output(_cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> 
 
 impl From<ChildPipe> for Stdio {
     fn from(pipe: ChildPipe) -> Stdio {
-        pipe.diverge()
+        #[cfg(target_os = "silica")]
+        {
+            drop(pipe);
+            Stdio::Null
+        }
+        #[cfg(not(target_os = "silica"))]
+        {
+            pipe.diverge()
+        }
     }
 }
 
@@ -328,7 +336,15 @@ pub fn read_output(
     _err: ChildPipe,
     _stderr: &mut Vec<u8>,
 ) -> io::Result<()> {
-    match out.diverge() {}
+    #[cfg(target_os = "silica")]
+    {
+        drop(out);
+        unsupported()
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        match out.diverge() {}
+    }
 }
 
 pub fn getpid() -> u32 {

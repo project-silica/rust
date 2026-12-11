@@ -7,6 +7,10 @@ cfg_select! {
         mod motor;
         pub use motor::*;
     }
+    target_os = "silica" => {
+        mod silica;
+        pub use silica::*;
+    }
     all(target_vendor = "fortanix", target_env = "sgx") => {
         mod sgx;
         pub use sgx::*;
