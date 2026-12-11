@@ -22,6 +22,10 @@ cfg_select! {
             };
         }
     }
+    target_os = "silica" => {
+        mod silica;
+        use silica as imp;
+    }
     all(target_vendor = "fortanix", target_env = "sgx") => {
         mod sgx;
         #[expect(dead_code)]

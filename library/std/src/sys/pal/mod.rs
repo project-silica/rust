@@ -24,6 +24,10 @@ cfg_select! {
         mod motor;
         pub use self::motor::*;
     }
+    target_os = "silica" => {
+        mod silica;
+        pub use self::silica::*;
+    }
     target_os = "trusty" => {
         mod trusty;
         pub use self::trusty::*;

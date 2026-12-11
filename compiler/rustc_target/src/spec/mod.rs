@@ -1541,6 +1541,7 @@ supported_targets! {
     ("riscv64gc-unknown-hermit", riscv64gc_unknown_hermit),
     ("x86_64-unknown-hermit", x86_64_unknown_hermit),
     ("x86_64-unknown-motor", x86_64_unknown_motor),
+    ("x86_64-unknown-silica", x86_64_unknown_silica),
 
     ("x86_64-unikraft-linux-musl", x86_64_unikraft_linux_musl),
 
@@ -1892,6 +1893,7 @@ crate::target_spec_enum! {
         Redox = "redox",
         Rtems = "rtems",
         Serenity = "serenity",
+        Silica = "silica",
         Solaris = "solaris",
         SolidAsp3 = "solid_asp3",
         TeeOs = "teeos",

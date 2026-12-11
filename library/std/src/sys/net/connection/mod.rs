@@ -21,6 +21,10 @@ cfg_select! {
         mod motor;
         pub use motor::*;
     }
+    target_os = "silica" => {
+        mod silica;
+        pub use silica::*;
+    }
     target_os = "xous" => {
         mod xous;
         pub use xous::*;
