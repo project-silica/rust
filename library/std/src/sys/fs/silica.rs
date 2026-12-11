@@ -1,28 +1,78 @@
 use crate::ffi::{OsStr, OsString, c_void};
 use crate::fs::TryLockError;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
+use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use crate::path::{Component, Path, PathBuf};
+use crate::sys::fd::FileDesc;
 pub use crate::sys::fs::common::{Dir, ExtraHomeDirs, ExtraMediaDirs, remove_dir_all};
 use crate::sys::helpers::run_path_with_cstr;
 use crate::sys::pal::{abi, cvt_errno, unsupported};
 use crate::sys::time::SystemTime;
+use crate::sys::{AsInner, FromInner, IntoInner};
 use crate::{env, fmt, fs, sync::Arc};
 
-pub struct File {
-    fd: i32,
-}
+#[derive(Debug)]
+pub struct File(FileDesc);
 
-impl Drop for File {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = abi::__silica_sys_close(self.fd);
-        }
+impl File {
+    fn raw_fd(&self) -> i32 {
+        self.0.as_raw_fd()
     }
 }
 
-impl fmt::Debug for File {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("File").field("fd", &self.fd).finish()
+impl AsInner<FileDesc> for File {
+    #[inline]
+    fn as_inner(&self) -> &FileDesc {
+        &self.0
+    }
+}
+
+impl IntoInner<FileDesc> for File {
+    #[inline]
+    fn into_inner(self) -> FileDesc {
+        self.0
+    }
+}
+
+impl FromInner<FileDesc> for File {
+    #[inline]
+    fn from_inner(file_desc: FileDesc) -> Self {
+        Self(file_desc)
+    }
+}
+
+impl AsFd for File {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl AsRawFd for File {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl IntoRawFd for File {
+    #[inline]
+    fn into_raw_fd(self) -> RawFd {
+        self.0.into_raw_fd()
+    }
+}
+
+impl FromRawFd for File {
+    #[inline]
+    unsafe fn from_raw_fd(raw_fd: RawFd) -> Self {
+        unsafe { Self(FileDesc::from_raw_fd(raw_fd)) }
+    }
+}
+
+impl From<OwnedFd> for File {
+    #[inline]
+    fn from(fd: OwnedFd) -> Self {
+        Self(FileDesc::from_inner(fd))
     }
 }
 
@@ -222,20 +272,20 @@ impl File {
             cvt_errno(unsafe {
                 abi::__silica_sys_openat(abi::AT_FDCWD, cpath.as_ptr(), flags, 0o666, &mut fd)
             })?;
-            Ok(File { fd })
+            Ok(unsafe { File::from_raw_fd(fd) })
         })
     }
 
     pub fn file_attr(&self) -> io::Result<FileAttr> {
         let mut st = abi::SilicaStatAbi::default();
         cvt_errno(unsafe {
-            abi::__silica_sys_stat(abi::STAT_TARGET_FD, self.fd, crate::ptr::null(), 0, &mut st)
+            abi::__silica_sys_stat(abi::STAT_TARGET_FD, self.raw_fd(), crate::ptr::null(), 0, &mut st)
         })?;
         Ok(FileAttr { stat: st })
     }
 
     pub fn fsync(&self) -> io::Result<()> {
-        cvt_errno(unsafe { abi::__silica_sys_fsync(self.fd) })
+        cvt_errno(unsafe { abi::__silica_sys_fsync(self.raw_fd()) })
     }
 
     pub fn datasync(&self) -> io::Result<()> {
@@ -263,13 +313,13 @@ impl File {
     }
 
     pub fn truncate(&self, size: u64) -> io::Result<()> {
-        cvt_errno(unsafe { abi::__silica_sys_ftruncate(self.fd, size) })
+        cvt_errno(unsafe { abi::__silica_sys_ftruncate(self.raw_fd(), size) })
     }
 
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         let mut n: isize = 0;
         cvt_errno(unsafe {
-            abi::__silica_sys_read(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len(), &mut n)
+            abi::__silica_sys_read(self.raw_fd(), buf.as_mut_ptr() as *mut c_void, buf.len(), &mut n)
         })?;
         Ok(n as usize)
     }
@@ -288,7 +338,7 @@ impl File {
         let mut n: isize = 0;
         cvt_errno(unsafe {
             abi::__silica_sys_read(
-                self.fd,
+                self.raw_fd(),
                 cursor.as_mut().as_mut_ptr() as *mut c_void,
                 cap,
                 &mut n,
@@ -303,7 +353,7 @@ impl File {
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
         let mut n: isize = 0;
         cvt_errno(unsafe {
-            abi::__silica_sys_write(self.fd, buf.as_ptr() as *const c_void, buf.len(), &mut n)
+            abi::__silica_sys_write(self.raw_fd(), buf.as_ptr() as *const c_void, buf.len(), &mut n)
         })?;
         Ok(n as usize)
     }
@@ -332,7 +382,7 @@ impl File {
             SeekFrom::Current(off) => (abi::SEEK_CUR, off),
         };
         let mut new_offset: i64 = 0;
-        cvt_errno(unsafe { abi::__silica_sys_seek(self.fd, offset, whence, &mut new_offset) })?;
+        cvt_errno(unsafe { abi::__silica_sys_seek(self.raw_fd(), offset, whence, &mut new_offset) })?;
         Ok(new_offset as u64)
     }
 
@@ -350,8 +400,8 @@ impl File {
 
     pub fn duplicate(&self) -> io::Result<File> {
         let mut newfd: i32 = -1;
-        cvt_errno(unsafe { abi::__silica_sys_dup(self.fd, abi::O_CLOEXEC, &mut newfd) })?;
-        Ok(File { fd: newfd })
+        cvt_errno(unsafe { abi::__silica_sys_dup(self.raw_fd(), abi::O_CLOEXEC, &mut newfd) })?;
+        Ok(unsafe { File::from_raw_fd(newfd) })
     }
 
     pub fn set_permissions(&self, _perm: FilePermissions) -> io::Result<()> {

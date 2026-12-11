@@ -18,7 +18,8 @@ use crate::mem::ManuallyDrop;
     target_env = "sgx",
     target_os = "hermit",
     target_os = "trusty",
-    target_os = "motor"
+    target_os = "motor",
+    target_os = "silica"
 )))]
 use crate::sys::cvt;
 #[cfg(not(target_os = "trusty"))]
@@ -139,6 +140,17 @@ impl BorrowedFd<'_> {
                     .map_err(crate::sys::map_motor_error)?;
                 Ok(unsafe { OwnedFd::from_raw_fd(fd) })
             }
+            target_os = "silica" => {
+                let mut newfd: i32 = -1;
+                crate::sys::cvt_errno(unsafe {
+                    crate::sys::abi::__silica_sys_dup(
+                        self.as_raw_fd(),
+                        crate::sys::abi::O_CLOEXEC,
+                        &mut newfd,
+                    )
+                })?;
+                Ok(unsafe { OwnedFd::from_raw_fd(newfd) })
+            }
             unix => {
                 // We want to atomically duplicate this file descriptor and set the
                 // CLOEXEC flag, and currently that's done via F_DUPFD_CLOEXEC. This
@@ -224,7 +236,7 @@ impl Drop for OwnedFd {
             // not-POSIX-compliant implementation, the consequences could be really bad since we may
             // close the wrong FD. Helpful link to an epic discussion by POSIX workgroup that led to
             // the latest POSIX wording: http://austingroupbugs.net/view.php?id=529
-            #[cfg(not(target_os = "hermit"))]
+            #[cfg(not(any(target_os = "hermit", target_os = "silica")))]
             {
                 #[cfg(unix)]
                 crate::sys::fs::debug_assert_fd_is_open(self.fd.as_inner());
@@ -233,6 +245,8 @@ impl Drop for OwnedFd {
             }
             #[cfg(target_os = "hermit")]
             let _ = hermit_abi::close(self.fd.as_inner());
+            #[cfg(target_os = "silica")]
+            let _ = crate::sys::abi::__silica_sys_close(self.fd.as_inner());
         }
     }
 }

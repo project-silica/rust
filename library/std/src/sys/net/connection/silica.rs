@@ -2,10 +2,13 @@ use super::each_addr;
 use crate::ffi::{c_char, c_void};
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
 use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, ToSocketAddrs};
+use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd};
+use crate::sys::fd::FileDesc;
 use crate::sys::helpers::run_with_cstr;
 use crate::sys::pal::{abi, cvt_errno, unsupported};
+use crate::sys::{AsInner, FromInner, IntoInner};
 use crate::time::Duration;
-use crate::{fmt, ptr, vec};
+use crate::{ptr, vec};
 
 fn to_sockaddr_in(addr: &SocketAddr) -> io::Result<abi::SockaddrIn> {
     match addr {
@@ -58,25 +61,63 @@ fn timeval_to_duration(tv: abi::Timeval) -> Option<Duration> {
     }
 }
 
-struct Socket {
-    fd: i32,
-}
+#[derive(Debug)]
+pub struct Socket(FileDesc);
 
-impl Drop for Socket {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = abi::__silica_sys_close(self.fd);
-        }
+impl AsInner<FileDesc> for Socket {
+    #[inline]
+    fn as_inner(&self) -> &FileDesc {
+        &self.0
     }
 }
 
-impl fmt::Debug for Socket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Socket").field("fd", &self.fd).finish()
+impl IntoInner<FileDesc> for Socket {
+    #[inline]
+    fn into_inner(self) -> FileDesc {
+        self.0
+    }
+}
+
+impl FromInner<FileDesc> for Socket {
+    #[inline]
+    fn from_inner(file_desc: FileDesc) -> Self {
+        Self(file_desc)
+    }
+}
+
+impl AsFd for Socket {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl AsRawFd for Socket {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl IntoRawFd for Socket {
+    #[inline]
+    fn into_raw_fd(self) -> RawFd {
+        self.0.into_raw_fd()
+    }
+}
+
+impl FromRawFd for Socket {
+    #[inline]
+    unsafe fn from_raw_fd(raw_fd: RawFd) -> Self {
+        unsafe { Self(FileDesc::from_raw_fd(raw_fd)) }
     }
 }
 
 impl Socket {
+    fn fd(&self) -> i32 {
+        self.0.as_raw_fd()
+    }
+
     fn new_tcp() -> io::Result<Socket> {
         let mut fd: i32 = -1;
         cvt_errno(unsafe {
@@ -87,13 +128,13 @@ impl Socket {
                 &mut fd,
             )
         })?;
-        Ok(Socket { fd })
+        Ok(unsafe { Socket::from_raw_fd(fd) })
     }
 
     fn duplicate(&self) -> io::Result<Socket> {
         let mut newfd: i32 = -1;
-        cvt_errno(unsafe { abi::__silica_sys_dup(self.fd, abi::O_CLOEXEC, &mut newfd) })?;
-        Ok(Socket { fd: newfd })
+        cvt_errno(unsafe { abi::__silica_sys_dup(self.fd(), abi::O_CLOEXEC, &mut newfd) })?;
+        Ok(unsafe { Socket::from_raw_fd(newfd) })
     }
 
     fn sockname(&self, of_peer: i32) -> io::Result<SocketAddr> {
@@ -101,7 +142,7 @@ impl Socket {
         let mut actual: u32 = 0;
         cvt_errno(unsafe {
             abi::__silica_sys_sockname(
-                self.fd,
+                self.fd(),
                 (&mut sa as *mut abi::SockaddrIn).cast::<c_void>(),
                 size_of::<abi::SockaddrIn>() as u32,
                 &mut actual,
@@ -114,7 +155,7 @@ impl Socket {
     fn setsockopt<T>(&self, level: i32, optname: i32, val: T) -> io::Result<()> {
         cvt_errno(unsafe {
             abi::__silica_sys_setsockopt(
-                self.fd,
+                self.fd(),
                 level,
                 optname,
                 (&val as *const T).cast::<c_void>(),
@@ -128,7 +169,7 @@ impl Socket {
         let mut len = size_of::<T>() as u32;
         cvt_errno(unsafe {
             abi::__silica_sys_getsockopt(
-                self.fd,
+                self.fd(),
                 level,
                 optname,
                 (&mut val as *mut T).cast::<c_void>(),
@@ -143,7 +184,7 @@ impl Socket {
         let mut result: i32 = 0;
         cvt_errno(unsafe {
             abi::__silica_sys_ioctl(
-                self.fd,
+                self.fd(),
                 abi::FIONBIO,
                 (&mut val as *mut i32).cast::<c_void>(),
                 &mut result,
@@ -171,14 +212,29 @@ pub struct TcpStream {
     inner: Socket,
 }
 
+impl FromInner<Socket> for TcpStream {
+    #[inline]
+    fn from_inner(socket: Socket) -> TcpStream {
+        TcpStream { inner: socket }
+    }
+}
+
 impl TcpStream {
+    pub fn socket(&self) -> &Socket {
+        &self.inner
+    }
+
+    pub fn into_socket(self) -> Socket {
+        self.inner
+    }
+
     pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
         each_addr(addr, |addr| {
             let sa = to_sockaddr_in(addr)?;
             let sock = Socket::new_tcp()?;
             cvt_errno(unsafe {
                 abi::__silica_sys_connect(
-                    sock.fd,
+                    sock.fd(),
                     (&sa as *const abi::SockaddrIn).cast::<c_void>(),
                     size_of::<abi::SockaddrIn>() as u32,
                 )
@@ -192,7 +248,7 @@ impl TcpStream {
         let sock = Socket::new_tcp()?;
         cvt_errno(unsafe {
             abi::__silica_sys_connect(
-                sock.fd,
+                sock.fd(),
                 (&sa as *const abi::SockaddrIn).cast::<c_void>(),
                 size_of::<abi::SockaddrIn>() as u32,
             )
@@ -224,7 +280,7 @@ impl TcpStream {
         let mut n: isize = 0;
         cvt_errno(unsafe {
             abi::__silica_sys_recvfrom(
-                self.inner.fd,
+                self.inner.fd(),
                 buf.as_mut_ptr().cast::<c_void>(),
                 buf.len(),
                 abi::MSG_PEEK,
@@ -240,7 +296,7 @@ impl TcpStream {
         let mut n: isize = 0;
         cvt_errno(unsafe {
             abi::__silica_sys_recvfrom(
-                self.inner.fd,
+                self.inner.fd(),
                 buf.as_mut_ptr().cast::<c_void>(),
                 buf.len(),
                 0,
@@ -257,7 +313,7 @@ impl TcpStream {
         let mut n: isize = 0;
         cvt_errno(unsafe {
             abi::__silica_sys_recvfrom(
-                self.inner.fd,
+                self.inner.fd(),
                 buf.as_mut().as_mut_ptr().cast::<c_void>(),
                 cap,
                 0,
@@ -285,7 +341,7 @@ impl TcpStream {
         let mut n: isize = 0;
         cvt_errno(unsafe {
             abi::__silica_sys_sendto(
-                self.inner.fd,
+                self.inner.fd(),
                 buf.as_ptr().cast::<c_void>(),
                 buf.len(),
                 0,
@@ -320,7 +376,7 @@ impl TcpStream {
             Shutdown::Write => abi::SHUT_WR,
             Shutdown::Both => abi::SHUT_RDWR,
         };
-        cvt_errno(unsafe { abi::__silica_sys_shutdown(self.inner.fd, how) })
+        cvt_errno(unsafe { abi::__silica_sys_shutdown(self.inner.fd(), how) })
     }
 
     pub fn duplicate(&self) -> io::Result<TcpStream> {
@@ -388,7 +444,22 @@ pub struct TcpListener {
     inner: Socket,
 }
 
+impl FromInner<Socket> for TcpListener {
+    #[inline]
+    fn from_inner(socket: Socket) -> TcpListener {
+        TcpListener { inner: socket }
+    }
+}
+
 impl TcpListener {
+    pub fn socket(&self) -> &Socket {
+        &self.inner
+    }
+
+    pub fn into_socket(self) -> Socket {
+        self.inner
+    }
+
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
         each_addr(addr, |addr| {
             let sa = to_sockaddr_in(addr)?;
@@ -396,12 +467,12 @@ impl TcpListener {
             let _ = sock.setsockopt(abi::SOL_SOCKET, abi::SO_REUSEADDR, 1i32);
             cvt_errno(unsafe {
                 abi::__silica_sys_bind(
-                    sock.fd,
+                    sock.fd(),
                     (&sa as *const abi::SockaddrIn).cast::<c_void>(),
                     size_of::<abi::SockaddrIn>() as u32,
                 )
             })?;
-            cvt_errno(unsafe { abi::__silica_sys_listen(sock.fd, 128) })?;
+            cvt_errno(unsafe { abi::__silica_sys_listen(sock.fd(), 128) })?;
             Ok(TcpListener { inner: sock })
         })
     }
@@ -416,7 +487,7 @@ impl TcpListener {
         let mut addrlen = size_of::<abi::SockaddrIn>() as u32;
         cvt_errno(unsafe {
             abi::__silica_sys_accept(
-                self.inner.fd,
+                self.inner.fd(),
                 &mut newfd,
                 (&mut sa as *mut abi::SockaddrIn).cast::<c_void>(),
                 &mut addrlen,
@@ -424,7 +495,7 @@ impl TcpListener {
             )
         })?;
         let addr = from_sockaddr_in(&sa)?;
-        Ok((TcpStream { inner: Socket { fd: newfd } }, addr))
+        Ok((TcpStream { inner: unsafe { Socket::from_raw_fd(newfd) } }, addr))
     }
 
     pub fn duplicate(&self) -> io::Result<TcpListener> {
@@ -464,119 +535,131 @@ impl TcpListener {
     }
 }
 
-pub struct UdpSocket(!);
+#[derive(Debug)]
+pub struct UdpSocket {
+    inner: Socket,
+}
+
+impl FromInner<Socket> for UdpSocket {
+    #[inline]
+    fn from_inner(socket: Socket) -> UdpSocket {
+        UdpSocket { inner: socket }
+    }
+}
 
 impl UdpSocket {
+    pub fn socket(&self) -> &Socket {
+        &self.inner
+    }
+
+    pub fn into_socket(self) -> Socket {
+        self.inner
+    }
+
     pub fn bind<A: ToSocketAddrs>(_: A) -> io::Result<UdpSocket> {
         unsupported()
     }
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.0
+        unsupported()
     }
     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-        self.0
+        unsupported()
     }
     pub fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.0
+        unsupported()
     }
     pub fn peek_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.0
+        unsupported()
     }
     pub fn send_to(&self, _: &[u8], _: &SocketAddr) -> io::Result<usize> {
-        self.0
+        unsupported()
     }
     pub fn duplicate(&self) -> io::Result<UdpSocket> {
-        self.0
+        Ok(UdpSocket { inner: self.inner.duplicate()? })
     }
     pub fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
-        self.0
+        unsupported()
     }
     pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
-        self.0
+        unsupported()
     }
     pub fn set_broadcast(&self, _: bool) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn broadcast(&self) -> io::Result<bool> {
-        self.0
+        unsupported()
     }
     pub fn set_multicast_loop_v4(&self, _: bool) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn multicast_loop_v4(&self) -> io::Result<bool> {
-        self.0
+        unsupported()
     }
     pub fn set_multicast_ttl_v4(&self, _: u32) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn multicast_ttl_v4(&self) -> io::Result<u32> {
-        self.0
+        unsupported()
     }
     pub fn set_multicast_loop_v6(&self, _: bool) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn multicast_loop_v6(&self) -> io::Result<bool> {
-        self.0
+        unsupported()
     }
     pub fn join_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn join_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn leave_multicast_v4(&self, _: &Ipv4Addr, _: &Ipv4Addr) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn leave_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn set_ttl(&self, _: u32) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn ttl(&self) -> io::Result<u32> {
-        self.0
+        unsupported()
     }
     pub fn set_hop_limit_v6(&self, _: u8) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn hop_limit_v6(&self) -> io::Result<u8> {
-        self.0
+        unsupported()
     }
     pub fn set_multicast_hop_limit_v6(&self, _: u8) -> io::Result<()> {
-        self.0
+        unsupported()
     }
     pub fn multicast_hop_limit_v6(&self) -> io::Result<u8> {
-        self.0
+        unsupported()
     }
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
-        self.0
+        self.inner.take_error()
     }
-    pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
-        self.0
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.inner.set_nonblocking(nonblocking)
     }
     pub fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
-        self.0
+        unsupported()
     }
     pub fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
-        self.0
+        unsupported()
     }
     pub fn send(&self, _: &[u8]) -> io::Result<usize> {
-        self.0
+        unsupported()
     }
     pub fn connect<A: ToSocketAddrs>(&self, _: A) -> io::Result<()> {
-        self.0
-    }
-}
-
-impl fmt::Debug for UdpSocket {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0
+        unsupported()
     }
 }
 

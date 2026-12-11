@@ -7,7 +7,7 @@ use hermit_abi as libc;
 #[cfg(target_os = "motor")]
 use moto_rt::libc;
 
-#[cfg(target_os = "motor")]
+#[cfg(any(target_os = "motor", target_os = "silica"))]
 use super::owned::OwnedFd;
 use crate::alloc::Allocator;
 #[cfg(not(target_os = "trusty"))]
@@ -16,7 +16,7 @@ use crate::io;
 use crate::macros::rustdoc_skip_body;
 #[cfg(target_os = "hermit")]
 use crate::os::hermit::io::OwnedFd;
-#[cfg(all(not(target_os = "hermit"), not(target_os = "motor")))]
+#[cfg(all(not(target_os = "hermit"), not(target_os = "motor"), not(target_os = "silica")))]
 use crate::os::raw;
 #[cfg(all(doc, not(any(target_family = "wasm", target_env = "sgx", target_os = "l4re"))))]
 use crate::os::unix::io::AsFd;
@@ -30,7 +30,7 @@ use crate::sys::{AsInner, FromInner, IntoInner};
 /// Raw file descriptors.
 #[stable(feature = "rust1", since = "1.0.0")]
 pub type RawFd = cfg_select! {
-    any(target_os = "hermit", target_os = "motor") => i32,
+    any(target_os = "hermit", target_os = "motor", target_os = "silica") => i32,
     _ => raw::c_int,
 };
 
@@ -201,7 +201,10 @@ impl IntoRawFd for fs::File {
 impl AsRawFd for io::Stdin {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
-        libc::STDIN_FILENO
+        #[cfg(target_os = "silica")]
+        { 0 }
+        #[cfg(not(target_os = "silica"))]
+        { libc::STDIN_FILENO }
     }
 }
 
@@ -209,7 +212,10 @@ impl AsRawFd for io::Stdin {
 impl AsRawFd for io::Stdout {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
-        libc::STDOUT_FILENO
+        #[cfg(target_os = "silica")]
+        { 1 }
+        #[cfg(not(target_os = "silica"))]
+        { libc::STDOUT_FILENO }
     }
 }
 
@@ -217,7 +223,10 @@ impl AsRawFd for io::Stdout {
 impl AsRawFd for io::Stderr {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
-        libc::STDERR_FILENO
+        #[cfg(target_os = "silica")]
+        { 2 }
+        #[cfg(not(target_os = "silica"))]
+        { libc::STDERR_FILENO }
     }
 }
 
@@ -226,7 +235,10 @@ impl AsRawFd for io::Stderr {
 impl<'a> AsRawFd for io::StdinLock<'a> {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
-        libc::STDIN_FILENO
+        #[cfg(target_os = "silica")]
+        { 0 }
+        #[cfg(not(target_os = "silica"))]
+        { libc::STDIN_FILENO }
     }
 }
 
@@ -234,7 +246,10 @@ impl<'a> AsRawFd for io::StdinLock<'a> {
 impl<'a> AsRawFd for io::StdoutLock<'a> {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
-        libc::STDOUT_FILENO
+        #[cfg(target_os = "silica")]
+        { 1 }
+        #[cfg(not(target_os = "silica"))]
+        { libc::STDOUT_FILENO }
     }
 }
 
@@ -242,7 +257,10 @@ impl<'a> AsRawFd for io::StdoutLock<'a> {
 impl<'a> AsRawFd for io::StderrLock<'a> {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
-        libc::STDERR_FILENO
+        #[cfg(target_os = "silica")]
+        { 2 }
+        #[cfg(not(target_os = "silica"))]
+        { libc::STDERR_FILENO }
     }
 }
 
