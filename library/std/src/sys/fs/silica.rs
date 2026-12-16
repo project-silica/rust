@@ -143,13 +143,23 @@ impl FileAttr {
         self.stat.size
     }
 
+    pub fn ino(&self) -> u64 {
+        self.stat.id
+    }
+
+    pub fn modified_ns(&self) -> u64 {
+        self.stat.modified_ns
+    }
+
     pub fn perm(&self) -> FilePermissions {
-        // Capability authority governs writability on Silica, not POSIX mode bits.
-        FilePermissions { readonly: false }
+        FilePermissions { readonly: self.stat.readonly != 0 }
     }
 
     pub fn file_type(&self) -> FileType {
-        FileType { is_dir: self.stat.is_dir != 0, is_file: self.stat.is_file != 0 }
+        FileType {
+            is_dir: self.stat.kind == abi::STAT_KIND_DIR,
+            is_file: self.stat.kind == abi::STAT_KIND_REG,
+        }
     }
 
     pub fn modified(&self) -> io::Result<SystemTime> {
@@ -324,13 +334,61 @@ impl File {
         Ok(n as usize)
     }
 
+    pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        let off = i64::try_from(offset)
+            .map_err(|_| io::Error::from_raw_os_error(abi::EINVAL))?;
+        let mut n: isize = 0;
+        cvt_errno(unsafe {
+            abi::__silica_sys_pread(
+                self.raw_fd(),
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+                off,
+                &mut n,
+            )
+        })?;
+        Ok(n as usize)
+    }
+
+    pub fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
+        let off = i64::try_from(offset)
+            .map_err(|_| io::Error::from_raw_os_error(abi::EINVAL))?;
+        let mut n: isize = 0;
+        cvt_errno(unsafe {
+            abi::__silica_sys_pwrite(
+                self.raw_fd(),
+                buf.as_ptr() as *const c_void,
+                buf.len(),
+                off,
+                &mut n,
+            )
+        })?;
+        Ok(n as usize)
+    }
+
     pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        let buf = bufs.iter_mut().find(|b| !b.is_empty()).map_or(&mut [][..], |b| &mut **b);
-        self.read(buf)
+        let mut total = 0usize;
+        for slice in bufs.iter_mut() {
+            if slice.is_empty() {
+                continue;
+            }
+            match self.read(&mut **slice) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if n < slice.len() {
+                        break;
+                    }
+                }
+                Err(_) if total > 0 => return Ok(total),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(total)
     }
 
     pub fn is_read_vectored(&self) -> bool {
-        false
+        true
     }
 
     pub fn read_buf(&self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
@@ -359,12 +417,28 @@ impl File {
     }
 
     pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        let buf = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b);
-        self.write(buf)
+        let mut total = 0usize;
+        for slice in bufs.iter() {
+            if slice.is_empty() {
+                continue;
+            }
+            match self.write(&**slice) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if n < slice.len() {
+                        break;
+                    }
+                }
+                Err(_) if total > 0 => return Ok(total),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(total)
     }
 
     pub fn is_write_vectored(&self) -> bool {
-        false
+        true
     }
 
     pub fn flush(&self) -> io::Result<()> {
@@ -400,7 +474,9 @@ impl File {
 
     pub fn duplicate(&self) -> io::Result<File> {
         let mut newfd: i32 = -1;
-        cvt_errno(unsafe { abi::__silica_sys_dup(self.raw_fd(), abi::O_CLOEXEC, &mut newfd) })?;
+        cvt_errno(unsafe {
+            abi::__silica_sys_fcntl(self.raw_fd(), abi::F_DUPFD_CLOEXEC, 3, &mut newfd)
+        })?;
         Ok(unsafe { File::from_raw_fd(newfd) })
     }
 

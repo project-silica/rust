@@ -110,6 +110,15 @@ pub const SEEK_END: i32 = 2;
 pub const STAT_TARGET_PATH: i32 = 1;
 pub const STAT_TARGET_FD: i32 = 2;
 
+pub const STAT_KIND_CHR: i32 = 0;
+pub const STAT_KIND_REG: i32 = 1;
+pub const STAT_KIND_DIR: i32 = 2;
+pub const STAT_KIND_FIFO: i32 = 3;
+pub const STAT_KIND_SOCK: i32 = 4;
+
+pub const F_DUPFD: i32 = 0;
+pub const F_DUPFD_CLOEXEC: i32 = 1030;
+
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
 
@@ -150,8 +159,8 @@ pub struct SilicaStatAbi {
     pub id: u64,
     pub size: u64,
     pub modified_ns: u64,
-    pub is_dir: i32,
-    pub is_file: i32,
+    pub kind: i32,
+    pub readonly: i32,
 }
 
 #[repr(C)]
@@ -198,6 +207,9 @@ pub struct DirentHeader {
 /// Matches `mlibc` `typedef struct __mlibc_thread_data *pthread_t`.
 pub type pthread_t = *mut c_void;
 
+/// Matches `mlibc` `typedef __mlibc_uintptr pthread_key_t`.
+pub type pthread_key_t = usize;
+
 /// Matches `mlibc` `typedef struct { void *__heap_ptr; } pthread_attr_t`.
 #[repr(C)]
 pub struct pthread_attr_t {
@@ -237,11 +249,20 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn pthread_join(thread: pthread_t, retval: *mut *mut c_void) -> c_int;
     pub fn pthread_detach(thread: pthread_t) -> c_int;
+    pub fn pthread_key_create(
+        key: *mut pthread_key_t,
+        destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> c_int;
+    pub fn pthread_key_delete(key: pthread_key_t) -> c_int;
+    pub fn pthread_getspecific(key: pthread_key_t) -> *mut c_void;
+    pub fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
 
     // Core Silica sysdeps
     pub fn __silica_sys_yield();
     pub fn __silica_sys_getpid() -> i32;
     pub fn __silica_sys_gettid() -> i32;
+    pub fn __silica_sys_thread_setname(tid: i32, name: *const c_char) -> i32;
+    pub fn __silica_sys_thread_getname(tid: i32, buf: *mut c_char, len: usize) -> i32;
     pub fn __silica_sys_clock_get(clock: i32, secs: *mut i64, nanos: *mut i64) -> i32;
     pub fn __silica_sys_sleep(secs: i64, nanos: i64) -> i32;
     pub fn __silica_sys_getentropy(buf: *mut c_void, len: usize) -> i32;
@@ -297,6 +318,7 @@ unsafe extern "C" {
         bytes_read: *mut usize,
     ) -> i32;
     pub fn __silica_sys_dup(fd: i32, flags: i32, newfd: *mut i32) -> i32;
+    pub fn __silica_sys_fcntl(fd: i32, cmd: i32, arg: i64, result: *mut i32) -> i32;
     pub fn __silica_sys_fsync(fd: i32) -> i32;
     pub fn __silica_sys_ftruncate(fd: i32, size: u64) -> i32;
     pub fn __silica_sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> i32;

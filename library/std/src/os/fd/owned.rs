@@ -141,11 +141,13 @@ impl BorrowedFd<'_> {
                 Ok(unsafe { OwnedFd::from_raw_fd(fd) })
             }
             target_os = "silica" => {
+                // Avoid allocating file descriptors below 3 (stdin/stdout/stderr).
                 let mut newfd: i32 = -1;
                 crate::sys::cvt_errno(unsafe {
-                    crate::sys::abi::__silica_sys_dup(
+                    crate::sys::abi::__silica_sys_fcntl(
                         self.as_raw_fd(),
-                        crate::sys::abi::O_CLOEXEC,
+                        crate::sys::abi::F_DUPFD_CLOEXEC,
+                        3,
                         &mut newfd,
                     )
                 })?;

@@ -348,5 +348,12 @@ pub fn read_output(
 }
 
 pub fn getpid() -> u32 {
-    panic!("no pids on this platform")
+    #[cfg(target_os = "silica")]
+    {
+        unsafe { crate::sys::pal::abi::__silica_sys_getpid() as u32 }
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        panic!("no pids on this platform")
+    }
 }
