@@ -13,11 +13,9 @@ cfg_select! {
     target_os = "silica" => {
         mod silica;
         pub use silica::{
-            DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, current_os_id, sleep, yield_now,
+            DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, current_os_id, set_name, sleep,
+            yield_now,
         };
-        #[expect(dead_code)]
-        mod unsupported;
-        pub use unsupported::set_name;
     }
     all(target_vendor = "fortanix", target_env = "sgx") => {
         mod sgx;

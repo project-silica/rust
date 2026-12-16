@@ -4,7 +4,7 @@ use crate::spec::{
 
 pub(crate) fn target() -> Target {
     Target {
-        llvm_target: "x86_64-unknown-none-elf".into(),
+        llvm_target: "x86_64-unknown-silica".into(),
         metadata: TargetMetadata {
             description: Some("x86_64 Silica".into()),
             tier: Some(3),
@@ -18,10 +18,10 @@ pub(crate) fn target() -> Target {
             "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128".into(),
         options: TargetOptions {
             cpu: "x86-64-v3".into(),
-            features: "+ermsb".into(),
+            features: "+ermsb,+cmpxchg16b".into(),
             code_model: Some(CodeModel::Small),
             plt_by_default: false,
-            max_atomic_width: Some(64),
+            max_atomic_width: Some(128),
             ..base::silica::opts()
         },
     }

@@ -1,4 +1,4 @@
-use crate::ffi::c_void;
+use crate::ffi::{CStr, c_void};
 use crate::num::NonZero;
 use crate::sys::pal::abi;
 use crate::thread::ThreadInit;
@@ -86,6 +86,12 @@ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
 pub fn current_os_id() -> Option<u64> {
     let tid = unsafe { abi::__silica_sys_gettid() };
     u64::try_from(tid).ok()
+}
+
+pub fn set_name(name: &CStr) {
+    unsafe {
+        let _ = abi::__silica_sys_thread_setname(0, name.as_ptr());
+    }
 }
 
 #[inline]

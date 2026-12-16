@@ -12,7 +12,7 @@ pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>)
     let (has_timeout, secs, nanos) = match timeout {
         Some(dur) => match i64::try_from(dur.as_secs()) {
             Ok(s) => (1, s, dur.subsec_nanos() as i64),
-            Err(_) => (0, 0, 0),
+            Err(_) => (1, i64::MAX, 999_999_999),
         },
         None => (0, 0, 0),
     };

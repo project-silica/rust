@@ -134,7 +134,7 @@ pub(crate) mod guard {
                 use crate::rt::thread_cleanup;
             }
         }
-        any(target_os = "hermit", target_os = "xous", target_os = "silica") => {
+        any(target_os = "hermit", target_os = "xous") => {
             // `std` is the only runtime, so it just calls the destructor functions
             // itself when the time comes.
             pub(crate) fn enable() {}
@@ -204,6 +204,17 @@ pub(crate) mod key {
             pub(crate) use xous::destroy_tls;
             pub(super) use xous::{Key, get, set};
             use xous::{create, destroy};
+        }
+        target_os = "silica" => {
+            mod racy;
+            mod silica;
+            #[cfg(test)]
+            mod tests;
+            pub(super) use racy::LazyKey;
+            #[cfg(any(not(target_thread_local), test))]
+            pub(super) use silica::get;
+            pub(super) use silica::{Key, set};
+            use silica::{create, destroy};
         }
         target_os = "motor" => {
             mod racy;

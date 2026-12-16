@@ -523,12 +523,18 @@ impl<'a> Linker for GccLinker<'a> {
                 if !self.is_ld && self.is_gnu && !self.sess.target.is_like_windows {
                     self.cc_arg("-no-pie");
                 }
+                if self.is_ld && self.sess.target.os == Os::Silica {
+                    self.link_args(&["--dynamic-linker=ld-silica.so", "-Bdynamic", "-lc", "-l:ld-silica.so"]);
+                }
             }
             LinkOutputKind::DynamicPicExe => {
                 // noop on windows w/ gcc & ld, error w/ lld
                 if !self.sess.target.is_like_windows {
                     // `-pie` works for both gcc wrapper and ld.
                     self.link_or_cc_arg("-pie");
+                }
+                if self.is_ld && self.sess.target.os == Os::Silica {
+                    self.link_args(&["--dynamic-linker=ld-silica.so", "-Bdynamic", "-lc", "-l:ld-silica.so"]);
                 }
             }
             LinkOutputKind::StaticNoPicExe => {
@@ -537,6 +543,9 @@ impl<'a> Linker for GccLinker<'a> {
                 // noop on windows w/ gcc, warning w/ clang
                 if !self.is_ld && self.is_gnu && !self.sess.target.is_like_windows {
                     self.cc_arg("-no-pie");
+                }
+                if self.is_ld && self.sess.target.os == Os::Silica {
+                    self.link_args(&["-Bstatic", "-lc"]);
                 }
             }
             LinkOutputKind::StaticPicExe => {
@@ -551,9 +560,17 @@ impl<'a> Linker for GccLinker<'a> {
                     // which is otherwise implicitly injected by ld (but not lld).
                     // The latter doesn't change anything, only ensures that everything is pic.
                     self.link_args(&["-static", "-pie", "--no-dynamic-linker", "-z", "text"]);
+                    if self.sess.target.os == Os::Silica {
+                        self.link_args(&["-Bstatic", "-lc"]);
+                    }
                 }
             }
-            LinkOutputKind::DynamicDylib => self.build_dylib(crate_type, out_filename),
+            LinkOutputKind::DynamicDylib => {
+                self.build_dylib(crate_type, out_filename);
+                if self.is_ld && self.sess.target.os == Os::Silica {
+                    self.link_args(&["-Bdynamic", "-lc", "-l:ld-silica.so"]);
+                }
+            }
             LinkOutputKind::StaticDylib => {
                 self.link_or_cc_arg("-static");
                 self.build_dylib(crate_type, out_filename);
