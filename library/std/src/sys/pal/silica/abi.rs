@@ -122,8 +122,11 @@ pub const F_DUPFD_CLOEXEC: i32 = 1030;
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
 
+pub const AF_UNSPEC: i32 = 0;
 pub const AF_INET: i32 = 2;
+pub const AF_INET6: i32 = 10;
 pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_NONBLOCK: i32 = 0o4000;
 pub const SOCK_CLOEXEC: i32 = 0o2000000;
 
@@ -136,8 +139,15 @@ pub const SO_RCVTIMEO: i32 = 20;
 pub const SO_SNDTIMEO: i32 = 21;
 pub const IPPROTO_IP: i32 = 0;
 pub const IPPROTO_TCP: i32 = 6;
+pub const IPPROTO_UDP: i32 = 17;
+pub const IPPROTO_IPV6: i32 = 41;
 pub const IP_TTL: i32 = 2;
+pub const IPV6_UNICAST_HOPS: i32 = 16;
+pub const IPV6_V6ONLY: i32 = 26;
 pub const TCP_NODELAY: i32 = 1;
+pub const TCP_KEEPIDLE: i32 = 4;
+pub const TCP_KEEPINTVL: i32 = 5;
+pub const TCP_KEEPCNT: i32 = 6;
 
 pub const SHUT_RD: i32 = 0;
 pub const SHUT_WR: i32 = 1;
@@ -178,6 +188,36 @@ pub struct SockaddrIn {
     pub sin_port: u16,
     pub sin_addr: u32,
     pub sin_zero: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SockaddrIn6 {
+    pub sin6_family: u16,
+    pub sin6_port: u16,
+    pub sin6_flowinfo: u32,
+    pub sin6_addr: [u8; 16],
+    pub sin6_scope_id: u32,
+}
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct SockaddrStorage {
+    pub raw: [u8; 32],
+}
+
+impl Default for SockaddrStorage {
+    fn default() -> Self {
+        Self { raw: [0; 32] }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SilicaDnsAddrAbi {
+    pub v6: u8,
+    pub _pad: [u8; 7],
+    pub addr: [u8; 16],
 }
 
 #[repr(C)]
@@ -395,6 +435,13 @@ unsafe extern "C" {
     pub fn __silica_sys_dns_lookup(
         hostname: *const c_char,
         addrs_be: *mut u32,
+        max_addrs: usize,
+        out_count: *mut usize,
+    ) -> i32;
+    pub fn __silica_sys_dns_lookup_v2(
+        hostname: *const c_char,
+        family: i32,
+        out_addrs: *mut SilicaDnsAddrAbi,
         max_addrs: usize,
         out_count: *mut usize,
     ) -> i32;
