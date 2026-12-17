@@ -143,6 +143,10 @@ impl FileAttr {
         self.stat.size
     }
 
+    pub fn volume(&self) -> u64 {
+        self.stat.volume
+    }
+
     pub fn ino(&self) -> u64 {
         self.stat.id
     }
@@ -157,8 +161,8 @@ impl FileAttr {
 
     pub fn file_type(&self) -> FileType {
         FileType {
-            is_dir: self.stat.kind == abi::STAT_KIND_DIR,
-            is_file: self.stat.kind == abi::STAT_KIND_REG,
+            is_dir: self.stat.kind & abi::S_IFMT == abi::S_IFDIR,
+            is_file: self.stat.kind & abi::S_IFMT == abi::S_IFREG,
         }
     }
 
@@ -302,24 +306,35 @@ impl File {
         self.fsync()
     }
 
+    fn flock(&self, operation: i32) -> io::Result<()> {
+        cvt_errno(unsafe { abi::__silica_sys_flock(self.raw_fd(), operation) })
+    }
+
+    fn try_flock(&self, operation: i32) -> Result<(), TryLockError> {
+        self.flock(operation | abi::LOCK_NB).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock => TryLockError::WouldBlock,
+            _ => TryLockError::Error(e),
+        })
+    }
+
     pub fn lock(&self) -> io::Result<()> {
-        unsupported()
+        self.flock(abi::LOCK_EX)
     }
 
     pub fn lock_shared(&self) -> io::Result<()> {
-        unsupported()
+        self.flock(abi::LOCK_SH)
     }
 
     pub fn try_lock(&self) -> Result<(), TryLockError> {
-        Err(TryLockError::Error(crate::sys::pal::unsupported_err()))
+        self.try_flock(abi::LOCK_EX)
     }
 
     pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
-        Err(TryLockError::Error(crate::sys::pal::unsupported_err()))
+        self.try_flock(abi::LOCK_SH)
     }
 
     pub fn unlock(&self) -> io::Result<()> {
-        unsupported()
+        self.flock(abi::LOCK_UN)
     }
 
     pub fn truncate(&self, size: u64) -> io::Result<()> {
@@ -615,7 +630,7 @@ pub fn unlink(p: &Path) -> io::Result<()> {
     })
 }
 
-pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
+fn rename_to(old: &Path, new: &Path, replace: bool) -> io::Result<()> {
     run_path_with_cstr(old, &|cold| {
         run_path_with_cstr(new, &|cnew| {
             cvt_errno(unsafe {
@@ -624,17 +639,19 @@ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
                     cold.as_ptr(),
                     abi::AT_FDCWD,
                     cnew.as_ptr(),
+                    replace as i32,
                 )
             })
         })
     })
 }
 
+pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
+    rename_to(old, new, true)
+}
+
 pub fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
-    if stat(new).is_ok() {
-        return Err(io::Error::from_raw_os_error(abi::EEXIST));
-    }
-    rename(old, new)
+    rename_to(old, new, false)
 }
 
 pub fn set_perm(_p: &Path, _perm: FilePermissions) -> io::Result<()> {

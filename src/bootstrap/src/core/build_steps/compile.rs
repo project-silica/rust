@@ -2791,13 +2791,13 @@ pub fn run_cargo(
             // `std-<hash>.dll.lib` on Windows. The aforementioned methods only
             // split the file name by the last extension (`.lib`) while we need
             // to split by all extensions (`.dll.lib`).
-            let expected_len = t!(filename.metadata()).len();
+            let uplifted = filename.to_path_buf();
             let filename = filename.file_name().unwrap().to_str().unwrap();
             let mut parts = filename.splitn(2, '.');
             let file_stem = parts.next().unwrap().to_owned();
             let extension = parts.next().unwrap().to_owned();
 
-            toplevel.push((file_stem, extension, expected_len, is_proc_macro));
+            toplevel.push((file_stem, extension, uplifted, is_proc_macro));
         }
     });
 
@@ -2810,8 +2810,11 @@ pub fn run_cargo(
     }
 
     // Ok now we need to actually find all the files listed in `toplevel`. We've
-    // got a list of prefix/extensions and we basically just need to find the
-    // most recent file in the `build` folder corresponding to each one.
+    // got a list of prefix/extensions and we need to find the file in the
+    // `build` folder that each one was made from. Builds with other flags leave
+    // files of the same name and often the same length there, and Cargo does not
+    // rewrite one that is still fresh, so the newest may be another build's:
+    // only the contents tell them apart.
     //
     // Cargo's build folder is structured as `build/<pkg>/<hash>/out/<artifacts>` so
     // we need to traverse multiple directory layers to get to actual files.
@@ -2825,15 +2828,23 @@ pub fn run_cargo(
         .flat_map(|e| read_dir(&e.path()))
         .map(|e| (e.path(), e.file_name().into_string().unwrap(), t!(e.metadata())))
         .collect::<Vec<_>>();
-    for (prefix, extension, expected_len, is_proc_macro) in toplevel {
-        let candidates = contents.iter().filter(|&(_, filename, meta)| {
-            meta.len() == expected_len
-                && filename
-                    .strip_prefix(&prefix[..])
-                    .map(|s| s.starts_with('-') && s.ends_with(&extension[..]))
-                    .unwrap_or(false)
-        });
-        let max = candidates.max_by_key(|&(_, _, metadata)| {
+    for (prefix, extension, uplifted, is_proc_macro) in toplevel {
+        let expected_len = t!(uplifted.metadata()).len();
+        let mut candidates = contents
+            .iter()
+            .filter(|&(_, filename, meta)| {
+                meta.len() == expected_len
+                    && filename
+                        .strip_prefix(&prefix[..])
+                        .map(|s| s.starts_with('-') && s.ends_with(&extension[..]))
+                        .unwrap_or(false)
+            })
+            .collect::<Vec<_>>();
+        if candidates.len() > 1 {
+            let expected = t!(fs::read(&uplifted));
+            candidates.retain(|(path, _, _)| t!(fs::read(path)) == expected);
+        }
+        let max = candidates.into_iter().max_by_key(|&(_, _, metadata)| {
             metadata.modified().expect("mtime should be available on all relevant OSes")
         });
         let path_to_add = match max {
