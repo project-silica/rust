@@ -25,7 +25,6 @@ fn to_sockaddr(addr: &SocketAddr) -> (abi::SockaddrStorage, u32) {
                 sin_family: abi::AF_INET as u16,
                 sin_port: v4.port().to_be(),
                 sin_addr: u32::from_ne_bytes(v4.ip().octets()),
-                sin_zero: [0; 8],
             };
             unsafe {
                 ptr::copy_nonoverlapping(
@@ -327,7 +326,7 @@ impl TcpStream {
             return Err(io::Error::from_raw_os_error(rc));
         }
         let timeout_ns = i64::try_from(timeout.as_nanos()).unwrap_or(i64::MAX);
-        let mut pfd = abi::SilicaPollFdAbi { fd: sock.fd(), events: abi::POLLOUT, revents: 0 };
+        let mut pfd = abi::SilicaPollfdAbi { fd: sock.fd(), events: abi::POLLOUT, revents: 0 };
         let mut ready: i32 = 0;
         cvt_errno(unsafe { abi::__silica_sys_poll(&mut pfd, 1, timeout_ns, &mut ready) })?;
         if ready == 0 {

@@ -38,6 +38,14 @@ pub mod fs {
     /// Silica-specific extensions to [`std::fs::Metadata`].
     #[stable(feature = "rust1", since = "1.0.0")]
     pub trait MetadataExt {
+        /// Returns which volume this file or directory is on: a number no
+        /// other volume has while this one is in use. With [`ino`] it says
+        /// which file this is, whatever name it was reached by.
+        ///
+        /// [`ino`]: MetadataExt::ino
+        #[stable(feature = "rust1", since = "1.0.0")]
+        fn volume(&self) -> u64;
+
         /// Returns the Silica object identifier for this file or directory.
         #[stable(feature = "rust1", since = "1.0.0")]
         fn ino(&self) -> u64;
@@ -49,6 +57,10 @@ pub mod fs {
 
     #[stable(feature = "rust1", since = "1.0.0")]
     impl MetadataExt for Metadata {
+        fn volume(&self) -> u64 {
+            self.as_inner().volume()
+        }
+
         fn ino(&self) -> u64 {
             self.as_inner().ino()
         }
