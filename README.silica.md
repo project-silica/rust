@@ -1,7 +1,7 @@
-# Rust for Silica (`x86_64-projectsilica-silica`, `aarch64-projectsilica-silica`)
+# Rust for Silica (`amd64-projectsilica-silica`, `aarch64-projectsilica-silica`)
 
 This repository is Silica's fork of upstream `rust-lang/rust` adding the first-class
-`x86_64-projectsilica-silica` and `aarch64-projectsilica-silica` targets and native `std` platform
+`amd64-projectsilica-silica` and `aarch64-projectsilica-silica` targets and native `std` platform
 abstraction layer (PAL).
 
 RV64GC uses `riscv64-projectsilica-silica` and the LP64D ABI. Its target metadata advertises only `core` until the runtime and sysroot are qualified.
@@ -10,12 +10,12 @@ RV64GC uses `riscv64-projectsilica-silica` and the LP64D ABI. Its target metadat
 
 - **First-class target specifications (`Triple::Silica`):**
   - [compiler/rustc_target/src/spec/base/silica.rs](compiler/rustc_target/src/spec/base/silica.rs)
-  - [compiler/rustc_target/src/spec/targets/x86_64_projectsilica_silica.rs](compiler/rustc_target/src/spec/targets/x86_64_projectsilica_silica.rs)
+  - [compiler/rustc_target/src/spec/targets/amd64_projectsilica_silica.rs](compiler/rustc_target/src/spec/targets/amd64_projectsilica_silica.rs)
   - [compiler/rustc_target/src/spec/targets/aarch64_projectsilica_silica.rs](compiler/rustc_target/src/spec/targets/aarch64_projectsilica_silica.rs)
-  - Genuine `llvm_target = "x86_64-projectsilica-silica"` / `"aarch64-projectsilica-silica"` via `project-silica/llvm-project` (zero `none-elf` or `hermit` masquerades).
+  - Genuine `llvm_target = "amd64-projectsilica-silica"` / `"aarch64-projectsilica-silica"` via `project-silica/llvm-project` (zero `none-elf` or `hermit` masquerades).
   - PIE + ASLR by default: Static PIE (`+crt-static`, `rcrt1.o`, `ET_DYN`, `-static -pie --no-dynamic-linker`) and Dynamic PIE (`-crt-static`, `Scrt1.o`, `--dynamic-linker=ld-silica.so`).
   - Real DWARF stack unwinding (`PanicStrategy::Unwind` over `libunwind.{a,so}`).
-  - 128-bit atomics (`max_atomic_width = Some(128)`, `+cmpxchg16b` on x86_64, LSE/outline-atomics on aarch64).
+  - 128-bit atomics (`max_atomic_width = Some(128)`, `+cmpxchg16b` on AMD64, LSE/outline-atomics on aarch64).
   - `target_os = "silica"`, empty `target_family` (not `unix`), `std::os::silica` (`ffi`, `fs`, `cap`, `prelude`).
 - **Native `std` PAL (`library/std/src/sys/*/silica.rs`):**
   - Links directly against `project-silica/mlibc`'s `libc.{a,so}` and `ld-silica.so` (zero dummy archives).
@@ -29,7 +29,7 @@ LLVM build. Set `omit-git-hash = false` in the rust section to retain
 the source revision. Run the target tests on the bootstrap host.
 
 ```sh
-./x.py --config bootstrap.toml test --stage 1 --target x86_64-unknown-linux-gnu compiler/rustc_target
+./x.py --config bootstrap.toml test --stage 1 compiler/rustc_target
 ```
 
 For a stage 1 compiler, use the same configuration with

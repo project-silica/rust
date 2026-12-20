@@ -24,6 +24,6 @@ jobs:
           export RUSTC_BOOTSTRAP=1
           export RUSTFLAGS='--cfg bootstrap --check-cfg=cfg(bootstrap)'
           cargo +"$version-$date" test --locked -p rustc_target | tee "$RUNNER_TEMP/targets"
-          for arch in x86_64 aarch64 riscv64; do
+          for arch in amd64 aarch64 riscv64; do
             grep -Fx "test spec::tests::${arch}_projectsilica_silica ... ok" "$RUNNER_TEMP/targets"
           done

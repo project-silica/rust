@@ -42,7 +42,7 @@ const STAGE0_MISSING_TARGETS: &[&str] = &[
     "armv7-vega-linux-gnueabihf",
     "aarch64-projectsilica-silica",
     "riscv64-projectsilica-silica",
-    "x86_64-projectsilica-silica",
+    "amd64-projectsilica-silica",
     "x86_64-vega-linux-gnu",
 ];
 
