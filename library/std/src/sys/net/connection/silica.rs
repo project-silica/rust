@@ -1,7 +1,9 @@
 use super::each_addr;
 use crate::ffi::{c_char, c_void};
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
-use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs};
+use crate::net::{
+    Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs,
+};
 use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd};
 use crate::sys::fd::FileDesc;
 use crate::sys::helpers::run_with_cstr;
@@ -66,7 +68,12 @@ fn from_sockaddr(storage: &abi::SockaddrStorage) -> io::Result<SocketAddr> {
         let sa = unsafe { (storage.raw.as_ptr().cast::<abi::SockaddrIn6>()).read_unaligned() };
         let ip = Ipv6Addr::from(sa.sin6_addr);
         let port = u16::from_be(sa.sin6_port);
-        Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, u32::from_be(sa.sin6_flowinfo), sa.sin6_scope_id)))
+        Ok(SocketAddr::V6(SocketAddrV6::new(
+            ip,
+            port,
+            u32::from_be(sa.sin6_flowinfo),
+            sa.sin6_scope_id,
+        )))
     } else {
         Err(io::Error::from_raw_os_error(abi::EAFNOSUPPORT))
     }
@@ -161,7 +168,9 @@ impl Socket {
 
     fn new_socket(family: i32, ty: i32, proto: i32) -> io::Result<Socket> {
         let mut fd: i32 = -1;
-        cvt_errno(unsafe { abi::__silica_sys_socket(family, ty | abi::SOCK_CLOEXEC, proto, &mut fd) })?;
+        cvt_errno(unsafe {
+            abi::__silica_sys_socket(family, ty | abi::SOCK_CLOEXEC, proto, &mut fd)
+        })?;
         Ok(unsafe { Socket::from_raw_fd(fd) })
     }
 
@@ -312,12 +321,17 @@ impl TcpStream {
 
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
         if timeout.is_zero() {
-            return Err(io::const_error!(io::ErrorKind::InvalidInput, "cannot set a 0 duration timeout"));
+            return Err(io::const_error!(
+                io::ErrorKind::InvalidInput,
+                "cannot set a 0 duration timeout"
+            ));
         }
         let (sa, sa_len) = to_sockaddr(addr);
         let sock = Socket::new_tcp(addr_family(addr))?;
         sock.set_nonblocking(true)?;
-        let rc = unsafe { abi::__silica_sys_connect(sock.fd(), sa.raw.as_ptr().cast::<c_void>(), sa_len) };
+        let rc = unsafe {
+            abi::__silica_sys_connect(sock.fd(), sa.raw.as_ptr().cast::<c_void>(), sa_len)
+        };
         if rc == 0 {
             sock.set_nonblocking(false)?;
             return Ok(TcpStream { inner: sock });
@@ -854,10 +868,14 @@ impl Iterator for LookupHost {
 
 pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return Ok(LookupHost { iter: vec![SocketAddr::V4(SocketAddrV4::new(ip, port))].into_iter() });
+        return Ok(LookupHost {
+            iter: vec![SocketAddr::V4(SocketAddrV4::new(ip, port))].into_iter(),
+        });
     }
     if let Ok(ip) = host.parse::<Ipv6Addr>() {
-        return Ok(LookupHost { iter: vec![SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0))].into_iter() });
+        return Ok(LookupHost {
+            iter: vec![SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0))].into_iter(),
+        });
     }
     run_with_cstr(host.as_bytes(), &|chost| {
         let mut addrs = [abi::SilicaDnsAddrAbi::default(); 16];
@@ -888,7 +906,10 @@ pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
                 if a.v6 != 0 {
                     SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(a.addr), port, 0, 0))
                 } else {
-                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(a.addr[0], a.addr[1], a.addr[2], a.addr[3]), port))
+                    SocketAddr::V4(SocketAddrV4::new(
+                        Ipv4Addr::new(a.addr[0], a.addr[1], a.addr[2], a.addr[3]),
+                        port,
+                    ))
                 }
             })
             .collect();

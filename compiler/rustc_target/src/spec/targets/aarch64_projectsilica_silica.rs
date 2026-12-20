@@ -1,6 +1,4 @@
-use crate::spec::{
-    Arch, StdCrate, StdSupport, Target, TargetMetadata, TargetOptions, base,
-};
+use crate::spec::{Arch, StdCrate, StdSupport, Target, TargetMetadata, TargetOptions, base};
 
 pub(crate) fn target() -> Target {
     Target {

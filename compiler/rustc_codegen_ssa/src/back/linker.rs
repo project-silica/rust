@@ -533,7 +533,12 @@ impl<'a> Linker for GccLinker<'a> {
                     self.cc_arg("-no-pie");
                 }
                 if silica_runtime {
-                    self.link_args(&["--dynamic-linker=ld-silica.so", "-Bdynamic", "-lc", "-l:ld-silica.so"]);
+                    self.link_args(&[
+                        "--dynamic-linker=ld-silica.so",
+                        "-Bdynamic",
+                        "-lc",
+                        "-l:ld-silica.so",
+                    ]);
                 }
             }
             LinkOutputKind::DynamicPicExe => {
@@ -543,7 +548,12 @@ impl<'a> Linker for GccLinker<'a> {
                     self.link_or_cc_arg("-pie");
                 }
                 if silica_runtime {
-                    self.link_args(&["--dynamic-linker=ld-silica.so", "-Bdynamic", "-lc", "-l:ld-silica.so"]);
+                    self.link_args(&[
+                        "--dynamic-linker=ld-silica.so",
+                        "-Bdynamic",
+                        "-lc",
+                        "-l:ld-silica.so",
+                    ]);
                 }
             }
             LinkOutputKind::StaticNoPicExe => {
