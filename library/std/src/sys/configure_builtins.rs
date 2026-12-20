@@ -36,7 +36,10 @@
     not(target_feature = "lse"),
     not(feature = "compiler-builtins-c"),
 ))]
-#[used]
+// LLD roots .init_array.* directly. On Silica, compiler retention keeps
+// the constructor without requesting SHF_GNU_RETAIN and ELFOSABI_GNU.
+#[cfg_attr(target_os = "silica", used(compiler))]
+#[cfg_attr(not(target_os = "silica"), used)]
 #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs"))]
 #[cfg_attr(target_os = "windows", unsafe(link_section = ".CRT$XCT"))]
 #[cfg_attr(
