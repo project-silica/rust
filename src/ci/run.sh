@@ -191,7 +191,8 @@ else
   # Build both backends from the revisions checked out for this job.
   if [ "$GITHUB_REPOSITORY" = "project-silica/rust" ]; then
     NO_DOWNLOAD_CI_LLVM=1
-    RUST_CONFIGURE_ARGS="$RUST_CONFIGURE_ARGS --set llvm.download-ci-llvm=false --set gcc.download-ci-gcc=false"
+    RUST_CONFIGURE_ARGS="$RUST_CONFIGURE_ARGS --set llvm.download-ci-llvm=false"
+    RUST_CONFIGURE_ARGS="$RUST_CONFIGURE_ARGS --set gcc.download-ci-gcc=false"
   else
     RUST_CONFIGURE_ARGS="$RUST_CONFIGURE_ARGS --set gcc.download-ci-gcc=true"
   fi
