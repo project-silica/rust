@@ -41,6 +41,20 @@ struct Spawn {
     options_len: usize,
 }
 
+// NativeSpawnEx crosses the runtime boundary by pointer. Check the LP64
+// layout at compile time, especially the fields carrying authority.
+const _: () = {
+    use crate::mem::{offset_of, size_of};
+    assert!(size_of::<Spawn>() == 136);
+    assert!(offset_of!(Spawn, mem_bits) == 40);
+    assert!(offset_of!(Spawn, id) == 48);
+    assert!(offset_of!(Spawn, exit_ep) == 56);
+    assert!(offset_of!(Spawn, fault_ep) == 64);
+    assert!(offset_of!(Spawn, sched) == 72);
+    assert!(offset_of!(Spawn, grants) == 96);
+    assert!(offset_of!(Spawn, options) == 120);
+};
+
 unsafe extern "C" {
     fn __silica_sys_native_obj_new(kind: u32, bits: u8, slot: *mut u64) -> u64;
     fn __silica_sys_native_obj_destroy(handle: u64) -> i32;

@@ -165,6 +165,12 @@ pub mod process {
         /// parent's scheduling context and receives no application grants.
         /// Retain its handle until termination. Dropping the handle releases
         /// the child's resources and stops it if it is still running.
+        ///
+        /// Arguments and environment entries are data, even when their
+        /// names resemble grants. Use [`Command::env_clear`] before adding
+        /// entries when the child should not receive the parent environment.
+        /// The startup record must fit in the process information page.
+        /// Setting a working directory or requesting pipes is unsupported.
         fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self;
     }
 
