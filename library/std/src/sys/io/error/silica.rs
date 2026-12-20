@@ -32,7 +32,11 @@ pub fn decode_error_kind(errno: i32) -> io::ErrorKind {
         abi::ENOENT => NotFound,
         abi::ENOMEM => OutOfMemory,
         abi::ENOSPC => StorageFull,
-        abi::ENOSYS | abi::EOPNOTSUPP | abi::EAFNOSUPPORT | abi::EPROTONOSUPPORT | abi::ESOCKTNOSUPPORT => Unsupported,
+        abi::ENOSYS
+        | abi::EOPNOTSUPP
+        | abi::EAFNOSUPPORT
+        | abi::EPROTONOSUPPORT
+        | abi::ESOCKTNOSUPPORT => Unsupported,
         abi::EMLINK => TooManyLinks,
         abi::ENAMETOOLONG => InvalidFilename,
         abi::ENETDOWN => NetworkDown,

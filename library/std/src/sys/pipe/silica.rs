@@ -59,14 +59,21 @@ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
 impl Pipe {
     pub fn try_clone(&self) -> io::Result<Self> {
         let mut newfd: i32 = -1;
-        cvt_errno(unsafe { abi::__silica_sys_dup(self.0.as_raw_fd(), abi::O_CLOEXEC, &mut newfd) })?;
+        cvt_errno(unsafe {
+            abi::__silica_sys_dup(self.0.as_raw_fd(), abi::O_CLOEXEC, &mut newfd)
+        })?;
         Ok(unsafe { Pipe::from_raw_fd(newfd) })
     }
 
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         let mut n: isize = 0;
         cvt_errno(unsafe {
-            abi::__silica_sys_read(self.0.as_raw_fd(), buf.as_mut_ptr() as *mut c_void, buf.len(), &mut n)
+            abi::__silica_sys_read(
+                self.0.as_raw_fd(),
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+                &mut n,
+            )
         })?;
         Ok(n as usize)
     }
@@ -75,7 +82,12 @@ impl Pipe {
         let cap = buf.capacity();
         let mut n: isize = 0;
         cvt_errno(unsafe {
-            abi::__silica_sys_read(self.0.as_raw_fd(), buf.as_mut().as_mut_ptr() as *mut c_void, cap, &mut n)
+            abi::__silica_sys_read(
+                self.0.as_raw_fd(),
+                buf.as_mut().as_mut_ptr() as *mut c_void,
+                cap,
+                &mut n,
+            )
         })?;
         // SAFETY: kernel/sysdeps initialized `n` bytes in `buf.as_mut()`.
         unsafe {
@@ -106,7 +118,12 @@ impl Pipe {
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
         let mut n: isize = 0;
         cvt_errno(unsafe {
-            abi::__silica_sys_write(self.0.as_raw_fd(), buf.as_ptr() as *const c_void, buf.len(), &mut n)
+            abi::__silica_sys_write(
+                self.0.as_raw_fd(),
+                buf.as_ptr() as *const c_void,
+                buf.len(),
+                &mut n,
+            )
         })?;
         Ok(n as usize)
     }

@@ -37,6 +37,7 @@ pub(crate) fn opts() -> TargetOptions {
 
     TargetOptions {
         os: Os::Silica,
+        vendor: "projectsilica".into(),
         families: cvs![],
         linker: Some("rust-lld".into()),
         linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),

@@ -4,9 +4,9 @@ use crate::spec::{
 
 pub(crate) fn target() -> Target {
     Target {
-        llvm_target: "x86_64-unknown-silica".into(),
+        llvm_target: "amd64-projectsilica-silica".into(),
         metadata: TargetMetadata {
-            description: Some("x86_64 Silica".into()),
+            description: Some("AMD64 Silica".into()),
             tier: Some(3),
             host_tools: Some(false),
             std: Some(true),

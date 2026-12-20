@@ -9,7 +9,8 @@ const PATH_SEPARATOR: u8 = b':';
 pub fn getcwd() -> io::Result<PathBuf> {
     let mut buf = Vec::with_capacity(512);
     loop {
-        let rc = unsafe { abi::__silica_sys_getcwd(buf.as_mut_ptr() as *mut c_char, buf.capacity()) };
+        let rc =
+            unsafe { abi::__silica_sys_getcwd(buf.as_mut_ptr() as *mut c_char, buf.capacity()) };
         if rc == 0 {
             let len = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }.to_bytes().len();
             unsafe { buf.set_len(len) };

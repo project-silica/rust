@@ -3,13 +3,14 @@ use crate::fs::TryLockError;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
 use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use crate::path::{Component, Path, PathBuf};
+use crate::sync::Arc;
 use crate::sys::fd::FileDesc;
 pub use crate::sys::fs::common::{Dir, ExtraHomeDirs, ExtraMediaDirs, remove_dir_all};
 use crate::sys::helpers::run_path_with_cstr;
 use crate::sys::pal::{abi, cvt_errno, unsupported};
 use crate::sys::time::SystemTime;
 use crate::sys::{AsInner, FromInner, IntoInner};
-use crate::{env, fmt, fs, sync::Arc};
+use crate::{env, fmt, fs};
 
 #[derive(Debug)]
 pub struct File(FileDesc);
@@ -293,7 +294,13 @@ impl File {
     pub fn file_attr(&self) -> io::Result<FileAttr> {
         let mut st = abi::SilicaStatAbi::default();
         cvt_errno(unsafe {
-            abi::__silica_sys_stat(abi::STAT_TARGET_FD, self.raw_fd(), crate::ptr::null(), 0, &mut st)
+            abi::__silica_sys_stat(
+                abi::STAT_TARGET_FD,
+                self.raw_fd(),
+                crate::ptr::null(),
+                0,
+                &mut st,
+            )
         })?;
         Ok(FileAttr { stat: st })
     }
@@ -344,14 +351,18 @@ impl File {
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         let mut n: isize = 0;
         cvt_errno(unsafe {
-            abi::__silica_sys_read(self.raw_fd(), buf.as_mut_ptr() as *mut c_void, buf.len(), &mut n)
+            abi::__silica_sys_read(
+                self.raw_fd(),
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+                &mut n,
+            )
         })?;
         Ok(n as usize)
     }
 
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        let off = i64::try_from(offset)
-            .map_err(|_| io::Error::from_raw_os_error(abi::EINVAL))?;
+        let off = i64::try_from(offset).map_err(|_| io::Error::from_raw_os_error(abi::EINVAL))?;
         let mut n: isize = 0;
         cvt_errno(unsafe {
             abi::__silica_sys_pread(
@@ -366,8 +377,7 @@ impl File {
     }
 
     pub fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
-        let off = i64::try_from(offset)
-            .map_err(|_| io::Error::from_raw_os_error(abi::EINVAL))?;
+        let off = i64::try_from(offset).map_err(|_| io::Error::from_raw_os_error(abi::EINVAL))?;
         let mut n: isize = 0;
         cvt_errno(unsafe {
             abi::__silica_sys_pwrite(
@@ -463,15 +473,17 @@ impl File {
     pub fn seek(&self, pos: SeekFrom) -> io::Result<u64> {
         let (whence, offset) = match pos {
             SeekFrom::Start(off) => {
-                let off = i64::try_from(off)
-                    .map_err(|_| io::Error::from_raw_os_error(abi::EINVAL))?;
+                let off =
+                    i64::try_from(off).map_err(|_| io::Error::from_raw_os_error(abi::EINVAL))?;
                 (abi::SEEK_SET, off)
             }
             SeekFrom::End(off) => (abi::SEEK_END, off),
             SeekFrom::Current(off) => (abi::SEEK_CUR, off),
         };
         let mut new_offset: i64 = 0;
-        cvt_errno(unsafe { abi::__silica_sys_seek(self.raw_fd(), offset, whence, &mut new_offset) })?;
+        cvt_errno(unsafe {
+            abi::__silica_sys_seek(self.raw_fd(), offset, whence, &mut new_offset)
+        })?;
         Ok(new_offset as u64)
     }
 
@@ -593,10 +605,7 @@ impl DirEntry {
     }
 
     pub fn file_type(&self) -> io::Result<FileType> {
-        Ok(FileType {
-            is_dir: self.d_type == abi::DT_DIR,
-            is_file: self.d_type == abi::DT_REG,
-        })
+        Ok(FileType { is_dir: self.d_type == abi::DT_DIR, is_file: self.d_type == abi::DT_REG })
     }
 }
 

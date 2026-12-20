@@ -23,10 +23,7 @@ impl Timespec {
     }
 
     pub(crate) fn from_nanos_u64(ns: u64) -> Timespec {
-        Timespec {
-            secs: (ns / NANOS_PER_SEC) as i64,
-            nanos: (ns % NANOS_PER_SEC) as u32,
-        }
+        Timespec { secs: (ns / NANOS_PER_SEC) as i64, nanos: (ns % NANOS_PER_SEC) as u32 }
     }
 
     fn sub_timespec(&self, other: &Timespec) -> Result<Duration, Duration> {
@@ -83,13 +80,10 @@ pub struct SystemTime {
 pub const UNIX_EPOCH: SystemTime = SystemTime { t: Timespec::ZERO };
 
 impl SystemTime {
-    pub const MAX: SystemTime = SystemTime {
-        t: Timespec { secs: i64::MAX, nanos: (NANOS_PER_SEC as u32) - 1 },
-    };
+    pub const MAX: SystemTime =
+        SystemTime { t: Timespec { secs: i64::MAX, nanos: (NANOS_PER_SEC as u32) - 1 } };
 
-    pub const MIN: SystemTime = SystemTime {
-        t: Timespec { secs: i64::MIN, nanos: 0 },
-    };
+    pub const MIN: SystemTime = SystemTime { t: Timespec { secs: i64::MIN, nanos: 0 } };
 
     pub(crate) fn from_nanos(ns: u64) -> SystemTime {
         SystemTime { t: Timespec::from_nanos_u64(ns) }

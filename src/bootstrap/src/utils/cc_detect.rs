@@ -29,6 +29,19 @@ use crate::core::config::flags::Subcommand;
 use crate::core::config::{CompressDebuginfo, TargetSelection};
 use crate::core::session::{CLang, Session};
 use crate::utils::exec::{BootstrapCommand, command};
+
+/// Probes and native test helpers must use the same target configuration.
+pub(crate) fn configure_target(cfg: &mut cc::Build, target: TargetSelection) {
+    cfg.target(&target.triple);
+    if &*target.triple == "amd64-projectsilica-silica" {
+        // cc-rs probes without Cargo's target cfg during bootstrap. Give its
+        // parser the backend ISA name, but pass only the registered triple
+        // to Clang. In particular, suppress cc-rs's inferred --target flag.
+        let isa = target.triple.replacen("amd64", "x86_64", 1);
+        cfg.target(&isa).no_default_flags(true).flag(format!("--target={target}"));
+    }
+}
+
 /// Creates and configures a new [`cc::Build`] instance for the given target.
 fn new_cc_build(sess: &Session, target: TargetSelection) -> cc::Build {
     let mut cfg = cc::Build::new();
@@ -38,8 +51,8 @@ fn new_cc_build(sess: &Session, target: TargetSelection) -> cc::Build {
         .debug(false)
         // We have to configure out_dir, otherwise flag_if_supported will not work
         .out_dir(sess.tempdir().join("cc-rs-out-dir"))
-        .target(&target.triple)
         .host(&sess.host_target.triple);
+    configure_target(&mut cfg, target);
 
     match sess.config.compress_debuginfo(target) {
         CompressDebuginfo::Zlib => {

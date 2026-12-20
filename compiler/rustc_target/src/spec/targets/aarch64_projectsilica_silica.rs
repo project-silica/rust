@@ -1,10 +1,8 @@
-use crate::spec::{
-    Arch, StdCrate, StdSupport, Target, TargetMetadata, TargetOptions, base,
-};
+use crate::spec::{Arch, StdCrate, StdSupport, Target, TargetMetadata, TargetOptions, base};
 
 pub(crate) fn target() -> Target {
     Target {
-        llvm_target: "aarch64-unknown-silica".into(),
+        llvm_target: "aarch64-projectsilica-silica".into(),
         metadata: TargetMetadata {
             description: Some("ARM64 Silica".into()),
             tier: Some(3),

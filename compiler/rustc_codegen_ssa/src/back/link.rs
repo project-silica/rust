@@ -1422,7 +1422,9 @@ fn link_natively(
                 static_pie_message = Some("C library is missing static-PIE startup objects.");
             }
         }
-        if let Some(message) = static_pie_message {
+        if let Some(message) = static_pie_message
+            && !linker::silica_freestanding(sess)
+        {
             info!("linker output: {:?}", out);
             warn!("{message} Retrying with -static instead.");
             // Mirror `add_(pre,post)_link_objects` to replace CRT objects.
@@ -3014,7 +3016,9 @@ fn linker_with_args(
     // ------------ Object code and libraries, order-dependent ------------
 
     // Pre-link CRT objects.
-    add_pre_link_objects(cmd, sess, flavor, link_output_kind, self_contained_crt_objects);
+    if !linker::silica_freestanding(sess) {
+        add_pre_link_objects(cmd, sess, flavor, link_output_kind, self_contained_crt_objects);
+    }
 
     add_linked_symbol_object(
         cmd,
@@ -3239,7 +3243,9 @@ fn linker_with_args(
     // ------------ Object code and libraries, order-dependent ------------
 
     // Post-link CRT objects.
-    add_post_link_objects(cmd, sess, link_output_kind, self_contained_crt_objects);
+    if !linker::silica_freestanding(sess) {
+        add_post_link_objects(cmd, sess, link_output_kind, self_contained_crt_objects);
+    }
 
     // ------------ Late order-dependent options ------------
 

@@ -693,6 +693,7 @@ fn human_readable_target_os(os: Symbol) -> Option<&'static str> {
         Redox => "Redox OS",
         Rtems => "RTEMS OS",
         Serenity => "SerenityOS",
+        Silica => "Silica",
         Solaris => "Solaris",
         SolidAsp3 => "SOLID ASP3",
         TeeOs => "TEEOS",

@@ -31,6 +31,9 @@
 //@ revisions: aarch64_oe_linux_gnu
 //@ [aarch64_oe_linux_gnu] compile-flags: --target aarch64-oe-linux-gnu
 //@ [aarch64_oe_linux_gnu] needs-llvm-components: aarch64
+//@ revisions: aarch64_projectsilica_silica
+//@ [aarch64_projectsilica_silica] compile-flags: --target aarch64-projectsilica-silica
+//@ [aarch64_projectsilica_silica] needs-llvm-components: aarch64
 //@ revisions: aarch64_unknown_freebsd
 //@ [aarch64_unknown_freebsd] compile-flags: --target aarch64-unknown-freebsd
 //@ [aarch64_unknown_freebsd] needs-llvm-components: aarch64
@@ -124,6 +127,9 @@
 //@ revisions: aarch64_wrs_vxworks
 //@ [aarch64_wrs_vxworks] compile-flags: --target aarch64-wrs-vxworks
 //@ [aarch64_wrs_vxworks] needs-llvm-components: aarch64
+//@ revisions: amd64_projectsilica_silica
+//@ [amd64_projectsilica_silica] compile-flags: --target amd64-projectsilica-silica
+//@ [amd64_projectsilica_silica] needs-llvm-components: x86
 //@ revisions: arm_linux_androideabi
 //@ [arm_linux_androideabi] compile-flags: --target arm-linux-androideabi
 //@ [arm_linux_androideabi] needs-llvm-components: arm
@@ -247,6 +253,9 @@
 //@ revisions: armv7a_nuttx_eabihf
 //@ [armv7a_nuttx_eabihf] compile-flags: --target armv7a-nuttx-eabihf
 //@ [armv7a_nuttx_eabihf] needs-llvm-components: arm
+//@ revisions: riscv64_projectsilica_silica
+//@ [riscv64_projectsilica_silica] compile-flags: --target riscv64-projectsilica-silica
+//@ [riscv64_projectsilica_silica] needs-llvm-components: riscv
 //@ revisions: thumbv7a_vex_v5
 //@ [thumbv7a_vex_v5] compile-flags: --target thumbv7a-vex-v5
 //@ [thumbv7a_vex_v5] needs-llvm-components: arm

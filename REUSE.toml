@@ -58,6 +58,11 @@ SPDX-FileCopyrightText = "The Rust Project Developers (see https://thanks.rust-l
 SPDX-License-Identifier = "MIT OR Apache-2.0"
 
 [[annotations]]
+path = "README.silica.md"
+SPDX-FileCopyrightText = "The Project Silica contributors"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
 path = "compiler/rustc_llvm/llvm-wrapper/SymbolWrapper.cpp"
 precedence = "override"
 SPDX-FileCopyrightText = [

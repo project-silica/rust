@@ -202,9 +202,13 @@ impl AsRawFd for io::Stdin {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
         #[cfg(target_os = "silica")]
-        { 0 }
+        {
+            0
+        }
         #[cfg(not(target_os = "silica"))]
-        { libc::STDIN_FILENO }
+        {
+            libc::STDIN_FILENO
+        }
     }
 }
 
@@ -213,9 +217,13 @@ impl AsRawFd for io::Stdout {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
         #[cfg(target_os = "silica")]
-        { 1 }
+        {
+            1
+        }
         #[cfg(not(target_os = "silica"))]
-        { libc::STDOUT_FILENO }
+        {
+            libc::STDOUT_FILENO
+        }
     }
 }
 
@@ -224,9 +232,13 @@ impl AsRawFd for io::Stderr {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
         #[cfg(target_os = "silica")]
-        { 2 }
+        {
+            2
+        }
         #[cfg(not(target_os = "silica"))]
-        { libc::STDERR_FILENO }
+        {
+            libc::STDERR_FILENO
+        }
     }
 }
 
@@ -236,9 +248,13 @@ impl<'a> AsRawFd for io::StdinLock<'a> {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
         #[cfg(target_os = "silica")]
-        { 0 }
+        {
+            0
+        }
         #[cfg(not(target_os = "silica"))]
-        { libc::STDIN_FILENO }
+        {
+            libc::STDIN_FILENO
+        }
     }
 }
 
@@ -247,9 +263,13 @@ impl<'a> AsRawFd for io::StdoutLock<'a> {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
         #[cfg(target_os = "silica")]
-        { 1 }
+        {
+            1
+        }
         #[cfg(not(target_os = "silica"))]
-        { libc::STDOUT_FILENO }
+        {
+            libc::STDOUT_FILENO
+        }
     }
 }
 
@@ -258,9 +278,13 @@ impl<'a> AsRawFd for io::StderrLock<'a> {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
         #[cfg(target_os = "silica")]
-        { 2 }
+        {
+            2
+        }
         #[cfg(not(target_os = "silica"))]
-        { libc::STDERR_FILENO }
+        {
+            libc::STDERR_FILENO
+        }
     }
 }
 
