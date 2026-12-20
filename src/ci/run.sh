@@ -187,6 +187,14 @@ else
   # true for all builds. In practice it's probably a good idea to keep building
   # LLVM continuously on at least some builders to ensure it works, though.
   # (And PGO is its own can of worms).
+  # Upstream CI has no artifacts keyed by Project Silica merge commits.
+  # Build both backends from the revisions checked out for this job.
+  if [ "$GITHUB_REPOSITORY" = "project-silica/rust" ]; then
+    NO_DOWNLOAD_CI_LLVM=1
+    RUST_CONFIGURE_ARGS="$RUST_CONFIGURE_ARGS --set llvm.download-ci-llvm=false --set gcc.download-ci-gcc=false"
+  else
+    RUST_CONFIGURE_ARGS="$RUST_CONFIGURE_ARGS --set gcc.download-ci-gcc=true"
+  fi
   if [ "$NO_DOWNLOAD_CI_LLVM" = "" ]; then
     RUST_CONFIGURE_ARGS="$RUST_CONFIGURE_ARGS --set llvm.download-ci-llvm=if-unchanged"
   else
@@ -196,9 +204,6 @@ else
     # included with LLVM, since a dynamic libstdcpp may not be available.
     RUST_CONFIGURE_ARGS="$RUST_CONFIGURE_ARGS --set llvm.static-libstdcpp"
   fi
-
-  # Download GCC from CI on test builders
-  RUST_CONFIGURE_ARGS="$RUST_CONFIGURE_ARGS --set gcc.download-ci-gcc=true"
 
   # download-rustc seems to be broken on CI after the stage0 redesign
   # Disable it until these issues are debugged and resolved
