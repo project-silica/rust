@@ -20,7 +20,27 @@ RV64GC uses `riscv64-projectsilica-silica` and the LP64D ABI. Its target metadat
 - **Native `std` PAL (`library/std/src/sys/*/silica.rs`):**
   - Links directly against `project-silica/mlibc`'s `libc.{a,so}` and `ld-silica.so` (zero dummy archives).
   - Unified Untyped heap, `pthread_create` + `pthread_key_*` TLS destructors (including C-created threads), kernel futex synchronization, capability-confined `std::fs` / `std::io::pipe` / `std::net`, real `std::process::id()`, and `Thread::set_name`.
-  - Deleted legacy: `std::process::Command` returns `ErrorKind::Unsupported` (no ambient `fork`/`exec`).
+  - `std::process::Command` can launch a static Silica executable from an explicitly granted directory. Use a path such as `/tools/compiler`. There is no global executable search path.
+
+## Child processes
+
+Build the parent and child with matching Silica runtimes. The parent reads
+the executable and supplies 8 MiB of its own memory. The child shares its
+parent's scheduling context and receives no directory or network grants.
+Environment entries and arguments are data. They cannot configure grants.
+The encoded startup record must fit the 1,534-byte options area.
+
+Use `spawn` and retain the returned handle until `wait`, or use `status`.
+The handle owns the child's resources. Dropping an unreaped handle destroys
+the child on Silica. `try_wait` polls the child's private endpoint. Both
+wait methods remember termination and distinguish exit codes from faults
+and parent cancellation. Child IDs are local to the parent.
+
+The initial backend supports the runtime's default log and empty input.
+A working directory override, descriptor forwarding, cross-process pipes
+and output capture are unsupported. These requests fail before launch.
+Run `./tools/test.sh --arch all --guest toolchain` in the workshop to check
+the process lifecycle on AMD64 and Arm64.
 
 ## Building from Docs
 
