@@ -1514,6 +1514,10 @@ impl<'test> TestCx<'test> {
                 && !aux_props.force_host
                 && !self.config.host.contains("musl"))
             || self.config.target.contains("wasm32")
+            // Silica supports shared objects but defaults to a static CRT.
+            // rustc drops dylib output in that mode. Ask for a target rlib
+            // so a previous host artifact cannot satisfy the lookup.
+            || (self.config.target_cfg().os == "silica" && !aux_props.force_host)
             || self.config.target.contains("nvptx")
             || self.is_vxworks_pure_static()
             || self.config.target.contains("bpf")

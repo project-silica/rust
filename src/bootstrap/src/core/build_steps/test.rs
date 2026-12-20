@@ -4539,9 +4539,9 @@ impl CommandLineStep for TestHelpers {
                 }
                 cfg.compiler(builder.cc(target));
             }
+            crate::utils::cc_detect::configure_target(&mut cfg, target);
             cfg.cargo_metadata(false)
                 .out_dir(&dst)
-                .target(&target.triple)
                 .host(&builder.config.host_target.triple)
                 .opt_level(0)
                 .warnings(false)
