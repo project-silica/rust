@@ -148,6 +148,34 @@ pub mod cap {
     }
 }
 
+/// Explicit executable authority for native children.
+#[unstable(feature = "silica_process", issue = "none")]
+pub mod process {
+    use crate::process::Command;
+    use crate::sync::Arc;
+    use crate::sys::AsInnerMut;
+
+    /// Silica-specific child configuration.
+    pub trait CommandExt {
+        /// Bind an immutable static ELF image and a memory grant of
+        /// `2^memory_bits` bytes from the parent to this command.
+        ///
+        /// The command name is only the child's first argument. Spawning
+        /// never searches for or opens that name. The child shares the
+        /// parent's scheduling context and receives no application grants.
+        /// Retain its handle until termination. Dropping the handle releases
+        /// the child's resources and stops it if it is still running.
+        fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self;
+    }
+
+    impl CommandExt for Command {
+        fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self {
+            self.as_inner_mut().set_image(executable, memory_bits);
+            self
+        }
+    }
+}
+
 pub mod prelude {
     //! A prelude for conveniently writing Silica-specific code.
     #![stable(feature = "rust1", since = "1.0.0")]

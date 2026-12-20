@@ -1,4 +1,4 @@
-//! Children launched from an executable the caller can already read.
+//! Children launched from an immutable image supplied by the caller.
 //! A private endpoint per child carries its exit and kernel fault messages.
 //! No namespace, service grants or scheduling authority are minted here.
 
@@ -6,7 +6,7 @@ use crate::num::NonZero;
 use crate::process::StdioPipes;
 use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sys::pal::{abi, cvt_errno};
-use crate::{fmt, fs, io};
+use crate::{fmt, io};
 
 #[path = "portable.rs"]
 mod portable;
@@ -98,6 +98,10 @@ fn word(out: &mut Vec<u8>, tag: u8, parts: &[&[u8]]) -> io::Result<()> {
 }
 
 impl Command {
+    pub fn set_image(&mut self, image: crate::sync::Arc<[u8]>, memory_bits: u8) {
+        self.image = Some((image, memory_bits));
+    }
+
     fn startup(&self) -> io::Result<Vec<u8>> {
         let mut out = b"command-v1".to_vec();
         for arg in &self.args {
@@ -133,8 +137,8 @@ impl Command {
         {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        let (image, mem_bits) = self.image.as_ref().ok_or(io::ErrorKind::Unsupported)?;
         let options = self.startup()?;
-        let image = fs::read(&self.program)?;
         if image.is_empty() {
             return Err(io::Error::from_raw_os_error(abi::ENOEXEC));
         }
@@ -160,7 +164,7 @@ impl Command {
         let spec = Spawn {
             image: image.as_ptr(),
             len: image.len(),
-            mem_bits: 23,
+            mem_bits: *mem_bits,
             aspace_bits: 17,
             id: id.into(),
             exit_ep: ep,

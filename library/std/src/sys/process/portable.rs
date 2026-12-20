@@ -11,6 +11,8 @@ use crate::{fmt, io};
 ////////////////////////////////////////////////////////////////////////////////
 
 pub struct Command {
+    #[cfg(target_os = "silica")]
+    pub(super) image: Option<(crate::sync::Arc<[u8]>, u8)>,
     pub(super) program: OsString,
     pub(super) args: Vec<OsString>,
     pub(super) env: CommandEnv,
@@ -35,6 +37,8 @@ pub enum Stdio {
 impl Command {
     pub fn new(program: &OsStr) -> Command {
         Command {
+            #[cfg(target_os = "silica")]
+            image: None,
             program: program.to_owned(),
             args: vec![program.to_owned()],
             env: Default::default(),

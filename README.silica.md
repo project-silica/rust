@@ -20,13 +20,17 @@ RV64GC uses `riscv64-projectsilica-silica` and the LP64D ABI. Its target metadat
 - **Native `std` PAL (`library/std/src/sys/*/silica.rs`):**
   - Links directly against `project-silica/mlibc`'s `libc.{a,so}` and `ld-silica.so` (zero dummy archives).
   - Unified Untyped heap, `pthread_create` + `pthread_key_*` TLS destructors (including C-created threads), kernel futex synchronization, capability-confined `std::fs` / `std::io::pipe` / `std::net`, real `std::process::id()`, and `Thread::set_name`.
-  - `std::process::Command` can launch a static Silica executable from an explicitly granted directory. Use a path such as `/tools/compiler`. There is no global executable search path.
+  - `std::process::Command` requires an explicit static executable image. A command name alone never starts a child.
 
 ## Child processes
 
-Build the parent and child with matching Silica runtimes. The parent reads
-the executable and supplies 8 MiB of its own memory. The child shares its
-parent's scheduling context and receives no directory or network grants.
+Build the parent and child with matching Silica runtimes. Enable
+`#![feature(silica_process)]` and import
+`std::os::silica::process::CommandExt`. The parent selects the immutable
+executable bytes and supplies the child's memory from its own authority.
+For example, `cmd.image(image, 23)` binds an `Arc<[u8]>` and an 8 MiB
+budget. The child shares its parent's scheduling context and receives
+no directory or network grants.
 Environment entries and arguments are data. They cannot configure grants.
 The encoded startup record must fit the 1,534-byte options area.
 
