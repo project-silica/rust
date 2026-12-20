@@ -41,6 +41,14 @@ fn new_cc_build(sess: &Session, target: TargetSelection) -> cc::Build {
         .target(&target.triple)
         .host(&sess.host_target.triple);
 
+    if &*target.triple == "amd64-projectsilica-silica" {
+        // cc-rs probes without Cargo's target cfg during bootstrap. Give its
+        // parser the backend ISA name, but pass only the registered triple
+        // to Clang. In particular, suppress cc-rs's inferred --target flag.
+        let isa = target.triple.replacen("amd64", "x86_64", 1);
+        cfg.target(&isa).no_default_flags(true).flag(format!("--target={target}"));
+    }
+
     match sess.config.compress_debuginfo(target) {
         CompressDebuginfo::Zlib => {
             cfg.flag_if_supported("-gz");
