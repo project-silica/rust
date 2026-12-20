@@ -1541,8 +1541,9 @@ supported_targets! {
     ("riscv64gc-unknown-hermit", riscv64gc_unknown_hermit),
     ("x86_64-unknown-hermit", x86_64_unknown_hermit),
     ("x86_64-unknown-motor", x86_64_unknown_motor),
-    ("aarch64-unknown-silica", aarch64_unknown_silica),
-    ("x86_64-unknown-silica", x86_64_unknown_silica),
+    ("aarch64-projectsilica-silica", aarch64_projectsilica_silica),
+    ("riscv64-projectsilica-silica", riscv64_projectsilica_silica),
+    ("x86_64-projectsilica-silica", x86_64_projectsilica_silica),
 
     ("x86_64-unikraft-linux-musl", x86_64_unikraft_linux_musl),
 
