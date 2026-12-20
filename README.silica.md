@@ -35,3 +35,12 @@ the source revision. Run the target tests on the bootstrap host.
 For a stage 1 compiler, use the same configuration with
 `build --stage 1 compiler`. Building and linking applications also requires
 matching runtime libraries for the selected target.
+
+## Freestanding links
+
+Silica kernel profiles set `target_env="kernel"`. They supply their own entry
+point and never link the hosted C runtime. A raw task on a built-in Silica
+target supplies its own entry and panic handler and opts out of native
+libraries with `-Zlink-native-libraries=no`. For fixed-address tasks use
+`-Cpanic=abort -Crelocation-model=static -Clink-arg=--image-base=0x400000`.
+Hosted programs retain the usual startup objects and runtime libraries.
