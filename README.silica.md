@@ -36,13 +36,23 @@ The encoded startup record must fit the 1,534-byte options area.
 
 Use `spawn` and retain the returned handle until `wait`, or use `status`.
 The handle owns the child's resources. Dropping an unreaped handle destroys
-the child on Silica. `try_wait` polls the child's private endpoint. Both
-wait methods remember termination and distinguish exit codes from faults
-and parent cancellation. Child IDs are local to the parent.
+the child on Silica. `try_wait` checks for completion without blocking.
+Both wait methods remember termination and distinguish exit codes from
+faults and parent cancellation. Child IDs are local to the parent.
 
-The initial backend supports the runtime's default log and empty input.
-A working directory override, descriptor forwarding, cross-process pipes
-and output capture are unsupported. These requests fail before launch.
+The runtime defaults to empty input and log output. Use `Stdio::null()`
+to discard output or `Stdio::piped()` to exchange bytes. Each requested
+pipe uses a separate 16 KiB frame paid for by the parent. One receiver
+per piped child handles notifications and its private exit and fault
+endpoint. A wait preserves bytes already written. A writer whose peer
+has closed the stream gets `BrokenPipe`.
+
+Use `Command::output` to capture both streams with empty input. With a
+piped child, close any input handle you took and call `wait_with_output`
+to drain both outputs concurrently. Like any bounded pipe, a full output
+can block the child until its parent reads. Use a separate writer for
+large bidirectional transfers. A working directory override and forwarding
+arbitrary file descriptors still fail before launch.
 Run `./tools/test.sh --arch all --guest toolchain` in the workshop to check
 the process lifecycle on AMD64 and Arm64.
 

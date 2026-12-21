@@ -2487,21 +2487,20 @@ impl Child {
         drop(self.stdin.take());
 
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        match (self.stdout.take(), self.stderr.take()) {
-            (None, None) => {}
-            (Some(mut out), None) => {
-                let res = out.read_to_end(&mut stdout);
-                res.unwrap();
-            }
-            (None, Some(mut err)) => {
-                let res = err.read_to_end(&mut stderr);
-                res.unwrap();
-            }
+        let result = match (self.stdout.take(), self.stderr.take()) {
+            (None, None) => Ok(()),
+            (Some(mut out), None) => out.read_to_end(&mut stdout).map(drop),
+            (None, Some(mut err)) => err.read_to_end(&mut stderr).map(drop),
             (Some(out), Some(err)) => {
-                let res = imp::read_output(out.inner, &mut stdout, err.inner, &mut stderr);
-                res.unwrap();
+                imp::read_output(out.inner, &mut stdout, err.inner, &mut stderr)
             }
-        }
+        };
+        // The peer can invalidate a shared stream. Report that failure
+        // to its caller instead of panicking in the parent.
+        #[cfg(target_os = "silica")]
+        result?;
+        #[cfg(not(target_os = "silica"))]
+        result.unwrap();
 
         let status = self.wait()?;
         Ok(Output { status, stdout, stderr })

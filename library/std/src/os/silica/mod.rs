@@ -170,7 +170,12 @@ pub mod process {
         /// names resemble grants. Use [`Command::env_clear`] before adding
         /// entries when the child should not receive the parent environment.
         /// The startup record must fit in the process information page.
-        /// Setting a working directory or requesting pipes is unsupported.
+        ///
+        /// Use [`Command::output`] to drain standard output and standard
+        /// error together. Each piped stream uses a separate 16 KiB frame
+        /// supplied by the parent. The default input is empty and the
+        /// default output goes to the log. Setting a working directory or
+        /// forwarding a file descriptor is unsupported.
         fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self;
     }
 
