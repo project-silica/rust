@@ -2486,21 +2486,10 @@ impl Child {
     pub fn wait_with_output(mut self) -> io::Result<Output> {
         drop(self.stdin.take());
 
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let result = match (self.stdout.take(), self.stderr.take()) {
-            (None, None) => Ok(()),
-            (Some(mut out), None) => out.read_to_end(&mut stdout).map(drop),
-            (None, Some(mut err)) => err.read_to_end(&mut stderr).map(drop),
-            (Some(out), Some(err)) => {
-                imp::read_output(out.inner, &mut stdout, err.inner, &mut stderr)
-            }
-        };
-        // The peer can invalidate a shared stream. Report that failure
-        // to its caller instead of panicking in the parent.
-        #[cfg(target_os = "silica")]
-        result?;
-        #[cfg(not(target_os = "silica"))]
-        result.unwrap();
+        let (stdout, stderr) = imp::collect_output(
+            self.stdout.take().map(|out| out.inner),
+            self.stderr.take().map(|err| err.inner),
+        )?;
 
         let status = self.wait()?;
         Ok(Output { status, stdout, stderr })
