@@ -5,10 +5,8 @@
 #![feature(impl_trait_in_assoc_type)]
 #![feature(iterator_try_collect)]
 #![feature(option_into_flat_iter)]
-#![feature(register_tool)]
 #![feature(try_blocks)]
 #![feature(yeet_expr)]
-#![register_tool(lint)]
 // tidy-alphabetical-end
 
 use hir::ConstContext;
@@ -39,7 +37,6 @@ use std::sync::LazyLock;
 
 use pass_manager::{self as pm, Lint, MirLint, MirPass, PassCtx, PassPolicy, WithMinOptLevel};
 
-mod canonicalization;
 mod check_pointers;
 mod cost_checker;
 mod cross_crate_inline;
@@ -167,7 +164,6 @@ declare_passes! {
     mod lower_slice_len : LowerSliceLenCalls;
     mod match_branches : MatchBranchSimplification;
     mod mentioned_items : MentionedItems;
-    mod move_elimination : MoveElimination;
     mod multiple_return_terminators : MultipleReturnTerminators;
     mod post_drop_elaboration : CheckLiveDrops;
     mod prettify : ReorderBasicBlocks, ReorderLocals;
@@ -198,8 +194,7 @@ declare_passes! {
             BeforeConstProp,
             AfterGVN,
             Final
-        },
-        RemoveUnreferencedLocals;
+        };
     mod simplify_branches : SimplifyConstCondition {
         AfterInstSimplify,
         AfterConstProp,
@@ -210,7 +205,6 @@ declare_passes! {
     mod sroa : ScalarReplacementOfAggregates;
     mod strip_debuginfo : StripDebugInfo;
     mod ssa_range_prop: SsaRangePropagation;
-    mod tail_copy_to_move : TailCopyToMove;
     mod unreachable_enum_branching : UnreachableEnumBranching;
     mod unreachable_prop : UnreachablePropagation;
     mod validate : Validator;
@@ -250,7 +244,7 @@ fn remap_mir_for_const_eval_select<'tcx>(
     context: hir::Constness,
 ) -> Body<'tcx> {
     for bb in body.basic_blocks.as_mut().iter_mut() {
-        let terminator = &mut bb.terminator;
+        let terminator = bb.terminator.as_mut().expect("invalid terminator");
         match terminator.kind {
             TerminatorKind::Call {
                 func: Operand::Constant(ConstOperand { ref const_, .. }),
@@ -260,8 +254,8 @@ fn remap_mir_for_const_eval_select<'tcx>(
                 unwind,
                 fn_span,
                 ..
-            } if let ty::FnDef(def_id, _) = const_.ty().kind()
-                && tcx.is_rustc_intrinsic(def_id, sym::const_eval_select) =>
+            } if let ty::FnDef(def_id, _) = *const_.ty().kind()
+                && tcx.is_intrinsic(def_id, sym::const_eval_select) =>
             {
                 let Ok([tupled_args, called_in_const, called_at_rt]) = take_array(args) else {
                     unreachable!()
@@ -332,13 +326,12 @@ fn is_mir_available(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
 /// Finds the full set of `DefId`s within the current crate that have
 /// MIR associated with them.
 fn mir_keys(tcx: TyCtxt<'_>, (): ()) -> FxIndexSet<LocalDefId> {
-    // Most body-owners have MIR associated with them...
+    // All body-owners have MIR associated with them.
     let mut set: FxIndexSet<_> = tcx.hir_body_owners().collect();
-    // ... except for`global_asm!` and intrinsics without fallback bodies.
-    set.retain(|&def_id| {
-        let def_kind = tcx.def_kind(def_id);
-        !matches!(def_kind, DefKind::GlobalAsm) && !tcx.is_intrinsic_that_must_be_overridden(def_id)
-    });
+
+    // Remove the fake bodies for `global_asm!`, since they're not useful
+    // to be emitted (`--emit=mir`) or encoded (in metadata).
+    set.retain(|&def_id| !matches!(tcx.def_kind(def_id), DefKind::GlobalAsm));
 
     // Coroutine-closures (e.g. async closures) have an additional by-move MIR
     // body that isn't in the HIR.
@@ -359,14 +352,6 @@ fn mir_keys(tcx: TyCtxt<'_>, (): ()) -> FxIndexSet<LocalDefId> {
                     set.insert(ctor_def_id.expect_local());
                 }
             }
-        }
-    }
-
-    for def_id in tcx.hir_crate_items(()).definitions() {
-        if let DefKind::Const | DefKind::AssocConst = tcx.def_kind(def_id)
-            && tcx.const_of_item(def_id).is_some()
-        {
-            set.insert(def_id);
         }
     }
 
@@ -405,13 +390,6 @@ fn mir_const_qualif(tcx: TyCtxt<'_>, def: LocalDefId) -> ConstQualifs {
 
 /// Implementation of the `mir_built` query.
 fn mir_built(tcx: TyCtxt<'_>, def: LocalDefId) -> &Steal<Body<'_>> {
-    if tcx.is_intrinsic_that_must_be_overridden(def) {
-        span_bug!(
-            tcx.def_span(def),
-            "this intrinsic must be overridden by the codegen backend, it has no meaningful body",
-        )
-    }
-
     // Delegate to the main MIR building code in the `rustc_mir_build` crate.
     // This is the one place that is allowed to call `build_mir_inner_impl`.
     let mut body = tcx.build_mir_inner_impl(def);
@@ -500,20 +478,9 @@ fn mir_promoted(
     pm::run_passes(
         tcx,
         &mut body,
-        &[
-            &promote_pass,
-            &simplify::SimplifyCfg::PromoteConsts,
-            &simplify::RemoveUnreferencedLocals,
-            &coverage::InstrumentCoverage,
-        ],
+        &[&promote_pass, &simplify::SimplifyCfg::PromoteConsts, &coverage::InstrumentCoverage],
         Some(MirPhase::Analysis(AnalysisPhase::Initial)),
     );
-
-    // Avoid over-capacity in the vectors of basic blocks, which can take up substantial memory.
-    // This costs a tiny bit of performance to save a lot of memory.
-    for bb in body.basic_blocks.as_mut_preserves_cfg() {
-        bb.statements.shrink_to_fit();
-    }
 
     lint_tail_expr_drop_order::run_lint(tcx, def, &body);
 
@@ -599,9 +566,7 @@ fn mir_drops_elaborated_and_const_checked(tcx: TyCtxt<'_>, def: LocalDefId) -> &
     }
 
     let root = tcx.typeck_root_def_id_local(def);
-    if !tcx.is_synthetic_mir(root)
-        && let Err(e) = tcx.check_transmutes(root)
-    {
+    if let Err(e) = tcx.check_transmutes(root) {
         body.tainted_by_errors = Some(e);
     }
 
@@ -673,10 +638,6 @@ fn run_analysis_cleanup_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
     ];
 
     pm::run_passes(tcx, body, passes, Some(MirPhase::Analysis(AnalysisPhase::PostCleanup)));
-    // `PostAnalysisNormalize` is the pass that puts a body into `TypingMode::PostAnalysis`.
-    // It has to be run here because moving it earlier or later would cause `validate-mir`
-    // to fail due to mismatched typing envs.
-    pm::run_passes(tcx, body, &[&post_analysis_normalize::PostAnalysisNormalize], None);
 }
 
 /// Returns the sequence of passes that lowers analysis to runtime MIR.
@@ -684,6 +645,8 @@ fn run_runtime_lowering_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
     let passes: &[&dyn MirPass<'tcx>] = &[
         // These next passes must be executed together.
         &add_call_guards::CriticalCallEdges,
+        // Must be done before drop elaboration because we need to drop opaque types, too.
+        &post_analysis_normalize::PostAnalysisNormalize,
         // Calling this after `PostAnalysisNormalize` ensures that we don't deal with opaque types.
         &add_subtyping_projections::Subtyper,
         &elaborate_drops::ElaborateDrops,
@@ -798,8 +761,6 @@ pub(crate) fn run_optimization_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'
             &copy_prop::CopyProp,
             &dead_store_elimination::DeadStoreElimination::Final,
             &dest_prop::DestinationPropagation,
-            &tail_copy_to_move::TailCopyToMove,
-            &move_elimination::MoveElimination,
             &simplify::SimplifyLocals::Final,
             &multiple_return_terminators::MultipleReturnTerminators,
             // Some cleanup necessary at least for LLVM and potentially other codegen backends.
@@ -850,7 +811,7 @@ fn inner_optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> Body<'_> {
     // If `mir_drops_elaborated_and_const_checked` found that the current body has unsatisfiable
     // predicates, it will shrink the MIR to a single `unreachable` terminator.
     // More generally, if MIR is a lone `unreachable`, there is nothing to optimize.
-    if let TerminatorKind::Unreachable = body.basic_blocks[START_BLOCK].terminator.kind
+    if let TerminatorKind::Unreachable = body.basic_blocks[START_BLOCK].terminator().kind
         && body.basic_blocks[START_BLOCK].statements.is_empty()
     {
         return body;

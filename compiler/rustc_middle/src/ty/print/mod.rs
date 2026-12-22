@@ -32,7 +32,7 @@ pub trait Printer<'tcx>: Sized {
     fn print_def_path(
         &mut self,
         def_id: DefId,
-        args: ty::GenericArgs<'tcx>,
+        args: &'tcx [GenericArg<'tcx>],
     ) -> Result<(), PrintError> {
         self.default_print_def_path(def_id, args)
     }
@@ -41,7 +41,7 @@ pub trait Printer<'tcx>: Sized {
     fn print_impl_path(
         &mut self,
         impl_def_id: DefId,
-        args: ty::GenericArgs<'tcx>,
+        args: &'tcx [GenericArg<'tcx>],
     ) -> Result<(), PrintError> {
         let tcx = self.tcx();
         let self_ty = tcx.type_of(impl_def_id);
@@ -115,7 +115,7 @@ pub trait Printer<'tcx>: Sized {
     fn print_path_with_generic_args(
         &mut self,
         print_prefix: impl FnOnce(&mut Self) -> Result<(), PrintError>,
-        args: ty::GenericArgs<'tcx>,
+        args: &[GenericArg<'tcx>],
     ) -> Result<(), PrintError>;
 
     /// Appends a representation of a qualified path segment, e.g. `<OsString as From<&T>>`.
@@ -129,13 +129,10 @@ pub trait Printer<'tcx>: Sized {
     fn print_coroutine_with_kind(
         &mut self,
         def_id: DefId,
-        parent_args: ty::GenericArgs<'tcx>,
+        parent_args: &'tcx [GenericArg<'tcx>],
         kind: Ty<'tcx>,
     ) -> Result<(), PrintError> {
-        self.print_path_with_generic_args(
-            |p| p.print_def_path(def_id, parent_args),
-            self.tcx().mk_args(&[kind.into()]),
-        )
+        self.print_path_with_generic_args(|p| p.print_def_path(def_id, parent_args), &[kind.into()])
     }
 
     fn reset_path(&mut self) -> Result<(), PrintError> {
@@ -151,7 +148,7 @@ pub trait Printer<'tcx>: Sized {
     fn default_print_def_path(
         &mut self,
         def_id: DefId,
-        args: ty::GenericArgs<'tcx>,
+        args: &'tcx [GenericArg<'tcx>],
     ) -> Result<(), PrintError> {
         let key = self.tcx().def_key(def_id);
         debug!(?key);
@@ -167,11 +164,11 @@ pub trait Printer<'tcx>: Sized {
             _ => {
                 let parent_def_id = DefId { index: key.parent.unwrap(), ..def_id };
 
-                let mut parent_args = args.as_slice();
+                let mut parent_args = args;
                 let mut trait_qualify_parent = false;
                 if !args.is_empty() {
                     let generics = self.tcx().generics_of(def_id);
-                    parent_args = &args.as_slice()[..generics.parent_count.min(args.len())];
+                    parent_args = &args[..generics.parent_count.min(args.len())];
 
                     match key.disambiguated_data.data {
                         DefPathData::Closure => {
@@ -185,7 +182,7 @@ pub trait Printer<'tcx>: Sized {
                             {
                                 return self.print_coroutine_with_kind(
                                     def_id,
-                                    self.tcx().mk_args(parent_args),
+                                    parent_args,
                                     args[parent_args.len()].expect_ty(),
                                 );
                             } else {
@@ -205,12 +202,10 @@ pub trait Printer<'tcx>: Sized {
                         // on top of the same path, but without its own generics.
                         _ => {
                             if !generics.is_own_empty() && args.len() >= generics.count() {
-                                let args =
-                                    generics.own_args_no_defaults(self.tcx(), args.as_slice());
-                                let parent_args = self.tcx().mk_args(parent_args);
+                                let args = generics.own_args_no_defaults(self.tcx(), args);
                                 return self.print_path_with_generic_args(
                                     |p| p.print_def_path(def_id, parent_args),
-                                    self.tcx().mk_args(args),
+                                    args,
                                 );
                             }
                         }
@@ -227,15 +222,17 @@ pub trait Printer<'tcx>: Sized {
                 let omit_parent = matches!(key.disambiguated_data.data, DefPathData::TypeNs(..))
                     && self.should_omit_parent_def_path(parent_def_id);
 
-                let parent_args = self.tcx().mk_args(parent_args);
                 self.print_path_with_simple(
                     |p: &mut Self| {
                         if omit_parent {
                             p.reset_path()?;
                             Ok(())
                         } else if trait_qualify_parent {
-                            let trait_ref =
-                                ty::TraitRef::new(p.tcx(), parent_def_id, parent_args.iter());
+                            let trait_ref = ty::TraitRef::new(
+                                p.tcx(),
+                                parent_def_id,
+                                parent_args.iter().copied(),
+                            );
                             p.print_path_with_qualified(trait_ref.self_ty(), Some(trait_ref))
                         } else {
                             p.print_def_path(parent_def_id, parent_args)
@@ -280,7 +277,7 @@ pub trait Printer<'tcx>: Sized {
             // trait-type, then fallback to a format that identifies
             // the module more clearly.
             self.print_path_with_impl(
-                |p| p.print_def_path(parent_def_id, ty::GenericArgs::empty()),
+                |p| p.print_def_path(parent_def_id, &[]),
                 self_ty,
                 impl_trait_ref,
             )
@@ -305,7 +302,7 @@ fn characteristic_def_id_of_type_cached<'a>(
     ty: Ty<'a>,
     visited: &mut SsoHashSet<Ty<'a>>,
 ) -> Option<DefId> {
-    match ty.kind() {
+    match *ty.kind() {
         ty::Adt(adt_def, _) => Some(adt_def.did()),
 
         ty::Dynamic(data, ..) => data.principal_def_id(),
@@ -347,9 +344,6 @@ fn characteristic_def_id_of_type_cached<'a>(
         | ty::Error(_)
         | ty::Never
         | ty::Float(_) => None,
-
-        // FIXME(scrabsha)
-        ty::View(..) => unimplemented!(),
     }
 }
 pub fn characteristic_def_id_of_type(ty: Ty<'_>) -> Option<DefId> {
@@ -403,10 +397,8 @@ impl<'tcx, P: Printer<'tcx> + std::fmt::Write> Print<P> for ty::ShimKind<'tcx> {
             ty::ShimKind::DropGlue(_, None) => cx.write_str("shim(None)"),
             ty::ShimKind::DropGlue(_, Some(ty)) => cx.write_str(&format!("shim(Some({ty}))")),
             ty::ShimKind::Clone(_, ty) => cx.write_str(&format!("shim({ty})")),
-            ty::ShimKind::FnAddrAsPtr(_, ty) => cx.write_str(&format!("shim({ty})")),
+            ty::ShimKind::FnPtrAsPtr(_, ty) => cx.write_str(&format!("shim({ty})")),
             ty::ShimKind::FnPtrFromPtr(_, ty) => cx.write_str(&format!("shim({ty})")),
-            ty::ShimKind::FnStaticInstance(_, ty) => cx.write_str(&format!("shim({ty})")),
-            ty::ShimKind::FnStaticAsPtr(_, ty) => cx.write_str(&format!("shim({ty})")),
             ty::ShimKind::FutureDropPoll(_, proxy_ty, impl_ty) => {
                 cx.write_str(&format!("dropshim({proxy_ty}-{impl_ty})"))
             }

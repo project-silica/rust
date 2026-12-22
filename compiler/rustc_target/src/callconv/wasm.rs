@@ -1,9 +1,9 @@
 use rustc_abi::{
-    BackendRepr, CanonAbi, Float, HasDataLayout, Integer, Primitive, Reg, RegKind, TagEncoding,
+    BackendRepr, Float, HasDataLayout, Integer, Primitive, Reg, RegKind, TagEncoding,
     TyAbiInterface, TyAndLayout, Variants,
 };
 
-use crate::callconv::{ArgAbi, ComputeCallConv};
+use crate::callconv::{ArgAbi, FnAbi};
 
 fn singleton_scalar<'a, Ty, C>(cx: &C, layout: TyAndLayout<'a, Ty>) -> Option<Reg>
 where
@@ -11,8 +11,7 @@ where
     C: HasDataLayout,
 {
     // The base case: a single scalar is a singleton scalar.
-    // We're only looking for scalar types that are non-ZST.
-    if !(layout.is_aggregate() || layout.peel_transparent_wrappers_from_non_1zst(cx).is_enum()) {
+    if !(layout.is_aggregate() || layout.peel_transparent_wrappers(cx).is_enum()) {
         let BackendRepr::Scalar(scalar) = layout.backend_repr else {
             return None;
         };
@@ -63,9 +62,7 @@ where
 {
     // An enum that is represented as an integer is not an aggregate to rust, but may still
     // need to be passed as one if its variants have any (even ZST) fields.
-    if !(val.layout.is_aggregate()
-        || val.layout.peel_transparent_wrappers_from_non_1zst(cx).is_enum())
-    {
+    if !(val.layout.is_aggregate() || val.layout.peel_transparent_wrappers(cx).is_enum()) {
         return false;
     }
 
@@ -124,22 +121,19 @@ where
 }
 
 /// The purpose of this ABI is to match the C ABI (aka clang) exactly.
-pub(crate) struct WasmCallConv;
-
-impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for WasmCallConv
+pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
-    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
-        Self
+    if !fn_abi.ret.is_ignore() {
+        classify_ret(cx, &mut fn_abi.ret);
     }
 
-    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
-        classify_ret(cx, ret);
-    }
-
-    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
+    for arg in fn_abi.args.iter_mut() {
+        if arg.is_ignore() {
+            continue;
+        }
         classify_arg(cx, arg);
     }
 }

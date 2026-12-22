@@ -2,42 +2,29 @@ use std::hash::Hash;
 
 use crate::data_structures::{HashMap, HashSet};
 
-const DEFAULT_CACHE_CUTOFF: u32 = 32;
+const CACHE_CUTOFF: u32 = 32;
 
 /// A hashmap which only starts hashing after ignoring the first few inputs.
 ///
-/// This is used in type folders because nearly all folded types are tiny.
-/// However, there are very rare incredibly large types for which caching is
-/// necessary to avoid hangs.
-///
-/// The default cutoff value should be fine for most situations. Change it only
-/// if you have benchmarked the code and found a better value.
+/// This is used in type folders as in nearly all cases caching is not worth it
+/// as nearly all folded types are tiny. However, there are very rare incredibly
+/// large types for which caching is necessary to avoid hangs.
 #[derive(Debug)]
-pub struct DelayedMap<K, V, const CUTOFF: u32 = DEFAULT_CACHE_CUTOFF> {
+pub struct DelayedMap<K, V> {
     cache: HashMap<K, V>,
     count: u32,
 }
 
-impl<K, V, const CUTOFF: u32> Default for DelayedMap<K, V, CUTOFF> {
+impl<K, V> Default for DelayedMap<K, V> {
     fn default() -> Self {
         DelayedMap { cache: Default::default(), count: 0 }
     }
 }
 
-impl<K: Hash + Eq, V, const CUTOFF: u32> DelayedMap<K, V, CUTOFF> {
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.cache.len()
-    }
-
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.cache.capacity()
-    }
-
+impl<K: Hash + Eq, V> DelayedMap<K, V> {
     #[inline(always)]
     pub fn insert(&mut self, key: K, value: V) -> bool {
-        if self.count >= CUTOFF {
+        if self.count >= CACHE_CUTOFF {
             self.cold_insert(key, value)
         } else {
             self.count += 1;
@@ -69,30 +56,22 @@ impl<K: Hash + Eq, V, const CUTOFF: u32> DelayedMap<K, V, CUTOFF> {
     }
 }
 
-/// A hashset which only starts hashing after ignoring the first few inputs.
-///
-/// This is used in type folders because nearly all folded types are tiny.
-/// However, there are very rare incredibly large types for which caching is
-/// necessary to avoid hangs.
-///
-/// The default cutoff value should be fine for most situations. Change it only
-/// if you have benchmarked the code and found a better value.
 #[derive(Debug)]
-pub struct DelayedSet<T, const CUTOFF: u32 = DEFAULT_CACHE_CUTOFF> {
+pub struct DelayedSet<T> {
     cache: HashSet<T>,
     count: u32,
 }
 
-impl<T, const CUTOFF: u32> Default for DelayedSet<T, CUTOFF> {
+impl<T> Default for DelayedSet<T> {
     fn default() -> Self {
         DelayedSet { cache: Default::default(), count: 0 }
     }
 }
 
-impl<T: Hash + Eq, const CUTOFF: u32> DelayedSet<T, CUTOFF> {
+impl<T: Hash + Eq> DelayedSet<T> {
     #[inline(always)]
     pub fn insert(&mut self, value: T) -> bool {
-        if self.count >= CUTOFF {
+        if self.count >= CACHE_CUTOFF {
             self.cold_insert(value)
         } else {
             self.count += 1;

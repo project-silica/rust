@@ -7,7 +7,7 @@ use std::collections::HashSet;
 pub struct MyStruct {
     pub parameters: HashSet<String, String>,
     //~^ NOTE `String` does not implement `BuildHasher`
-    //~| ERROR cannot compare `HashSet<String, String>`
+    //~| ERROR binary operation
     //~| HELP use a HashMap
 }
 

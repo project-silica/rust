@@ -1,4 +1,3 @@
-//@ compile-flags: --check-cfg 'cfg(feature, values(any()))'
 //@ compile-flags:--cfg feature="worricow"
 #![feature(doc_cfg)]
 #![crate_name = "xenogenous"]

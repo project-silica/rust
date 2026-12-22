@@ -1,17 +1,12 @@
 error[E0282]: type annotations needed
-  --> $DIR/ambiguous-arg.rs:7:12
+  --> $DIR/ambiguous-arg.rs:7:25
    |
 LL |       async |check, a, b| {
-   |  ____________^^^^^________-
+   |  _________________________^
 LL | |
 LL | |         temp.abs_diff(12);
 LL | |     };
-   | |_____- type must be known at this point
-   |
-help: consider giving this closure parameter an explicit type
-   |
-LL |     async |check: /* Type */, a, b| {
-   |                 ++++++++++++
+   | |_____^ cannot infer type
 
 error: aborting due to 1 previous error
 

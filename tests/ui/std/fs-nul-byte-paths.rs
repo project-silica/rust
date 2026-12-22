@@ -2,7 +2,7 @@
 
 //@ run-pass
 #![allow(deprecated)]
-//@ ignore-wasm no cwd
+//@ ignore-wasm32 no cwd
 //@ ignore-sgx no files
 
 use std::{fs, io};

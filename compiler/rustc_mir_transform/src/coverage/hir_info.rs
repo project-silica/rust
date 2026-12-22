@@ -36,7 +36,7 @@ pub(crate) fn extract_hir_info<'tcx>(
         // Use the original coroutine body instead. These synthetic bodies are
         // created with a coroutine type, so we can inspect that type as-is.
         if tcx.is_synthetic_mir(def_id) {
-            match tcx.type_of(def_id).instantiate_identity().skip_normalization().kind() {
+            match *tcx.type_of(def_id).instantiate_identity().skip_normalization().kind() {
                 ty::Coroutine(coroutine_def_id, _) => def_id = coroutine_def_id.expect_local(),
                 _ => def_id = tcx.local_parent(def_id),
             }
@@ -70,7 +70,7 @@ pub(crate) fn extract_hir_info<'tcx>(
         let source_map = tcx.sess.source_map();
         let file_idx = |span: Span| source_map.lookup_source_file_idx(span.lo());
 
-        fn_sig_span.ctxt() == body_span.ctxt()
+        fn_sig_span.eq_ctxt(body_span)
             && fn_sig_span.hi() <= body_span.lo()
             && file_idx(fn_sig_span) == file_idx(body_span)
     });

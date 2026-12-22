@@ -2,7 +2,7 @@ use crate::ffi::OsString;
 use crate::os::unix::ffi::OsStringExt;
 use crate::path::{Path, PathBuf};
 use crate::sys::cvt;
-pub use crate::sys::helpers::run_path_with_cstr as with_native_path;
+use crate::sys::helpers::run_path_with_cstr;
 use crate::{io, ptr};
 
 path_separator_bytes!(b'/', b'\\');
@@ -41,7 +41,7 @@ const CCP_WIN_A_TO_POSIX: libc::c_uint = 2;
 
 /// Make a POSIX path absolute.
 pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
-    with_native_path(path, &|path| {
+    run_path_with_cstr(path, &|path| {
         let conv = CCP_WIN_A_TO_POSIX;
         let size = cvt(unsafe { cygwin_conv_path(conv, path.as_ptr(), ptr::null_mut(), 0) })?;
         // If success, size should not be 0.

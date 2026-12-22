@@ -9,7 +9,6 @@
 
 // tidy-alphabetical-start
 #![expect(internal_features)]
-#![feature(default_field_values)]
 #![feature(iter_intersperse)]
 #![feature(rustc_attrs)]
 // tidy-alphabetical-end

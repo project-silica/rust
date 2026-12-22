@@ -3,7 +3,7 @@
 // Run-time:
 //   status: 2
 
-#![feature(no_core, rustc_private)]
+#![feature(no_core)]
 #![no_std]
 #![no_core]
 #![no_main]

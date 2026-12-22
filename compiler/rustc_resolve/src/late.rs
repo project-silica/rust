@@ -12,12 +12,10 @@ use std::debug_assert_matches;
 use std::mem::{replace, swap, take};
 use std::ops::{ControlFlow, Range};
 
-use rustc_ast::attr::AttributeExt;
 use rustc_ast::visit::{
     AssocCtxt, BoundKind, FnCtxt, FnKind, Visitor, try_visit, visit_opt, walk_list,
 };
 use rustc_ast::*;
-use rustc_attr_ir::target::Target;
 use rustc_data_structures::either::Either;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap};
 use rustc_data_structures::unord::{UnordMap, UnordSet};
@@ -36,11 +34,9 @@ use rustc_middle::middle::resolve::{
 };
 use rustc_middle::middle::resolve_bound_vars::Set1;
 use rustc_middle::ty::{AssocTag, Visibility};
+use rustc_session::config::ResolveDocLinks;
 use rustc_session::diagnostics::feature_err;
-use rustc_session::output::ResolveDocLinks;
-use rustc_span::{
-    BytePos, DUMMY_SP, Ident, ParentlessSpan, Span, Spanned, Symbol, bug, kw, respan, span_bug, sym,
-};
+use rustc_span::{BytePos, DUMMY_SP, Ident, Span, Spanned, Symbol, bug, kw, respan, span_bug, sym};
 use rustc_structures::CrateType;
 use smallvec::{SmallVec, smallvec};
 use thin_vec::ThinVec;
@@ -53,11 +49,8 @@ use crate::{
 };
 
 mod diagnostics;
-mod lang_items;
-pub(super) mod weak_lang_items;
 
 use diagnostics::{ElisionFnParameter, LifetimeElisionCandidate, MissingLifetime};
-pub(super) use lang_items::{Duplicate, collect_item};
 
 #[derive(Copy, Clone, Debug)]
 struct BindingInfo {
@@ -225,12 +218,6 @@ pub(crate) enum RibKind<'ra> {
     /// We passed through a function, closure or coroutine signature. Disallow labels.
     FnOrCoroutine,
 
-    MoveExpr {
-        first_rib: usize,
-        move_expr_span: Span,
-        scope_span: Span,
-    },
-
     /// We passed through an item scope. Disallow upvars.
     Item(HasGenericParams, DefKind),
 
@@ -276,7 +263,6 @@ impl RibKind<'_> {
             RibKind::Normal
             | RibKind::Block(..)
             | RibKind::FnOrCoroutine
-            | RibKind::MoveExpr { .. }
             | RibKind::ConstantItem(..)
             | RibKind::Module(_)
             | RibKind::MacroDefinition(_)
@@ -458,8 +444,6 @@ pub(crate) enum AliasPossibility {
 pub(crate) enum PathSource<'a, 'ast, 'ra> {
     /// Type paths `Path`.
     Type,
-    /// Type or constant in a `PathSegment` argument.
-    TypeParam,
     /// Trait paths in bounds or impls.
     Trait(AliasPossibility),
     /// Expression paths `path`, with optional parent context.
@@ -495,7 +479,6 @@ impl PathSource<'_, '_, '_> {
     fn namespace(self) -> Namespace {
         match self {
             PathSource::Type
-            | PathSource::TypeParam
             | PathSource::Trait(_)
             | PathSource::Struct(_)
             | PathSource::DefineOpaques
@@ -515,7 +498,6 @@ impl PathSource<'_, '_, '_> {
     fn defer_to_typeck(self) -> bool {
         match self {
             PathSource::Type
-            | PathSource::TypeParam
             | PathSource::Expr(..)
             | PathSource::Pat
             | PathSource::Struct(_)
@@ -536,7 +518,6 @@ impl PathSource<'_, '_, '_> {
         match &self {
             PathSource::DefineOpaques => "type alias or associated type with opaqaue types",
             PathSource::Type => "type",
-            PathSource::TypeParam => "type or constant",
             PathSource::Trait(_) => "trait",
             PathSource::Pat => "unit struct, unit variant or constant",
             PathSource::Struct(_) => "struct, variant or union type",
@@ -608,28 +589,6 @@ impl PathSource<'_, '_, '_> {
                         | DefKind::AssocTy
                         | DefKind::TyParam
                         | DefKind::OpaqueTy
-                        | DefKind::ForeignTy,
-                    _,
-                ) | Res::PrimTy(..)
-                    | Res::SelfTyParam { .. }
-                    | Res::SelfTyAlias { .. }
-            ),
-            PathSource::TypeParam => matches!(
-                res,
-                Res::Def(
-                    DefKind::Struct
-                        | DefKind::Union
-                        | DefKind::Enum
-                        | DefKind::Trait
-                        | DefKind::TraitAlias
-                        | DefKind::TyAlias
-                        | DefKind::AssocTy
-                        | DefKind::TyParam
-                        | DefKind::OpaqueTy
-                        | DefKind::AnonConst
-                        | DefKind::AssocConst
-                        | DefKind::Const
-                        | DefKind::ConstParam
                         | DefKind::ForeignTy,
                     _,
                 ) | Res::PrimTy(..)
@@ -708,8 +667,8 @@ impl PathSource<'_, '_, '_> {
         match (self, has_unexpected_resolution) {
             (PathSource::Trait(_), true) => E0404,
             (PathSource::Trait(_), false) => E0405,
-            (PathSource::Type | PathSource::DefineOpaques | PathSource::TypeParam, true) => E0573,
-            (PathSource::Type | PathSource::DefineOpaques | PathSource::TypeParam, false) => E0425,
+            (PathSource::Type | PathSource::DefineOpaques, true) => E0573,
+            (PathSource::Type | PathSource::DefineOpaques, false) => E0425,
             (PathSource::Struct(_), true) => E0574,
             (PathSource::Struct(_), false) => E0422,
             (PathSource::Expr(..), true)
@@ -837,7 +796,7 @@ pub(crate) struct DiagMetadata<'ast> {
     current_impl_item: Option<&'ast AssocItem>,
 
     /// When processing impl trait
-    currently_processing_impl_trait: Option<(&'ast TraitRef, &'ast Ty)>,
+    currently_processing_impl_trait: Option<(TraitRef, Ty)>,
 
     /// Accumulate the errors due to missed lifetime elision,
     /// and report them all at once for each function.
@@ -852,8 +811,6 @@ struct LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
 
     /// The current set of local scopes for types and values.
     ribs: PerNS<Vec<Rib<'ra>>>,
-
-    move_expr_scopes: Vec<Option<(usize, Span)>>,
 
     /// Previous popped `rib`, only used for diagnostic.
     last_block_rib: Option<Rib<'ra>>,
@@ -872,7 +829,7 @@ struct LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
     lifetime_elision_candidates: Option<Vec<(LifetimeRes, LifetimeElisionCandidate)>>,
 
     /// The trait that the current context can refer to.
-    current_trait_ref: Option<(Module<'ra>, &'ast TraitRef)>,
+    current_trait_ref: Option<(Module<'ra>, TraitRef)>,
 
     /// Fields used to add information to diagnostic errors.
     diag_metadata: Box<DiagMetadata<'ast>>,
@@ -916,9 +873,7 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
         // Always report errors in items we just entered.
         let old_ignore = replace(&mut self.in_func_body, false);
         with_owner(self, item.id, |this| {
-            this.with_move_expr_scope(None, |this| {
-                this.with_lifetime_rib(LifetimeRibKind::Item, |this| this.resolve_item(item))
-            })
+            this.with_lifetime_rib(LifetimeRibKind::Item, |this| this.resolve_item(item))
         });
         self.in_func_body = old_ignore;
         self.diag_metadata.current_item = prev;
@@ -968,7 +923,7 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
         let prev = self.diag_metadata.current_trait_object;
         let prev_ty = self.diag_metadata.current_type_path;
         match &ty.kind {
-            TyKind::Ref(None, ..) | TyKind::PinnedRef(None, ..) => {
+            TyKind::Ref(None, _) | TyKind::PinnedRef(None, _) => {
                 // Elided lifetime in reference: we resolve as if there was some lifetime `'_` with
                 // NodeId `ty.id`.
                 // This span will be used in case of elision failure.
@@ -1082,7 +1037,7 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
                 self.visit_ty(element_ty);
                 self.resolve_anon_const(length, AnonConstKind::ArrayLength);
             }
-            TyKind::Gca(expr) => self.resolve_anon_const_manual(
+            TyKind::GcaMacro(expr) => self.resolve_anon_const_manual(
                 true,
                 AnonConstKind::ConstArg(IsRepeatExpr::No),
                 |this| this.resolve_expr(expr, None),
@@ -1136,13 +1091,6 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
         with_owner(self, foreign_item.id, |this| {
             this.resolve_doc_links(&foreign_item.attrs, MaybeExported::Ok(foreign_item.id));
             let def_kind = this.r.tcx.def_kind(this.r.current_owner.def_id);
-            this.check_for_lang(
-                Target::from_foreign_item_kind(&foreign_item.kind),
-                this.r.current_owner.def_id,
-                &foreign_item.attrs,
-                foreign_item.span,
-                None,
-            );
             match foreign_item.kind {
                 ForeignItemKind::TyAlias(TyAlias { ref generics, .. }) => {
                     this.with_generic_param_rib(
@@ -1183,26 +1131,10 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
                 self.visit_fn_header(&sig.header);
                 self.visit_ident(ident);
                 self.visit_generics(generics);
-                // Resolve arg position const param types using const param type rules.
-                self.with_lifetime_rib(LifetimeRibKind::AnonymousReportError, |this| {
-                    for param in &sig.decl.inputs {
-                        if !param.is_const_param() {
-                            continue;
-                        }
-                        this.resolve_const_param_type(&param.ty);
-                    }
-                });
-
-                // Skip const params here since they're not locals and shouldn't
-                // participate in lifetime elision.
                 self.resolve_fn_signature(
                     fn_id,
                     sig.decl.has_self(),
-                    sig.decl
-                        .inputs
-                        .iter()
-                        .filter(|param| !param.is_const_param())
-                        .map(|Param { ty, .. }| (None, &**ty)),
+                    sig.decl.inputs.iter().map(|Param { ty, .. }| (None, &**ty)),
                     &sig.decl.output,
                     false,
                 );
@@ -1227,14 +1159,6 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
                 match fn_kind {
                     FnKind::Fn(_, _, Fn { sig, generics, contract, body, .. }) => {
                         this.visit_generics(generics);
-                        this.with_lifetime_rib(LifetimeRibKind::AnonymousReportError, |this| {
-                            for param in &sig.decl.inputs {
-                                if !param.is_const_param() {
-                                    continue;
-                                }
-                                this.resolve_const_param_type(&param.ty);
-                            }
-                        });
 
                         let declaration = &sig.decl;
                         this.resolve_fn_signature(
@@ -1243,7 +1167,6 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
                             declaration
                                 .inputs
                                 .iter()
-                                .filter(|param| !param.is_const_param())
                                 .map(|Param { pat, ty, .. }| (Some(&**pat), &**ty)),
                             &declaration.output,
                             sig.header.coroutine_marker.is_some(),
@@ -1562,13 +1485,6 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
         self.visit_vis(&v.vis);
         self.visit_ident(&v.ident);
         self.visit_variant_data(&v.data);
-        self.check_for_lang(
-            Target::Variant,
-            self.r.current_owner.node_id_to_def_id[&v.id],
-            &v.attrs,
-            v.span,
-            None,
-        );
         if let Some(discr) = &v.disr_expr {
             self.resolve_anon_const(discr, AnonConstKind::EnumDiscriminant);
         }
@@ -1585,6 +1501,37 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
         if let Some(v) = f.default_value() {
             self.resolve_anon_const(v, AnonConstKind::FieldDefaultValue);
         }
+    }
+
+    fn visit_test_binder_forall(&mut self, forall: &'ast TestBinderForall) {
+        self.with_generic_param_rib(
+            &forall.generics.params,
+            RibKind::Normal,
+            forall.node_id,
+            LifetimeBinderKind::WhereBound,
+            forall.span,
+            |this| {
+                this.visit_generics(&forall.generics);
+                this.visit_test_binder_body(&forall.body)
+            },
+        );
+        // exit assertions don't have the bound vars in scope
+        if let Some(assert_on_exit) = &forall.assert_on_exit {
+            for constraint in assert_on_exit {
+                self.visit_test_binder_constraint(constraint);
+            }
+        }
+    }
+
+    fn visit_test_binder_exists(&mut self, exists: &'ast TestBinderExists) {
+        self.with_generic_param_rib(
+            &exists.params,
+            RibKind::Normal,
+            exists.node_id,
+            LifetimeBinderKind::WhereBound,
+            exists.span,
+            |this| visit::walk_test_binder_exists(this, exists),
+        );
     }
 
     fn visit_test_binder_bound_type_constraint(
@@ -1617,7 +1564,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                 type_ns: vec![Rib::new(start_rib_kind)],
                 macro_ns: vec![Rib::new(start_rib_kind)],
             },
-            move_expr_scopes: Vec::new(),
             last_block_rib: None,
             label_ribs: Vec::new(),
             lifetime_ribs: Vec::new(),
@@ -1717,51 +1663,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         ret
     }
 
-    fn resolve_const_param_type(&mut self, ty: &'ast Ty) {
-        if self.r.features.generic_const_parameter_types() {
-            self.visit_ty(ty)
-        } else {
-            self.ribs[TypeNS].push(Rib::new(RibKind::ConstParamTy));
-            self.ribs[ValueNS].push(Rib::new(RibKind::ConstParamTy));
-            self.with_lifetime_rib(LifetimeRibKind::ConstParamTy, |this| this.visit_ty(ty));
-            self.ribs[TypeNS].pop().unwrap();
-            self.ribs[ValueNS].pop().unwrap();
-        }
-    }
-
-    fn with_move_expr_scope<T>(
-        &mut self,
-        scope_span: Option<Span>,
-        work: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        if !self.r.features.move_expr() {
-            return work(self);
-        }
-        let scope = scope_span.map(|span| (self.ribs[ValueNS].len(), span));
-        self.move_expr_scopes.push(scope);
-        let result = work(self);
-        self.move_expr_scopes.pop();
-        result
-    }
-
-    fn with_move_expr_initializer<T>(
-        &mut self,
-        move_expr_span: Span,
-        work: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let Some(Some((first_rib, scope_span))) = self.move_expr_scopes.last().copied() else {
-            return work(self);
-        };
-        self.move_expr_scopes.pop();
-        let result = self.with_rib(
-            ValueNS,
-            RibKind::MoveExpr { first_rib, move_expr_span, scope_span },
-            work,
-        );
-        self.move_expr_scopes.push(Some((first_rib, scope_span)));
-        result
-    }
-
     fn visit_generic_params(&mut self, params: &'ast [GenericParam], add_self_upper: bool) {
         // For type parameter defaults, we have to ban access
         // to following type parameters, as the GenericArgs can only
@@ -1853,7 +1754,17 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
 
                         this.ribs[TypeNS].push(forward_ty_ban_rib_const_param_ty);
                         this.ribs[ValueNS].push(forward_const_ban_rib_const_param_ty);
-                        this.resolve_const_param_type(ty);
+                        if this.r.features.generic_const_parameter_types() {
+                            this.visit_ty(ty)
+                        } else {
+                            this.ribs[TypeNS].push(Rib::new(RibKind::ConstParamTy));
+                            this.ribs[ValueNS].push(Rib::new(RibKind::ConstParamTy));
+                            this.with_lifetime_rib(LifetimeRibKind::ConstParamTy, |this| {
+                                this.visit_ty(ty)
+                            });
+                            this.ribs[TypeNS].pop().unwrap();
+                            this.ribs[ValueNS].pop().unwrap();
+                        }
                         forward_const_ban_rib_const_param_ty = this.ribs[ValueNS].pop().unwrap();
                         forward_ty_ban_rib_const_param_ty = this.ribs[TypeNS].pop().unwrap();
 
@@ -2065,8 +1976,8 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                         // are we trying to use an anonymous lifetime
                         // on a non GAT associated trait type?
                         if !self.in_func_body
-                            && let Some((module, _)) = self.current_trait_ref
-                            && let Some(ty) = self.diag_metadata.current_self_type
+                            && let Some((module, _)) = &self.current_trait_ref
+                            && let Some(ty) = &self.diag_metadata.current_self_type
                             && Some(true) == self.diag_metadata.in_non_gat_assoc_type
                             && let crate::ModuleKind::Def(DefKind::Trait, trait_id, _, _) =
                                 module.kind
@@ -2205,8 +2116,8 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                 type Result = ControlFlow<Span>;
 
                 fn visit_ty(&mut self, ty: &'ast ast::Ty) -> Self::Result {
-                    if let ast::TyKind::Ref(None, inner_ty, _) = &ty.kind {
-                        return ControlFlow::Break(inner_ty.span.shrink_to_lo());
+                    if let ast::TyKind::Ref(None, mut_ty) = &ty.kind {
+                        return ControlFlow::Break(mut_ty.ty.span.shrink_to_lo());
                     }
                     visit::walk_ty(self, ty)
                 }
@@ -2360,7 +2271,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                 PathSource::Trait(..)
                 | PathSource::TraitItem(..)
                 | PathSource::Type
-                | PathSource::TypeParam
                 | PathSource::PreciseCapturingArg(..)
                 | PathSource::ReturnTypeNotation
                 | PathSource::Macro
@@ -2746,7 +2656,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         impl<'ra> Visitor<'ra> for FindReferenceVisitor<'_, '_, '_> {
             fn visit_ty(&mut self, ty: &'ra Ty) {
                 trace!("FindReferenceVisitor considering ty={:?}", ty);
-                if let TyKind::Ref(lt, ..) | TyKind::PinnedRef(lt, ..) = ty.kind {
+                if let TyKind::Ref(lt, _) | TyKind::PinnedRef(lt, _) = ty.kind {
                     // See if anything inside the &thing contains Self
                     let mut visitor =
                         SelfVisitor { r: self.r, impl_self: self.impl_self, self_found: false };
@@ -2950,43 +2860,15 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
     }
 
     fn resolve_item(&mut self, item: &'ast Item) {
-        let mut mod_inner_attrs_start = None;
-        match item.kind {
-            ItemKind::Mod(..) => {
-                // We only handle outer attributes which can contain intra-doc links (doc comments
-                // and `deprecated`) for modules here.
-                let attrs = if let Some(pos) = item.attrs.iter().position(|a| {
-                    a.doc_resolution_scope().is_some_and(|style| style == AttrStyle::Inner)
-                    || matches!(
-                        a.kind,
-                        AttrKind::Normal(ref n)
-                            if n.item.name() == Some(sym::deprecated) && a.style == AttrStyle::Inner)
-                }) {
-                    mod_inner_attrs_start = Some(pos);
-                    &item.attrs[..pos]
-                } else {
-                    &item.attrs
-                };
-                self.resolve_doc_links(attrs, MaybeExported::Ok(item.id));
-            }
-            ItemKind::Impl(..) | ItemKind::Use(..) => {}
-            _ => {
-                self.resolve_doc_links(&item.attrs, MaybeExported::Ok(item.id));
-            }
+        let mod_inner_docs =
+            matches!(item.kind, ItemKind::Mod(..)) && rustdoc::inner_docs(&item.attrs);
+        if !mod_inner_docs && !matches!(item.kind, ItemKind::Impl(..) | ItemKind::Use(..)) {
+            self.resolve_doc_links(&item.attrs, MaybeExported::Ok(item.id));
         }
 
         debug!("(resolving item) resolving {:?} ({:?})", item.kind.ident(), item.kind);
 
         let def_kind = self.r.tcx.def_kind(self.r.current_owner.def_id);
-
-        self.check_for_lang(
-            Target::from_ast_item(item),
-            self.r.current_owner.def_id,
-            &item.attrs,
-            item.span,
-            item.opt_generics(),
-        );
-
         match &item.kind {
             ItemKind::TyAlias(TyAlias { generics, .. }) => {
                 self.with_generic_param_rib(
@@ -2999,10 +2881,9 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                 );
             }
 
-            ItemKind::Fn(Fn { generics, define_opaque, sig, .. }) => {
-                self.with_const_and_generic_param_rib(
+            ItemKind::Fn(Fn { generics, define_opaque, .. }) => {
+                self.with_generic_param_rib(
                     &generics.params,
-                    &sig.decl.inputs,
                     RibKind::Item(HasGenericParams::Yes(generics.span), def_kind),
                     item.id,
                     LifetimeBinderKind::Function,
@@ -3076,14 +2957,9 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                 let orig_module = replace(&mut self.parent_scope.module, module);
                 self.with_rib(ValueNS, RibKind::Module(module.expect_local()), |this| {
                     this.with_rib(TypeNS, RibKind::Module(module.expect_local()), |this| {
-                        // Outer doc comments were already handled above, now we handle
-                        // inner doc comments.
-                        let attrs = if let Some(pos) = mod_inner_attrs_start {
-                            &item.attrs[pos..]
-                        } else {
-                            &[]
-                        };
-                        this.resolve_doc_links(attrs, MaybeExported::Ok(item.id));
+                        if mod_inner_docs {
+                            this.resolve_doc_links(&item.attrs, MaybeExported::Ok(item.id));
+                        }
                         let old_macro_rules = this.parent_scope.macro_rules;
                         visit::walk_item(this, item);
                         // Maintain macro_rules scopes in the same way as during early resolution
@@ -3233,12 +3109,9 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         }
     }
 
-    /// Same as `with_generic_param_rib`, but also registers arg position const
-    /// params from `fn_inputs` in the same rib.
-    fn with_const_and_generic_param_rib<F>(
+    fn with_generic_param_rib<F>(
         &mut self,
         params: &[GenericParam],
-        fn_inputs: &[Param],
         kind: RibKind<'ra>,
         binder: NodeId,
         generics_kind: LifetimeBinderKind,
@@ -3255,11 +3128,8 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         let mut function_value_rib = Rib::new(kind);
         let mut function_lifetime_rib = LifetimeRib::new(lifetime_kind);
 
-        let const_params =
-            fn_inputs.iter().filter(|param| param.is_const_param()).collect::<Vec<_>>();
-
         // Only check for shadowed bindings if we're declaring new params.
-        if !params.is_empty() || !const_params.is_empty() {
+        if !params.is_empty() {
             let mut seen_bindings = FxHashMap::default();
             // Store all seen lifetimes names from outer scopes.
             let mut seen_lifetimes = FxHashSet::default();
@@ -3399,36 +3269,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                 self.r.record_partial_res(param.id, PartialRes::new(res));
                 rib.bindings.insert(ident, res);
             }
-
-            for param in const_params {
-                let const_ident = param.const_param_ident().unwrap();
-                let ident = const_ident.normalize_to_macros_2_0();
-                debug!("with_generic_param_rib: {}", param.id);
-
-                match seen_bindings.entry(ident) {
-                    Entry::Occupied(entry) => {
-                        let span = *entry.get();
-                        let err = ResolutionError::NameAlreadyUsedInParameterList(ident, span);
-                        self.r.report_error(const_ident.span, err);
-                        // Taint the resolution in case of errors to prevent follow up errors in typeck
-                        self.r.record_partial_res(param.id, PartialRes::new(Res::Err));
-                        function_value_rib.bindings.insert(ident, Res::Err);
-                        continue;
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(const_ident.span);
-                    }
-                }
-                let def_id = self.r.local_def_id(param.id);
-                let res = match kind {
-                    RibKind::Item(..) | RibKind::AssocItem => {
-                        Res::Def(DefKind::ConstParam, def_id.to_def_id())
-                    }
-                    _ => span_bug!(const_ident.span, "Unexpected rib kind {:?}", kind),
-                };
-                self.r.record_partial_res(param.id, PartialRes::new(res));
-                function_value_rib.bindings.insert(ident, res);
-            }
         }
 
         self.lifetime_ribs.push(function_lifetime_rib);
@@ -3455,28 +3295,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         {
             self.maybe_report_lifetime_uses(generics_span, params)
         }
-    }
-
-    fn with_generic_param_rib<F>(
-        &mut self,
-        params: &[GenericParam],
-        kind: RibKind<'ra>,
-        binder: NodeId,
-        generics_kind: LifetimeBinderKind,
-        generics_span: Span,
-        f: F,
-    ) where
-        F: FnOnce(&mut Self),
-    {
-        self.with_const_and_generic_param_rib(
-            params,
-            &[],
-            kind,
-            binder,
-            generics_kind,
-            generics_span,
-            f,
-        );
     }
 
     fn with_label_rib(&mut self, kind: RibKind<'ra>, f: impl FnOnce(&mut Self)) {
@@ -3569,30 +3387,19 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
     }
 
     fn resolve_trait_item(&mut self, item: &'ast Item<AssocItemKind>) {
-        let walk_assoc_item = |this: &mut Self,
-                               generics: &Generics,
-                               kind,
-                               item: &'ast AssocItem,
-                               fn_inputs: &[Param]| {
-            this.with_const_and_generic_param_rib(
-                &generics.params,
-                fn_inputs,
-                RibKind::AssocItem,
-                item.id,
-                kind,
-                generics.span,
-                |this| visit::walk_assoc_item(this, item, AssocCtxt::Trait),
-            );
-        };
+        let walk_assoc_item =
+            |this: &mut Self, generics: &Generics, kind, item: &'ast AssocItem| {
+                this.with_generic_param_rib(
+                    &generics.params,
+                    RibKind::AssocItem,
+                    item.id,
+                    kind,
+                    generics.span,
+                    |this| visit::walk_assoc_item(this, item, AssocCtxt::Trait),
+                );
+            };
 
         self.resolve_doc_links(&item.attrs, MaybeExported::Ok(item.id));
-        self.check_for_lang(
-            Target::from_assoc_item_kind(&item.kind, AssocCtxt::Trait),
-            self.r.current_owner.def_id,
-            &item.attrs,
-            item.span,
-            item.opt_generics(),
-        );
         match &item.kind {
             AssocItemKind::Const(ast::ConstItem { generics, ty, body, define_opaque, .. }) => {
                 self.with_generic_param_rib(
@@ -3626,14 +3433,8 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
 
                 self.resolve_define_opaques(define_opaque);
             }
-            AssocItemKind::Fn(Fn { generics, define_opaque, sig, .. }) => {
-                walk_assoc_item(
-                    self,
-                    generics,
-                    LifetimeBinderKind::Function,
-                    item,
-                    &sig.decl.inputs,
-                );
+            AssocItemKind::Fn(Fn { generics, define_opaque, .. }) => {
+                walk_assoc_item(self, generics, LifetimeBinderKind::Function, item);
 
                 self.resolve_define_opaques(define_opaque);
             }
@@ -3649,7 +3450,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             }
             AssocItemKind::Type(TyAlias { generics, .. }) => self
                 .with_lifetime_rib(LifetimeRibKind::AnonymousReportError, |this| {
-                    walk_assoc_item(this, generics, LifetimeBinderKind::Item, item, &[])
+                    walk_assoc_item(this, generics, LifetimeBinderKind::Item, item)
                 }),
             AssocItemKind::MacCall(_) | AssocItemKind::DelegationMac(..) => {
                 panic!("unexpanded macro in resolve!")
@@ -3660,7 +3461,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
     /// This is called to resolve a trait reference from an `impl` (i.e., `impl Trait for Foo`).
     fn with_optional_trait_ref<T>(
         &mut self,
-        opt_trait_ref: Option<&'ast TraitRef>,
+        opt_trait_ref: Option<&TraitRef>,
         self_type: &'ast Ty,
         f: impl FnOnce(&mut Self, Option<DefId>) -> T,
     ) -> T {
@@ -3668,7 +3469,8 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         let mut new_id = None;
         if let Some(trait_ref) = opt_trait_ref {
             let path: Vec<_> = Segment::from_path(&trait_ref.path);
-            self.diag_metadata.currently_processing_impl_trait = Some((trait_ref, self_type));
+            self.diag_metadata.currently_processing_impl_trait =
+                Some((trait_ref.clone(), self_type.clone()));
             let res = self.smart_resolve_path_fragment(
                 &None,
                 &path,
@@ -3680,7 +3482,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             self.diag_metadata.currently_processing_impl_trait = None;
             if let Some(def_id) = res.expect_full_res().opt_def_id() {
                 new_id = Some(def_id);
-                new_val = Some((self.r.expect_module(def_id), trait_ref));
+                new_val = Some((self.r.expect_module(def_id), trait_ref.clone()));
             }
         }
         let original_trait_ref = replace(&mut self.current_trait_ref, new_val);
@@ -3795,48 +3597,21 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         constraints: &'ast TestBinderConstraints,
         item_id: NodeId,
     ) {
-        fn collect_params(body: &TestBinderBody, params: &mut Vec<GenericParam>) {
-            for item in &body.items {
-                match item {
-                    TestBinderItem::Forall(item) => {
-                        params.extend(item.generics.params.iter().cloned());
-                        collect_params(&item.body, params);
-                    }
-                    TestBinderItem::Exists(item) => {
-                        params.extend(item.params.iter().cloned());
-                        collect_params(&item.body, params);
-                    }
-                    TestBinderItem::RegionEquality { .. }
-                    | TestBinderItem::Constraint(..)
-                    | TestBinderItem::Predicate(..) => (),
-                }
-            }
-        }
-
-        let mut params = vec![];
-        collect_params(&constraints.body, &mut params);
-
+        let generics = &constraints.generics;
         self.with_generic_param_rib(
-            &constraints.generics.params,
+            &generics.params,
             RibKind::Item(
-                HasGenericParams::Yes(constraints.generics.span),
+                HasGenericParams::Yes(generics.span),
                 self.r.tcx.def_kind(self.r.current_owner.def_id),
             ),
             item_id,
             LifetimeBinderKind::ImplBlock,
-            constraints.generics.span,
+            generics.span,
             |this| {
-                this.visit_generics(&constraints.generics);
-                this.with_generic_param_rib(
-                    &params,
-                    RibKind::Normal,
-                    item_id,
-                    LifetimeBinderKind::WhereBound,
-                    constraints.generics.span,
-                    |this| this.visit_test_binder_body(&constraints.body),
-                )
+                this.visit_generics(generics);
+                this.visit_test_binder_body(&constraints.body);
             },
-        )
+        );
     }
 
     fn resolve_impl_item(
@@ -3851,16 +3626,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         self.resolve_doc_links(&item.attrs, MaybeExported::ImplItem(trait_id.ok_or(&item.vis)));
         let prev = self.diag_metadata.current_impl_item.take();
         self.diag_metadata.current_impl_item = Some(&item);
-        self.check_for_lang(
-            Target::from_assoc_item_kind(
-                &item.kind,
-                AssocCtxt::Impl { of_trait: is_in_trait_impl },
-            ),
-            self.r.current_owner.def_id,
-            &item.attrs,
-            item.span,
-            item.opt_generics(),
-        );
         match &item.kind {
             AssocItemKind::Const(ast::ConstItem {
                 ident,
@@ -3911,12 +3676,11 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                 );
                 self.resolve_define_opaques(define_opaque);
             }
-            AssocItemKind::Fn(fn_kind @ Fn { ident, generics, define_opaque, sig, .. }) => {
+            AssocItemKind::Fn(fn_kind @ Fn { ident, generics, define_opaque, .. }) => {
                 debug!("resolve_implementation AssocItemKind::Fn");
                 // We also need a new scope for the impl item type parameters.
-                self.with_const_and_generic_param_rib(
+                self.with_generic_param_rib(
                     &generics.params,
-                    &sig.decl.inputs,
                     RibKind::AssocItem,
                     item.id,
                     LifetimeBinderKind::Function,
@@ -4105,7 +3869,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         let Some(decl) = decl else {
             // We could not find the method: report an error.
             let candidate = self.find_similarly_named_assoc_item(reported_ident.name, kind);
-            let path = &self.current_trait_ref.unwrap().1.path;
+            let path = &self.current_trait_ref.as_ref().unwrap().1.path;
             let path_names = path_names_to_string(path);
             self.report_error(span, err(reported_ident, path_names, candidate));
             feed_visibility(self, module.def_id());
@@ -4118,16 +3882,12 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
 
         match seen_trait_items.entry(id_in_trait) {
             Entry::Occupied(entry) => {
-                let trait_span = decl.parent_module.unwrap().span.shrink_to_lo();
-                let impl_span = self.current_trait_ref.unwrap().1.path.span;
                 self.report_error(
                     span,
                     ResolutionError::TraitImplDuplicate {
                         name: ident,
                         old_span: *entry.get(),
                         trait_item_span: decl.span,
-                        trait_span,
-                        impl_span,
                     },
                 );
                 return;
@@ -4149,7 +3909,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         }
 
         // The method kind does not correspond to what appeared in the trait, report.
-        let path = &self.current_trait_ref.unwrap().1.path;
+        let path = &self.current_trait_ref.as_ref().unwrap().1.path;
         let (code, kind) = match kind {
             AssocItemKind::Const(..) => (E0323, "const"),
             AssocItemKind::Fn(..) => (E0324, "method"),
@@ -4160,8 +3920,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             }
         };
         let trait_path = path_names_to_string(path);
-        let trait_span = decl.parent_module.unwrap().span.shrink_to_lo();
-        let impl_span = self.current_trait_ref.unwrap().1.path.span;
         self.report_error(
             span,
             ResolutionError::TraitImplMismatch {
@@ -4170,8 +3928,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                 code,
                 trait_path,
                 trait_item_span: decl.span,
-                trait_span,
-                impl_span,
             },
         );
     }
@@ -4321,6 +4077,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
     /// `Result<T, &!>` could look like:
     /// ```rust
     /// # #![feature(never_patterns)]
+    #[cfg_attr(bootstrap, doc = "#![feature(never_type)]")]
     /// # fn bar(_x: u32) {}
     /// let foo: Result<u32, &!> = Ok(0);
     /// match foo {
@@ -4386,6 +4143,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
     /// `Result<T, &!>` could look like:
     /// ```rust
     /// # #![feature(never_patterns)]
+    #[cfg_attr(bootstrap, doc = "#![feature(never_type)]")]
     /// # fn foo() -> Result<bool, &'static !> { Ok(true) }
     /// let (Ok(x) | Err(&!)) = foo();
     /// # let _ = x;
@@ -5083,7 +4841,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                         }
                     })
                 {
-                    self.r.paths_matching_assoc_types.insert(ParentlessSpan::new(path_span));
+                    self.r.paths_matching_assoc_types.insert(path_span.with_parent(None));
                 }
 
                 if source.is_expected(res) || res == Res::Err {
@@ -5113,12 +4871,8 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                         // Check if we wrote `str::from_utf8` instead of `std::str::from_utf8`
                         let item_span = path.last().map_or(path_span, |segment| segment.ident.span);
 
-                        self.r
-                            .confused_type_with_std_module
-                            .insert(ParentlessSpan::new(item_span), path_span);
-                        self.r
-                            .confused_type_with_std_module
-                            .insert(ParentlessSpan::new(path_span), path_span);
+                        self.r.confused_type_with_std_module.insert(item_span, path_span);
+                        self.r.confused_type_with_std_module.insert(path_span, path_span);
                     }
                 }
 
@@ -5146,17 +4900,10 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         partial_res
     }
 
-    fn self_type_is_available(&mut self) -> Option<DefId> {
+    fn self_type_is_available(&mut self) -> bool {
         let binding = self
             .maybe_resolve_ident_in_lexical_scope(Ident::with_dummy_span(kw::SelfUpper), TypeNS);
-        if let Some(LateDecl::RibDef(
-            Res::SelfTyAlias { alias_to, .. } | Res::SelfTyParam { trait_: alias_to },
-        )) = binding
-        {
-            Some(alias_to)
-        } else {
-            None
-        }
+        if let Some(LateDecl::RibDef(res)) = binding { res != Res::Err } else { false }
     }
 
     fn self_value_is_available(&mut self, self_span: Span) -> bool {
@@ -5224,7 +4971,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
     }
 
     /// Handles paths that may refer to associated items.
-    #[tracing::instrument(skip(self, source), level = "debug")]
     fn resolve_qpath(
         &mut self,
         qself: &Option<Box<QSelf>>,
@@ -5233,6 +4979,11 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         finalize: Finalize,
         source: PathSource<'_, 'ast, 'ra>,
     ) -> Result<Option<PartialRes>, Spanned<ResolutionError<'ra>>> {
+        debug!(
+            "resolve_qpath(qself={:?}, path={:?}, ns={:?}, finalize={:?})",
+            qself, path, ns, finalize,
+        );
+
         if let Some(qself) = qself {
             if qself.position == 0 {
                 // This is a case like `<T>::B`, where there is no
@@ -5481,7 +5232,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             AnonConstKind::InlineConst => ConstantHasGenerics::Yes,
             AnonConstKind::ConstArg(_) | AnonConstKind::ArrayLength => {
                 if self.r.features.generic_const_exprs()
-                    || self.r.features.gca()
+                    || self.r.features.gca_min_const_items()
                     || is_trivial_const_arg
                 {
                     ConstantHasGenerics::Yes
@@ -5623,7 +5374,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             ExprKind::Block(ref block, label) => self.resolve_labeled_block(label, block.id, block),
 
             // Equivalent to `visit::walk_expr` + passing some context to children.
-            ExprKind::Field(ref subexpression, _) | ExprKind::RawHandle(ref subexpression) => {
+            ExprKind::Field(ref subexpression, _) => {
                 self.resolve_expr(subexpression, Some(expr));
             }
             ExprKind::MethodCall(MethodCall { ref seg, ref receiver, ref args, .. }) => {
@@ -5632,7 +5383,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                     self.resolve_expr(arg, None);
                 }
                 self.visit_path_segment(seg);
-                self.detect_missing_turbofish(&args);
             }
 
             ExprKind::Call(ref callee, ref arguments) => {
@@ -5654,7 +5404,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                         self.resolve_expr(argument, None);
                     }
                 }
-                self.detect_missing_turbofish(&arguments);
             }
             ExprKind::FormatArgs(ref args) => {
                 for arg in args.arguments.all_args() {
@@ -5667,46 +5416,30 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             ExprKind::Type(ref _type_expr, ref _ty) => {
                 visit::walk_expr(self, expr);
             }
-            ExprKind::Move(..) => {
-                self.with_move_expr_initializer(expr.span, |this| visit::walk_expr(this, expr));
-            }
             // For closures, RibKind::FnOrCoroutine is added in visit_fn
             ExprKind::Closure(ast::Closure {
                 binder: ClosureBinder::For { ref generic_params, span },
-                fn_decl_span,
                 ..
             }) => {
-                self.with_move_expr_scope(Some(fn_decl_span), |this| {
-                    this.with_generic_param_rib(
-                        generic_params,
-                        RibKind::Normal,
-                        expr.id,
-                        LifetimeBinderKind::Closure,
-                        span,
-                        |this| visit::walk_expr(this, expr),
-                    );
-                });
+                self.with_generic_param_rib(
+                    generic_params,
+                    RibKind::Normal,
+                    expr.id,
+                    LifetimeBinderKind::Closure,
+                    span,
+                    |this| visit::walk_expr(this, expr),
+                );
             }
-            ExprKind::Closure(ref closure) => {
-                self.with_move_expr_scope(Some(closure.fn_decl_span), |this| {
-                    visit::walk_expr(this, expr)
-                });
-            }
-            ExprKind::Gen(_, _, _, decl_span) => {
-                self.with_move_expr_scope(Some(decl_span), |this| {
-                    this.with_label_rib(RibKind::FnOrCoroutine, |this| {
-                        visit::walk_expr(this, expr)
-                    });
-                });
+            ExprKind::Closure(..) => visit::walk_expr(self, expr),
+            ExprKind::Gen(..) => {
+                self.with_label_rib(RibKind::FnOrCoroutine, |this| visit::walk_expr(this, expr));
             }
             ExprKind::Repeat(ref elem, ref ct) => {
                 self.visit_expr(elem);
                 self.resolve_anon_const(ct, AnonConstKind::ConstArg(IsRepeatExpr::Yes));
             }
             ExprKind::ConstBlock(ref ct) => {
-                self.with_move_expr_scope(None, |this| {
-                    this.resolve_anon_const(ct, AnonConstKind::InlineConst);
-                });
+                self.resolve_anon_const(ct, AnonConstKind::InlineConst);
             }
             ExprKind::Index(ref elem, ref idx, _) => {
                 self.resolve_expr(elem, Some(expr));
@@ -5755,7 +5488,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
 
     fn record_traits_in_scope(&mut self, node_id: NodeId, ident: Ident) {
         let traits = self.r.traits_in_scope(
-            self.current_trait_ref.map(|(module, _)| module),
+            self.current_trait_ref.as_ref().map(|(module, _)| *module),
             &self.parent_scope,
             ident.span,
             Some((ident.name, ValueNS)),
@@ -5809,7 +5542,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             }
             ResolveDocLinks::Exported
                 if !maybe_exported.eval(self.r)
-                    && !rustdoc::has_primitive_or_keyword_or_attribute_docs_ast(attrs) =>
+                    && !rustdoc::has_primitive_or_keyword_or_attribute_docs(attrs) =>
             {
                 return;
             }
@@ -5887,13 +5620,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             return;
         }
 
-        // Derives copy paths of their input into the items they generate.
-        if let Some(item) = self.diag_metadata.current_item
-            && item.span.in_external_macro(self.r.tcx.sess.source_map())
-        {
-            return;
-        }
-
         let end_pos =
             path.iter().position(|seg| seg.has_generic_args).map_or(path.len(), |pos| pos + 1);
         let unqualified = path[..end_pos].iter().enumerate().skip(1).rev().find_map(|(i, seg)| {
@@ -5908,13 +5634,6 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             let ns = if i + 1 == path.len() { ns } else { TypeNS };
             let res = self.r.partial_res_map.get(&seg.id?)?.full_res()?;
             let binding = self.resolve_ident_in_lexical_scope(seg.ident, ns, None, None)?;
-            // Do not suggest removing the qualification if the unqualified path would be
-            // ambiguous, e.g. when several glob imports bring the same name into scope.
-            if let LateDecl::Decl(binding) = binding
-                && binding.descent_to_ambiguity().is_some()
-            {
-                return None;
-            }
             (res == binding.res()).then_some((seg, binding))
         });
 

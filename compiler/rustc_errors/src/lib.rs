@@ -6,8 +6,6 @@
 #![feature(default_field_values)]
 #![feature(macro_metavar_expr_concat)]
 #![feature(negative_impls)]
-#![feature(register_tool)]
-#![register_tool(lint)]
 // tidy-alphabetical-end
 
 extern crate self as rustc_errors;
@@ -46,6 +44,7 @@ use emitter::{DynEmitter, Emitter};
 use rustc_ast::attr::version::RustcVersion;
 use rustc_data_structures::AtomicRef;
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap, FxIndexSet};
+use rustc_data_structures::stable_hash::StableHasher;
 use rustc_data_structures::sync::{DynSend, Lock};
 pub use rustc_error_messages::{
     DiagArg, DiagArgFromDisplay, DiagArgMap, DiagArgName, DiagArgValue, DiagMessage, IntoDiagArg,
@@ -60,7 +59,7 @@ pub use rustc_span::ErrorGuaranteed;
 pub use rustc_span::fatal_error::{FatalError, FatalErrorMarker, catch_fatal_errors};
 pub use rustc_span::macros::ExplicitBug;
 use rustc_span::source_map::SourceMap;
-use rustc_span::{DUMMY_SP, ParentlessSpan, Span};
+use rustc_span::{DUMMY_SP, Span};
 use tracing::debug;
 
 use crate::emitter::TimingEvent;
@@ -71,7 +70,6 @@ use crate::timings::TimingRecord;
 pub mod annotate_snippet_emitter_writer;
 pub mod codes;
 mod decorate_diag;
-mod dedup_hash;
 mod diagnostic;
 mod diagnostic_impls;
 pub mod emitter;
@@ -201,6 +199,64 @@ pub struct SubstitutionPart {
     pub snippet: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Hash, Encodable, Decodable)]
+pub struct TrimmedSubstitutionPart {
+    pub original_span: Span,
+    pub span: Span,
+    pub snippet: String,
+}
+
+impl TrimmedSubstitutionPart {
+    pub fn is_addition(&self, sm: &SourceMap) -> bool {
+        !self.snippet.is_empty() && !self.replaces_meaningful_content(sm)
+    }
+
+    pub fn is_deletion(&self, sm: &SourceMap) -> bool {
+        self.snippet.trim().is_empty() && self.replaces_meaningful_content(sm)
+    }
+
+    pub fn is_replacement(&self, sm: &SourceMap) -> bool {
+        !self.snippet.is_empty() && self.replaces_meaningful_content(sm)
+    }
+
+    /// Whether this is a replacement that overwrites source with a snippet
+    /// in a way that isn't a superset of the original string. For example,
+    /// replacing "abc" with "abcde" is not destructive, but replacing it
+    /// it with "abx" is, since the "c" character is lost.
+    pub fn is_destructive_replacement(&self, sm: &SourceMap) -> bool {
+        self.is_replacement(sm)
+            && !sm
+                .span_to_snippet(self.span)
+                .is_ok_and(|snippet| as_substr(snippet.trim(), self.snippet.trim()).is_some())
+    }
+
+    fn replaces_meaningful_content(&self, sm: &SourceMap) -> bool {
+        sm.span_to_snippet(self.span)
+            .map_or(!self.span.is_empty(), |snippet| !snippet.trim().is_empty())
+    }
+}
+
+/// Given an original string like `AACC`, and a suggestion like `AABBCC`, try to detect
+/// the case where a substring of the suggestion is "sandwiched" in the original, like
+/// `BB` is. Return the length of the prefix, the "trimmed" suggestion, and the length
+/// of the suffix.
+fn as_substr<'a>(original: &'a str, suggestion: &'a str) -> Option<(usize, &'a str, usize)> {
+    let common_prefix = original
+        .chars()
+        .zip(suggestion.chars())
+        .take_while(|(c1, c2)| c1 == c2)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    let original = &original[common_prefix..];
+    let suggestion = &suggestion[common_prefix..];
+    if suggestion.ends_with(original) {
+        let common_suffix = original.len();
+        Some((common_prefix, &suggestion[..suggestion.len() - original.len()], common_suffix))
+    } else {
+        None
+    }
+}
+
 /// Signifies that the compiler died due to a delayed bug rather than a failed
 /// assertion, etc.
 pub struct DelayedBugPanic;
@@ -289,10 +345,8 @@ struct DiagCtxtInner {
     /// add more information). All stashed diagnostics must be emitted with
     /// `emit_stashed_diagnostics` by the time the `DiagCtxtInner` is dropped,
     /// otherwise an assertion failure will occur.
-    stashed_diagnostics: FxIndexMap<
-        StashKey,
-        FxIndexMap<ParentlessSpan, (DiagInner, Option<ErrorGuaranteed>, ThreadId)>,
-    >,
+    stashed_diagnostics:
+        FxIndexMap<StashKey, FxIndexMap<Span, (DiagInner, Option<ErrorGuaranteed>, ThreadId)>>,
 
     future_breakage_diagnostics: Vec<DiagInner>,
 
@@ -337,7 +391,6 @@ pub enum StashKey {
     /// the case we suppress this message and we give a better suggestion.
     GenericInFieldExpr,
     ReturnTypeNotation,
-    ParenAroundGuardedPatInMatchArm,
 }
 
 fn default_track_diagnostic<R>(diag: DiagInner, f: &mut dyn FnMut(DiagInner) -> R) -> R {
@@ -570,7 +623,7 @@ impl<'a> DiagCtxtHandle<'a> {
             .stashed_diagnostics
             .entry(key)
             .or_default()
-            .insert(ParentlessSpan::new(span), (diag, guar, std::thread::current().id()));
+            .insert(span.with_parent(None), (diag, guar, std::thread::current().id()));
 
         guar
     }
@@ -582,7 +635,7 @@ impl<'a> DiagCtxtHandle<'a> {
         // FIXME(#120456) - is `swap_remove` correct?
         let (diag, guar, _) =
             self.dcx.inner.borrow_mut().stashed_diagnostics.get_mut(&key).and_then(
-                |stashed_diagnostics| stashed_diagnostics.swap_remove(&ParentlessSpan::new(span)),
+                |stashed_diagnostics| stashed_diagnostics.swap_remove(&span.with_parent(None)),
             )?;
         assert!(!diag.is_error());
         assert!(guar.is_none());
@@ -604,7 +657,7 @@ impl<'a> DiagCtxtHandle<'a> {
     {
         // FIXME(#120456) - is `swap_remove` correct?
         let err = self.dcx.inner.borrow_mut().stashed_diagnostics.get_mut(&key).and_then(
-            |stashed_diagnostics| stashed_diagnostics.swap_remove(&ParentlessSpan::new(span)),
+            |stashed_diagnostics| stashed_diagnostics.swap_remove(&span.with_parent(None)),
         );
         err.map(|(err, guar, _)| {
             assert_eq!(err.level, Error);
@@ -627,7 +680,7 @@ impl<'a> DiagCtxtHandle<'a> {
     ) -> ErrorGuaranteed {
         // FIXME(#120456) - is `swap_remove` correct?
         let old_err = self.dcx.inner.borrow_mut().stashed_diagnostics.get_mut(&key).and_then(
-            |stashed_diagnostics| stashed_diagnostics.swap_remove(&ParentlessSpan::new(span)),
+            |stashed_diagnostics| stashed_diagnostics.swap_remove(&span.with_parent(None)),
         );
         match old_err {
             Some((old_err, guar, _)) => {
@@ -647,7 +700,7 @@ impl<'a> DiagCtxtHandle<'a> {
         if let Some(stashed_diagnostics) = inner.stashed_diagnostics.get(&key)
             && !stashed_diagnostics.is_empty()
         {
-            stashed_diagnostics.contains_key(&ParentlessSpan::new(span))
+            stashed_diagnostics.contains_key(&span.with_parent(None))
         } else {
             false
         }
@@ -1268,18 +1321,21 @@ impl DiagCtxtInner {
                 debug!(?diagnostic);
                 debug!(?self.emitted_diagnostics);
 
-                let show_sub = |sub: &Subdiag| {
+                let not_yet_emitted = |sub: &mut Subdiag| {
                     debug!(?sub);
                     match sub.level {
                         Sublevel::Error | Sublevel::Warning | Sublevel::Note | Sublevel::Help => {
-                            true
+                            return true;
                         }
-                        Sublevel::OnceNote | Sublevel::OnceHelp => {
-                            self.emitted_diagnostics.insert(sub.dedup_hash())
-                        }
+                        Sublevel::OnceNote | Sublevel::OnceHelp => {}
                     }
+                    let mut hasher = StableHasher::new();
+                    sub.hash(&mut hasher);
+                    let diagnostic_hash = hasher.finish();
+                    debug!(?diagnostic_hash);
+                    self.emitted_diagnostics.insert(diagnostic_hash)
                 };
-                diagnostic.children.retain(show_sub);
+                diagnostic.children.retain_mut(not_yet_emitted);
                 if already_emitted {
                     let msg = "duplicate diagnostic emitted due to `-Z deduplicate-diagnostics=no`";
                     diagnostic.sub(Sublevel::Note, msg, MultiSpan::new());

@@ -108,7 +108,7 @@ pub fn exit(code: i32) -> ! {
         }
         target_os = "teeos" => {
             let _ = code;
-            rtabort!("TA should not call `exit`")
+            panic!("TA should not call `exit`")
         }
         target_os = "uefi" => {
             use r_efi::base::Status;
@@ -128,7 +128,7 @@ pub fn exit(code: i32) -> ! {
                     )
                 };
             }
-            crate::intrinsics::abort_immediate()
+            crate::intrinsics::abort()
         }
         any(target_family = "unix", target_os = "wasi") => unsafe {
             libc::exit(code as crate::ffi::c_int)
@@ -148,7 +148,7 @@ pub fn exit(code: i32) -> ! {
         target_os = "xous" => crate::os::xous::ffi::exit(code as u32),
         _ => {
             let _ = code;
-            crate::intrinsics::abort_immediate()
+            crate::intrinsics::abort()
         }
     }
 }

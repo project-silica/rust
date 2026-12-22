@@ -1,7 +1,7 @@
 //! Lowers intrinsic calls
 
 use rustc_middle::mir::*;
-use rustc_middle::ty::{self, Intrinsic, TyCtxt};
+use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::{bug, span_bug, sym};
 
 use crate::{PassPolicy, take_array};
@@ -12,20 +12,19 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         let local_decls = &body.local_decls;
         for block in body.basic_blocks.as_mut() {
-            let terminator = &mut block.terminator;
+            let terminator = block.terminator.as_mut().unwrap();
             if let TerminatorKind::Call { func, args, destination, target, .. } =
                 &mut terminator.kind
-                && let ty::FnDef(def_id, generic_args) = func.ty(local_decls, tcx).kind()
+                && let ty::FnDef(def_id, generic_args) = *func.ty(local_decls, tcx).kind()
                 && let Some(intrinsic) = tcx.intrinsic(def_id)
-                && let Intrinsic::Rustc(name) = intrinsic.name
             {
                 let generic_args = generic_args.no_bound_vars().unwrap();
-                match name {
+                match intrinsic.name {
                     sym::unreachable => {
                         terminator.kind = TerminatorKind::Unreachable;
                     }
                     sym::ub_checks | sym::overflow_checks | sym::contract_checks => {
-                        let op = match name {
+                        let op = match intrinsic.name {
                             sym::ub_checks => RuntimeChecks::UbChecks,
                             sym::contract_checks => RuntimeChecks::ContractChecks,
                             sym::overflow_checks => RuntimeChecks::OverflowChecks,
@@ -39,7 +38,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                                 Rvalue::Use(Operand::RuntimeChecks(op), WithRetag::Yes),
                             ))),
                         ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     sym::forget => {
                         let target = target.unwrap();
@@ -48,45 +47,35 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                             StatementKind::Assign(Box::new((
                                 *destination,
                                 Rvalue::Use(
-                                    Operand::zero_sized_constant(
-                                        tcx.types.unit,
-                                        terminator.source_info.span,
-                                    ),
+                                    Operand::Constant(Box::new(ConstOperand {
+                                        span: terminator.source_info.span,
+                                        user_ty: None,
+                                        const_: Const::zero_sized(tcx.types.unit),
+                                    })),
                                     WithRetag::Yes,
                                 ),
                             ))),
                         ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     sym::copy_nonoverlapping => {
                         let target = target.unwrap();
                         let Ok([src, dst, count]) = take_array(args) else {
-                            bug!("Wrong arguments for copy_nonoverlapping intrinsic");
+                            bug!("Wrong arguments for copy_non_overlapping intrinsic");
                         };
                         block.statements.push(Statement::new(
                             terminator.source_info,
                             StatementKind::Intrinsic(Box::new(
-                                NonDivergingIntrinsic::CopyNonOverlapping(CopyNonOverlapping {
-                                    src: src.node,
-                                    dst: dst.node,
-                                    count: count.node,
-                                }),
+                                NonDivergingIntrinsic::CopyNonOverlapping(
+                                    rustc_middle::mir::CopyNonOverlapping {
+                                        src: src.node,
+                                        dst: dst.node,
+                                        count: count.node,
+                                    },
+                                ),
                             )),
                         ));
-                        block.statements.push(Statement::new(
-                            terminator.source_info,
-                            StatementKind::Assign(Box::new((
-                                *destination,
-                                Rvalue::Use(
-                                    Operand::zero_sized_constant(
-                                        tcx.types.unit,
-                                        terminator.source_info.span,
-                                    ),
-                                    WithRetag::Yes,
-                                ),
-                            ))),
-                        ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     sym::assume => {
                         let target = target.unwrap();
@@ -99,20 +88,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                                 arg.node,
                             ))),
                         ));
-                        block.statements.push(Statement::new(
-                            terminator.source_info,
-                            StatementKind::Assign(Box::new((
-                                *destination,
-                                Rvalue::Use(
-                                    Operand::zero_sized_constant(
-                                        tcx.types.unit,
-                                        terminator.source_info.span,
-                                    ),
-                                    WithRetag::Yes,
-                                ),
-                            ))),
-                        ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     sym::wrapping_add
                     | sym::wrapping_sub
@@ -127,9 +103,9 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                     | sym::unchecked_shr => {
                         let target = target.unwrap();
                         let Ok([lhs, rhs]) = take_array(args) else {
-                            bug!("Wrong arguments for {} intrinsic", name);
+                            bug!("Wrong arguments for {} intrinsic", intrinsic.name);
                         };
-                        let bin_op = match name {
+                        let bin_op = match intrinsic.name {
                             sym::wrapping_add => BinOp::Add,
                             sym::wrapping_sub => BinOp::Sub,
                             sym::wrapping_mul => BinOp::Mul,
@@ -150,14 +126,14 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                                 Rvalue::BinaryOp(bin_op, Box::new((lhs.node, rhs.node))),
                             ))),
                         ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     sym::add_with_overflow | sym::sub_with_overflow | sym::mul_with_overflow => {
                         let target = target.unwrap();
                         let Ok([lhs, rhs]) = take_array(args) else {
-                            bug!("Wrong arguments for {} intrinsic", name);
+                            bug!("Wrong arguments for {} intrinsic", intrinsic.name);
                         };
-                        let bin_op = match name {
+                        let bin_op = match intrinsic.name {
                             sym::add_with_overflow => BinOp::AddWithOverflow,
                             sym::sub_with_overflow => BinOp::SubWithOverflow,
                             sym::mul_with_overflow => BinOp::MulWithOverflow,
@@ -170,7 +146,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                                 Rvalue::BinaryOp(bin_op, Box::new((lhs.node, rhs.node))),
                             ))),
                         ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     sym::read_via_copy => {
                         let Ok([arg]) = take_array(args) else {
@@ -201,7 +177,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                                 // so it must be unreachable.
                                 TerminatorKind::Unreachable
                             }
-                            Some(target) => TerminatorKind::goto(target),
+                            Some(target) => TerminatorKind::Goto { target },
                         }
                     }
                     // `write_via_move` is already lowered during MIR building.
@@ -222,7 +198,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                                 Rvalue::Discriminant(arg),
                             ))),
                         ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     sym::offset => {
                         let target = target.unwrap();
@@ -239,7 +215,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                                 Rvalue::BinaryOp(BinOp::Offset, Box::new((ptr.node, delta.node))),
                             ))),
                         ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     sym::slice_get_unchecked => {
                         let target = target.unwrap();
@@ -263,7 +239,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                         );
 
                         let ret_ty = generic_args.type_at(0);
-                        let rvalue = match ret_ty.kind() {
+                        let rvalue = match *ret_ty.kind() {
                             ty::RawPtr(_, Mutability::Not) => {
                                 Rvalue::RawPtr(RawPtrKind::Const, updated_place)
                             }
@@ -285,7 +261,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                             terminator.source_info,
                             StatementKind::Assign(Box::new((*destination, rvalue))),
                         ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     sym::transmute | sym::transmute_unchecked => {
                         let dst_ty = destination.ty(local_decls, tcx).ty;
@@ -307,7 +283,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                             ))),
                         ));
                         if let Some(target) = *target {
-                            terminator.kind = TerminatorKind::goto(target);
+                            terminator.kind = TerminatorKind::Goto { target };
                         } else {
                             terminator.kind = TerminatorKind::Unreachable;
                         }
@@ -322,7 +298,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                         let target = target.unwrap();
                         let pointer_ty = generic_args.type_at(0);
                         let kind = if let ty::RawPtr(pointee_ty, mutability) = pointer_ty.kind() {
-                            AggregateKind::RawPtr(pointee_ty, mutability)
+                            AggregateKind::RawPtr(*pointee_ty, *mutability)
                         } else {
                             span_bug!(
                                 terminator.source_info.span,
@@ -337,7 +313,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                                 Rvalue::Aggregate(Box::new(kind), fields.into()),
                             ))),
                         ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     sym::ptr_metadata => {
                         let Ok([ptr]) = take_array(args) else {
@@ -354,7 +330,7 @@ impl<'tcx> crate::MirPass<'tcx> for LowerIntrinsics {
                                 Rvalue::UnaryOp(UnOp::PtrMetadata, ptr.node),
                             ))),
                         ));
-                        terminator.kind = TerminatorKind::goto(target);
+                        terminator.kind = TerminatorKind::Goto { target };
                     }
                     _ => {}
                 }

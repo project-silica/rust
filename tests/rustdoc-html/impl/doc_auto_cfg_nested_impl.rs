@@ -1,6 +1,5 @@
 // Regression test for <https://github.com/rust-lang/rust/issues/101129>.
 
-//@ compile-flags: --check-cfg 'cfg(feature, values(any()))'
 #![feature(doc_cfg)]
 #![crate_type = "lib"]
 #![crate_name = "foo"]

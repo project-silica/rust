@@ -47,37 +47,19 @@ error: a guard on a never pattern will never be run
   --> $DIR/parse.rs:31:20
    |
 LL |         Some(!) if true
-   |                    ^^^^
-   |
-help: remove the guard, leaving only the pattern
-   |
-LL -         Some(!) if true
-LL +         Some(!)
-   |
+   |                    ^^^^ help: remove this guard
 
 error: a guard on a never pattern will never be run
   --> $DIR/parse.rs:37:20
    |
 LL |         Some(!) if true,
-   |                    ^^^^
-   |
-help: remove the guard, leaving only the pattern
-   |
-LL -         Some(!) if true,
-LL +         Some(!),
-   |
+   |                    ^^^^ help: remove this guard
 
 error: a guard on a never pattern will never be run
   --> $DIR/parse.rs:49:21
    |
 LL |         never!() if true,
-   |                     ^^^^
-   |
-help: remove the guard, leaving only the pattern
-   |
-LL -         never!() if true,
-LL +         ,
-   |
+   |                     ^^^^ help: remove this guard
 
 error: aborting due to 8 previous errors
 

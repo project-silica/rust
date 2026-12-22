@@ -36,7 +36,6 @@ cfg_select! {
         all(target_family = "windows", target_env = "gnu"),
         target_os = "psp",
         target_os = "xous",
-        target_os = "qtee",
         target_os = "silica",
         target_os = "solid_asp3",
         all(target_family = "unix", not(any(target_os = "espidf", target_os = "nuttx"))),
@@ -79,10 +78,6 @@ unsafe extern "Rust" {
     /// Handler in std called when a foreign exception is caught.
     #[rustc_std_internal_symbol]
     safe fn __rust_foreign_exception() -> !;
-
-    /// Handler in std called when an exception by a different instance is caught.
-    #[rustc_std_internal_symbol]
-    safe fn __rust_cross_instance_exception() -> !;
 }
 
 #[rustc_std_internal_symbol]

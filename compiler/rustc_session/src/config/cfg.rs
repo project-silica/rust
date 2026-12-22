@@ -24,6 +24,7 @@ use std::hash::Hash;
 use std::iter;
 
 use rustc_abi::Align;
+use rustc_ast::ast;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexSet};
 use rustc_lint_defs::builtin::EXPLICIT_BUILTIN_CFGS_IN_FLAGS;
 use rustc_span::{Symbol, sym};
@@ -100,9 +101,11 @@ pub(crate) fn disallow_cfgs(sess: &Session, user_cfgs: &Cfg) {
         } else {
             format!("{}", cfg_name)
         };
-        sess.psess.buffer_crate_lint(
+        sess.psess.opt_span_buffer_lint(
             EXPLICIT_BUILTIN_CFGS_IN_FLAGS,
-            diagnostics::UnexpectedBuiltinCfg { cfg, cfg_name, controlled_by },
+            None,
+            ast::CRATE_NODE_ID,
+            diagnostics::UnexpectedBuiltinCfg { cfg, cfg_name, controlled_by }.into(),
         )
     };
 
@@ -154,8 +157,7 @@ pub(crate) fn disallow_cfgs(sess: &Session, user_cfgs: &Cfg) {
             | (sym::target_has_reliable_f16b, None | Some(_))
             | (sym::target_has_reliable_f128, None | Some(_))
             | (sym::target_has_reliable_f128_math, None | Some(_))
-            | (sym::target_thread_local, None)
-            | (sym::target_c_int, None | Some(_)) => disallow(cfg, "--target"),
+            | (sym::target_thread_local, None) => disallow(cfg, "--target"),
             (sym::fmt_debug, None | Some(_)) => disallow(cfg, "-Z fmt-debug"),
             _ => {}
         }
@@ -270,18 +272,14 @@ pub(crate) fn default_configuration(sess: &Session) -> Cfg {
         sess.dcx().emit_fatal(err);
     });
     let mut has_atomic = false;
-    let (min_atomic_width, max_atomic_width) = {
-        let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
-        sess.target.atomic_widths(cpu)
-    };
     for (i, align) in [
-        (8, Align::ONE),
+        (8, layout.i8_align),
         (16, layout.i16_align),
         (32, layout.i32_align),
         (64, layout.i64_align),
         (128, layout.i128_align),
     ] {
-        if i >= min_atomic_width && i <= max_atomic_width {
+        if i >= sess.target.min_atomic_width() && i <= sess.target.max_atomic_width() {
             if !has_atomic {
                 has_atomic = true;
                 if sess.is_nightly_build() {
@@ -302,16 +300,12 @@ pub(crate) fn default_configuration(sess: &Session) -> Cfg {
             };
             insert_atomic(sym::integer(i), align);
             if sess.target.pointer_width as u64 == i {
-                insert_atomic(sym::ptr, layout.pointer_align());
+                insert_atomic(sym::ptr, layout.pointer_align().abi);
             }
         }
     }
 
-    if sess.is_nightly_build() {
-        ins_sym!(sym::target_c_int, sess.target.c_int.int_ty_sym());
-    }
-
-    if !sess.target.singlethread(&sess.rust_target_features) {
+    if !sess.target.singlethread(&sess.internal_target_features) {
         ins_none!(sym::target_has_threads);
     }
 
@@ -426,8 +420,6 @@ impl CheckCfg {
                 .chain(rustc_target::target_features::RUSTC_SPECIFIC_FEATURES.iter().cloned())
                 .map(Symbol::intern),
         );
-
-        ins!(sym::target_c_int, empty_values).extend([sym::i16, sym::i32]);
 
         // sym::target_*
         {

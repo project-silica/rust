@@ -34,56 +34,35 @@ fn get(
 pub(crate) struct DeprecatedParser;
 impl SingleAttributeParser for DeprecatedParser {
     const PATH: &[Symbol] = &[sym::deprecated];
-    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
-        // tidy-alphabetical-start
-        Allow(Target::AssocConst(AssocCtxt::Impl { of_trait: false })),
-        Allow(Target::AssocConst(AssocCtxt::Trait)),
-        Allow(Target::AssocTy(AssocCtxt::Impl { of_trait: false })),
-        Allow(Target::AssocTy(AssocCtxt::Trait)),
-        Allow(Target::Const),
-        Allow(Target::Crate),
-        Allow(Target::Delegation { mac: false }),
-        Allow(Target::Enum),
-        Allow(Target::Field),
+    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowListWarnRest(&[
         Allow(Target::Fn),
-        Allow(Target::ForeignFn),
-        Allow(Target::ForeignStatic),
-        Allow(Target::ForeignTy),
-        Allow(Target::Impl { of_trait: false }),
+        Allow(Target::Mod),
+        Allow(Target::Struct),
+        Allow(Target::Enum),
+        Allow(Target::Union),
+        Allow(Target::Const),
+        Allow(Target::Static),
         Allow(Target::MacroDef),
         Allow(Target::Method(MethodKind::Inherent)),
         Allow(Target::Method(MethodKind::Trait { body: false })),
         Allow(Target::Method(MethodKind::Trait { body: true })),
-        Allow(Target::Mod),
-        Allow(Target::Static),
-        Allow(Target::Struct),
-        Allow(Target::Trait),
         Allow(Target::TyAlias),
-        Allow(Target::Union),
         Allow(Target::Use),
+        Allow(Target::ForeignFn),
+        Allow(Target::ForeignStatic),
+        Allow(Target::ForeignTy),
+        Allow(Target::Field),
+        Allow(Target::Trait),
+        Allow(Target::AssocConst(AssocCtxt::Impl { of_trait: false })),
+        Allow(Target::AssocConst(AssocCtxt::Trait)),
+        AllowSilent(Target::AssocConst(AssocCtxt::Impl { of_trait: true })),
+        Allow(Target::AssocTy(AssocCtxt::Impl { of_trait: false })),
+        Allow(Target::AssocTy(AssocCtxt::Trait)),
+        AllowSilent(Target::AssocTy(AssocCtxt::Impl { of_trait: true })),
         Allow(Target::Variant),
-        AllowSilent(Target::AssocConst(AssocCtxt::Impl { of_trait: true })), // linted below
-        AllowSilent(Target::AssocTy(AssocCtxt::Impl { of_trait: true })),    // linted below
-        Warn(Target::Arm),
-        Warn(Target::Break),
-        Warn(Target::Closure),
-        Warn(Target::ConstParam),
-        Warn(Target::ExprField),
-        Warn(Target::Expression),
-        Warn(Target::ExternCrate),
-        Warn(Target::ForLoop),
-        Warn(Target::ForeignMod),
-        Warn(Target::GlobalAsm),
-        Warn(Target::Impl { of_trait: true }),
-        Warn(Target::LifetimeParam),
-        Warn(Target::Loop),
-        Warn(Target::MacroCall), // #158816: ~100 regressions from `raw-cpuid`, `gtk`, `trust-dns-resolver`
-        Warn(Target::Method(MethodKind::TraitImpl)),
-        Warn(Target::PatField),
-        Warn(Target::Statement),
-        Warn(Target::TypeParam),
-        Warn(Target::While),
-        // tidy-alphabetical-end
+        Allow(Target::Impl { of_trait: false }),
+        Allow(Target::Crate),
+        Error(Target::WherePredicate),
     ]);
     const TEMPLATE: AttributeTemplate = template!(
         Word,
@@ -231,7 +210,6 @@ impl SingleAttributeParser for DeprecatedParser {
         Some(AttributeKind::Deprecated {
             deprecation: Deprecation { since, note, suggestion },
             span: cx.attr_span,
-            is_inner: matches!(cx.attr_style, rustc_ast::AttrStyle::Inner),
         })
     }
 }

@@ -1,12 +1,12 @@
-//@ only-wasm32
+//@ only-wasm32-wasip1
 
 use std::collections::HashMap;
 
 use run_make_support::{rfs, rustc, wasmparser};
 
 fn main() {
-    rustc().input("foo.rs").run();
-    rustc().input("bar.rs").arg("-Clto").opt().run();
+    rustc().input("foo.rs").target("wasm32-wasip1").run();
+    rustc().input("bar.rs").target("wasm32-wasip1").arg("-Clto").opt().run();
 
     let file = rfs::read("bar.wasm");
 
@@ -14,7 +14,8 @@ fn main() {
     for payload in wasmparser::Parser::new(0).parse_all(&file) {
         let payload = payload.unwrap();
         if let wasmparser::Payload::CustomSection(s) = payload {
-            custom.insert(s.name(), s.data());
+            let prev = custom.insert(s.name(), s.data());
+            assert!(prev.is_none());
         }
     }
 

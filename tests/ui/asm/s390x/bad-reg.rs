@@ -142,8 +142,3 @@ fn f() {
         //~^ ERROR invalid register `f16`: unknown register
     }
 }
-
-//@ reference: asm.register-names.not-for-io
-//@ reference: asm.register-operands.error-overlapping
-//@ reference: asm.register-operands.supported-register-classes
-//@ reference: asm.register-operands.value-type-constraints

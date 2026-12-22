@@ -72,7 +72,9 @@ pub(crate) struct RustOffloadComponentMissing {
 }
 
 #[derive(Diagnostic)]
-#[diag("using the offload feature requires -Z offload=<Device or Host>")]
+#[diag(
+    "using the offload feature requires -Z offload=<Device or Host=/absolute/path/to/device.bin>"
+)]
 pub(crate) struct OffloadWithoutEnable;
 
 #[derive(Diagnostic)]
@@ -80,28 +82,24 @@ pub(crate) struct OffloadWithoutEnable;
 pub(crate) struct OffloadWithoutFatLTO;
 
 #[derive(Diagnostic)]
-#[diag(
-    "using the `-Z offload=DeviceImage=/absolute/path/to/<crate>.ptx` or `<crate>.elf` flag requires an absolute path"
-)]
+#[diag("using the `-Z offload=Host=/absolute/path/to/device.bin` flag requires an absolute path")]
 pub(crate) struct OffloadWithoutAbsPath;
 
 #[derive(Diagnostic)]
 #[diag(
-    "using the `-Z offload=DeviceImage=/absolute/path/to/<crate>.ptx` or `<crate>.elf` flag must point to a .ptx or .elf file produced by the device compilation"
+    "using the `-Z offload=Host=/absolute/path/to/device.bin` flag must point to a `device.bin` file"
 )]
 pub(crate) struct OffloadWrongFileName;
 
 #[derive(Diagnostic)]
 #[diag(
-    "the device image must be provided with `-Zoffload=DeviceImage=<absolute path>` when linking"
-)]
-pub(crate) struct OffloadMissingDeviceImage;
-
-#[derive(Diagnostic)]
-#[diag(
-    "the given path/file to `<crate>.ptx` or `<crate>.elf` does not exist. Did you forget to run the device compilation first?"
+    "the given path/file to `device.bin` does not exist. Did you forget to run the device compilation first?"
 )]
 pub(crate) struct OffloadNonexistingPath;
+
+#[derive(Diagnostic)]
+#[diag("call to BundleImages failed, `device.bin` was not created")]
+pub(crate) struct OffloadBundleImagesFailed;
 
 #[derive(Diagnostic)]
 #[diag("call to WrapImages failed, device image was not wrapped into the host module")]
@@ -112,38 +110,6 @@ pub(crate) struct OffloadWrapImagesFailed;
 pub(crate) struct LtoBitcodeFromRlib {
     pub err: String,
 }
-
-#[derive(Diagnostic)]
-#[diag("failed to load the TPDE backend: {$err}")]
-pub(crate) struct TpdeComponentUnavailable {
-    pub err: String,
-}
-
-#[derive(Diagnostic)]
-#[diag("TPDE backend not found in the sysroot: {$err}")]
-pub(crate) struct TpdeComponentMissing {
-    pub err: String,
-}
-
-#[derive(Diagnostic)]
-#[diag("using -Zllvm-tpde with optimization levels higher than 1 is not recommended")]
-#[note(
-    "compilation with TPDE at higher opt levels is more likely to fail, and to have worse runtime performance than LLVM even if it succeeds"
-)]
-pub(crate) struct TpdeHighOptLevel;
-
-#[derive(Diagnostic)]
-#[diag("using -Zllvm-tpde with LTO enabled is not supported")]
-pub(crate) struct TpdeLtoUsed;
-
-#[derive(Diagnostic)]
-#[diag("using -Zllvm-tpde without the parallel frontend will have little effect on compile times")]
-#[note("try passing --jobs-frontend=<N> to rustc")]
-pub(crate) struct TpdeSerialFrontend;
-
-#[derive(Diagnostic)]
-#[diag("using -Zllvm-tpde with split debuginfo is not supported")]
-pub(crate) struct TpdeSplitDebugInfoUsed;
 
 #[derive(Diagnostic)]
 pub(crate) enum LlvmError<'a> {
@@ -261,9 +227,9 @@ pub(crate) struct FixedX18InvalidArch<'a> {
 }
 
 #[derive(Diagnostic)]
-#[diag("`-Zpacked-stack` is incompatible with `-Cforce-frame-pointers` on s390x")]
+#[diag("`-Zpacked-stack` is incompatible with `backchain` target feature")]
 #[note(
-    "`-Zpacked-stack` and `-Cforce-frame-pointers` is incompatible with the default s390x ABI (note that force-frame-pointers is implemented via backchain)"
+    "enabling both `-Zpacked-stack` and the `backchain` target feature is incompatible with the default s390x ABI. Switch to s390x-unknown-none-softfloat if you need both attributes"
 )]
 pub(crate) struct PackedStackBackchainNeedsSoftfloat;
 

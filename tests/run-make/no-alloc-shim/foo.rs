@@ -1,4 +1,3 @@
-#![feature(lang_items)]
 #![feature(rustc_attrs)]
 #![no_std]
 #![no_main]
@@ -12,7 +11,7 @@ fn panic_handler(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-#[lang = "eh_personality"]
+#[no_mangle]
 extern "C" fn rust_eh_personality(
     _version: i32,
     _actions: i32,

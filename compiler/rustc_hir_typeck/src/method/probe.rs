@@ -3,13 +3,12 @@ use std::cmp::max;
 use std::ops::Deref;
 use std::{assert_matches, debug_assert_matches};
 
-use rustc_attr_ir::find_attr;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_data_structures::sso::SsoHashSet;
 use rustc_errors::{Applicability, Diag, DiagCtxtHandle, Diagnostic, Level};
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def::DefKind;
-use rustc_hir::{self as hir, ExprKind, HirId, Node};
+use rustc_hir::{self as hir, ExprKind, HirId, Node, find_attr};
 use rustc_hir_analysis::autoderef::{self, Autoderef};
 use rustc_infer::infer::canonical::{Canonical, OriginalQueryValues, QueryResponse};
 use rustc_infer::infer::{BoundRegionConversionTime, DefineOpaqueTypes, InferOk, TyCtxtInferExt};
@@ -22,8 +21,8 @@ use rustc_middle::middle::stability;
 use rustc_middle::ty::elaborate::supertrait_def_ids;
 use rustc_middle::ty::fast_reject::{DeepRejectCtxt, TreatParams, simplify_type};
 use rustc_middle::ty::{
-    self, AssocContainer, AssocItem, CallerBoundsIterator, GenericArgs, GenericParamDefKind,
-    ParamEnvAnd, Ty, TyCtxt, TypeVisitableExt, Unnormalized, Upcast,
+    self, AssocContainer, AssocItem, GenericArgs, GenericArgsRef, GenericParamDefKind, ParamEnvAnd,
+    Ty, TyCtxt, TypeVisitableExt, Unnormalized, Upcast,
 };
 use rustc_span::def_id::{DefId, LocalDefId};
 use rustc_span::edit_distance::{
@@ -510,7 +509,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // If `ty` is an inference variable that was created by being adjusted from the never type,
             // We demand the type to be equal to the never type, so we can probe the never type for methods
             // (see https://github.com/rust-lang/rust/issues/143349)
-            } else if let ty::Infer(ty::TyVar(ty_id)) = ty.kind()
+            } else if let ty::Infer(ty::TyVar(ty_id)) = *ty.kind()
                 && let ty_id = self.sub_unification_table_root_var(ty_id)
                 && self
                     .diverging_type_vars
@@ -526,55 +525,35 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 );
                 self.demand_eqtype(span, ty, self.tcx.types.never);
             } else {
-                let guar = match ty.kind() {
+                let guar = match *ty.kind() {
                     _ if let Some(guar) = self.tainted_by_errors() => guar,
                     ty::Infer(ty::TyVar(_)) => {
-                        // Keep the method receiver so its span remains available when the
-                        // index-specific diagnostic does not apply.
-                        let receiver = match (mode, self.tcx.hir_node(scope_expr_id)) {
+                        // We want to get the variable name that the method
+                        // is being called on. If it is a method call.
+                        let err_span = match (mode, self.tcx.hir_node(scope_expr_id)) {
                             (
                                 Mode::MethodCall,
                                 Node::Expr(hir::Expr {
                                     kind: ExprKind::MethodCall(_, recv, ..),
                                     ..
                                 }),
-                            ) => Some(recv),
-                            _ => None,
-                        };
-
-                        // A known index can still yield an unknown element type. Only redirect
-                        // the diagnostic when both the indexing result and the index are unknown.
-                        let (err_span, diagnostic_ty) = if let Some(recv) = receiver
-                            && let ExprKind::Index(_, idx, _) = recv.kind
-                            && self.shallow_resolve(self.node_ty(recv.hir_id)).is_ty_var()
-                            && let index_ty = self.shallow_resolve(self.node_ty(idx.hir_id))
-                            && index_ty.is_ty_var()
-                        {
-                            (idx.span, index_ty)
-                        } else {
-                            (receiver.map_or(span, |recv| recv.span), ty)
+                            ) => recv.span,
+                            _ => span,
                         };
 
                         let raw_ptr_call = bad_ty.reached_raw_pointer
                             && !self.tcx.features().arbitrary_self_types();
 
-                        // Suppress the generic secondary label when the pointer-specific label
-                        // below will explain the failure.
                         let mut err = self.err_ctxt().emit_inference_failure_err(
                             self.body_def_id,
                             err_span,
-                            diagnostic_ty.into(),
+                            ty.into(),
                             TypeAnnotationNeeded::E0282,
                             !raw_ptr_call,
                         );
-
                         if raw_ptr_call {
-                            err.span_label(
-                                span,
-                                "cannot call a method on a raw pointer with an unknown pointee type",
-                            );
+                            err.span_label(span, "cannot call a method on a raw pointer with an unknown pointee type");
                         }
-
                         err.emit_err()
                     }
                     ty::Error(guar) => guar,
@@ -687,7 +666,7 @@ pub(crate) fn method_autoderef_steps<'tcx>(
     // chain to support recursive calls. We do error if the final
     // infer var is not an opaque.
     let self_ty_is_opaque = |ty: Ty<'_>| {
-        if let ty::Infer(ty::TyVar(vid)) = ty.kind() {
+        if let &ty::Infer(ty::TyVar(vid)) = ty.kind() {
             infcx.has_opaques_with_sub_unified_hidden_type(vid)
         } else {
             false
@@ -792,7 +771,7 @@ pub(crate) fn method_autoderef_steps<'tcx>(
             steps.push(CandidateStep {
                 self_ty: infcx.make_query_response_ignoring_pending_obligations(
                     inference_vars,
-                    Ty::new_slice(infcx.tcx, elem_ty),
+                    Ty::new_slice(infcx.tcx, *elem_ty),
                     prev_opaque_entries,
                 ),
                 self_ty_is_opaque: false,
@@ -908,7 +887,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         receiver_steps: usize,
     ) {
         let raw_self_ty = self_ty.value.value;
-        match raw_self_ty.kind() {
+        match *raw_self_ty.kind() {
             ty::Dynamic(data, ..) if let Some(p) = data.principal() => {
                 // Subtle: we can't use `instantiate_query_response` here: using it will
                 // commit to all of the type equalities assumed by inference going through
@@ -974,9 +953,6 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             | ty::Pat(..)
             | ty::Placeholder(..)
             | ty::UnsafeBinder(..) => {}
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1046,7 +1022,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         // a `&self` method will wind up with an argument type like `&dyn Trait`.
         let trait_ref = principal.with_self_ty(self.tcx, self_ty);
         self.assemble_candidates_for_bounds(
-            traits::supertraits(self.tcx, trait_ref).map(Unnormalized::skip_norm_wip),
+            traits::supertraits(self.tcx, trait_ref),
             |this, new_trait_ref, item| {
                 this.push_candidate(
                     Candidate { item, kind: ObjectCandidate(new_trait_ref), import_ids: &[] },
@@ -1065,14 +1041,22 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         // We use `DeepRejectCtxt` here which may return false positive on where clauses
         // with alias self types. We need to later on reject these as inherent candidates
         // in `consider_probe`.
-        let bounds = self.param_env.caller_bounds().trait_clauses(tcx).iter().filter_map(
-            |bound_trait_clause| {
-                let trait_clause = bound_trait_clause.skip_binder();
-                DeepRejectCtxt::relate_rigid_rigid(tcx)
-                    .types_may_unify(param_ty, trait_clause.trait_ref.self_ty())
-                    .then(|| bound_trait_clause.rebind(trait_clause.trait_ref))
-            },
-        );
+        let bounds = self.param_env.caller_bounds().filter_map(|clause| {
+            let bound_clause = clause.kind();
+            match bound_clause.skip_binder() {
+                ty::ClauseKind::Trait(trait_predicate) => DeepRejectCtxt::relate_rigid_rigid(tcx)
+                    .types_may_unify(param_ty, trait_predicate.trait_ref.self_ty())
+                    .then(|| bound_clause.rebind(trait_predicate.trait_ref)),
+                ty::ClauseKind::RegionOutlives(_)
+                | ty::ClauseKind::TypeOutlives(_)
+                | ty::ClauseKind::Projection(_)
+                | ty::ClauseKind::ConstArgHasType(_, _)
+                | ty::ClauseKind::WellFormed(_)
+                | ty::ClauseKind::ConstEvaluatable(_)
+                | ty::ClauseKind::UnstableFeature(_)
+                | ty::ClauseKind::HostEffect(..) => None,
+            }
+        });
 
         self.assemble_candidates_for_bounds(bounds, |this, poly_trait_ref, item| {
             this.push_candidate(
@@ -1305,7 +1289,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         if let Some((kind, def_id)) = private_candidate {
             return Err(MethodError::PrivateMatch(kind, def_id, out_of_scope_traits));
         }
-        let similar_candidate = self.probe_for_similar_candidate(&out_of_scope_traits)?;
+        let similar_candidate = self.probe_for_similar_candidate()?;
 
         Err(MethodError::NoMatch(NoMatchData {
             static_candidates,
@@ -1601,7 +1585,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             r.map(|mut pick| {
                 pick.autoderefs = step.autoderefs;
 
-                match step.self_ty.value.value.kind() {
+                match *step.self_ty.value.value.kind() {
                     // Insert a `&*` or `&mut *` if this is a reference type:
                     ty::Ref(_, _, mutbl) => {
                         pick.autoderefs += 1;
@@ -1618,7 +1602,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                         // make sure this is a pinned reference (and not a `Pin<Box>` or something)
                         if let ty::Ref(_, _, mutbl) = args[0].expect_ty().kind() {
                             pick.autoref_or_ptr_adjustment =
-                                Some(AutorefOrPtrAdjustment::ReborrowPin(mutbl));
+                                Some(AutorefOrPtrAdjustment::ReborrowPin(*mutbl));
                         }
                     }
 
@@ -1684,7 +1668,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         let inner_ty = match self_ty.kind() {
             ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), LangItem::Pin) => {
                 match args[0].expect_ty().kind() {
-                    ty::Ref(_, ty, hir::Mutability::Mut) => ty,
+                    ty::Ref(_, ty, hir::Mutability::Mut) => *ty,
                     _ => {
                         return None;
                     }
@@ -1722,7 +1706,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             return None;
         }
 
-        let ty::RawPtr(ty, hir::Mutability::Mut) = self_ty.kind() else {
+        let &ty::RawPtr(ty, hir::Mutability::Mut) = self_ty.kind() else {
             return None;
         };
 
@@ -1913,14 +1897,11 @@ impl<'tcx> Pick<'tcx> {
                         // the code from `report_method_error()`.
                         lint.help(format!(
                             "call with fully qualified syntax `{}(...)` to keep using the current \
-                             method",
+                                 method",
                             tcx.def_path_str(this.item.def_id),
                         ));
                     }
-                    (
-                        ty::AssocKind::Const { data: ty::AssocConstData::Named(name) },
-                        ty::AssocContainer::Trait,
-                    ) => {
+                    (ty::AssocKind::Const { name, .. }, ty::AssocContainer::Trait) => {
                         let def_id = this.item.container_id(tcx);
                         lint.span_suggestion(
                             span,
@@ -1989,9 +1970,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                     self.xform_self_ty(candidate.item, trait_ref.self_ty(), trait_ref.args);
                 // Guide the trait selection to show impls that have methods whose type matches
                 // up with the `self` parameter of the method.
-                let _ = self.sup_raw(
-                    &ObligationCause::dummy(),
-                    self.param_env,
+                let _ = self.at(&ObligationCause::dummy(), self.param_env).sup(
                     DefineOpaqueTypes::Yes,
                     xform_self_ty,
                     self_ty,
@@ -2130,7 +2109,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                         // HACK: opaque types will match anything for which their bounds hold.
                         // Thus we need to prevent them from trying to match the `&_` autoref
                         // candidates that get created for `&self` trait methods.
-                        ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. })
+                        &ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. })
                             if !self.next_trait_solver()
                                 && self.infcx.can_define_opaque_ty(def_id)
                                 && !xform_self_ty.is_ty_var() =>
@@ -2519,7 +2498,6 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
     #[instrument(level = "debug", skip(self))]
     pub(crate) fn probe_for_similar_candidate(
         &mut self,
-        out_of_scope_traits: &[DefId],
     ) -> Result<Option<ty::AssocItem>, MethodError<'tcx>> {
         debug!("probing for method names similar to {:?}", self.method_name);
 
@@ -2548,11 +2526,6 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                     pcx.method_name = Some(method_name);
                     pcx.assemble_inherent_candidates();
                     pcx.assemble_extension_candidates_for_all_traits();
-                    // Methods of out-of-scope traits can't be called here. Drop them before
-                    // picking, or they could win over (or be ambiguous with) one that can.
-                    pcx.extension_candidates.retain(|candidate| {
-                        !out_of_scope_traits.contains(&candidate.item.container_id(self.tcx))
-                    });
                     pcx.pick_core(&mut Vec::new()).and_then(|pick| pick.ok()).map(|pick| pick.item)
                 })
                 .collect();
@@ -2616,7 +2589,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         &self,
         item: ty::AssocItem,
         impl_ty: Ty<'tcx>,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
     ) -> (Ty<'tcx>, Option<Ty<'tcx>>) {
         if item.is_fn() && self.mode == Mode::MethodCall {
             let sig = self.xform_method_sig(item.def_id, args);
@@ -2627,7 +2600,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
     }
 
     #[instrument(level = "debug", skip(self))]
-    fn xform_method_sig(&self, method: DefId, args: GenericArgs<'tcx>) -> ty::FnSig<'tcx> {
+    fn xform_method_sig(&self, method: DefId, args: GenericArgsRef<'tcx>) -> ty::FnSig<'tcx> {
         let fn_sig = self.tcx.fn_sig(method);
         debug!(?fn_sig);
 
@@ -2694,6 +2667,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         {
             return true;
         }
+
         false
     }
 
@@ -2707,7 +2681,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                 let max_dist = max(name.as_str().len(), 3) / 3;
                 self.tcx
                     .associated_items(def_id)
-                    .named_items_in_definition_order()
+                    .in_definition_order()
                     .filter(|x| {
                         if !self.is_relevant_kind_for_mode(x.kind) {
                             return false;

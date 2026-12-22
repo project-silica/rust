@@ -23,7 +23,7 @@ mod tests {
         RootDatabase,
         base_db::{
             CrateGraphBuilder, CrateName, CrateOrigin, CrateWorkspaceData, CratesIdMap,
-            DependencyBuilder, Env, LangCrateOrigin, TargetKind,
+            DependencyBuilder, Env, LangCrateOrigin,
         },
         span::{Edition, FileId},
     };
@@ -61,7 +61,7 @@ mod tests {
                 Env::default(),
                 origin.clone(),
                 Vec::new(),
-                TargetKind::Lib { is_proc_macro: false },
+                false,
                 proc_macro_cwd.clone(),
                 empty_ws_data(),
             );

@@ -14,7 +14,9 @@ SOURCE_FILE
         WHITESPACE "\n    "
         EXPR_STMT
           ASM_EXPR
-            ASM_KW "k#asm"
+            BUILTIN_KW "builtin"
+            POUND "#"
+            ASM_KW "asm"
             L_PAREN "("
             LITERAL
               STRING "\"\""
@@ -22,7 +24,9 @@ SOURCE_FILE
           SEMICOLON ";"
         WHITESPACE "\n    "
         ASM_EXPR
-          GLOBAL_ASM_KW "k#global_asm"
+          BUILTIN_KW "builtin"
+          POUND "#"
+          GLOBAL_ASM_KW "global_asm"
           L_PAREN "("
           LITERAL
             STRING "\"\""
@@ -31,7 +35,9 @@ SOURCE_FILE
         WHITESPACE "\n    "
         EXPR_STMT
           ASM_EXPR
-            NAKED_ASM_KW "k#naked_asm"
+            BUILTIN_KW "builtin"
+            POUND "#"
+            NAKED_ASM_KW "naked_asm"
             L_PAREN "("
             LITERAL
               STRING "\"\""

@@ -330,7 +330,7 @@ pub struct InlayHintsConfig<'a> {
     pub closure_return_type_hints: ClosureReturnTypeHints,
     pub closure_capture_hints: bool,
     pub binding_mode_hints: bool,
-    pub implicit_drop_hints: ImplicitDropHints,
+    pub implicit_drop_hints: bool,
     pub implied_dyn_trait_hints: bool,
     pub lifetime_elision_hints: LifetimeElisionHints,
     pub param_names_for_lifetime_elision_hints: bool,
@@ -452,13 +452,6 @@ pub struct GenericParameterHints {
 pub enum LifetimeElisionHints {
     Always,
     SkipTrivial,
-    Never,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ImplicitDropHints {
-    Always,
-    WithDropGlue,
     Never,
 }
 
@@ -868,22 +861,16 @@ fn hint_iterator<'db>(
     let db = sema.db;
     let strukt = ty.strip_references().as_adt()?;
     let krate = strukt.module(db).krate(db);
+    if krate != famous_defs.core()? {
+        return None;
+    }
     let iter_trait = famous_defs.core_iter_Iterator()?;
     let iter_mod = famous_defs.core_iter()?;
 
-    let is_core_adapter = Some(krate) == famous_defs.core()
-        && strukt.visibility(db) == hir::Visibility::Public
-        && strukt.module(db).path_to_root(db).contains(&iter_mod);
-    let is_custom_adapter = || {
-        let params = hir::GenericDef::Adt(strukt).type_or_const_params(db);
-        params
-            .iter()
-            .filter_map(|it| it.as_type_param(db))
-            .any(|it| it.trait_bounds(db).contains(&iter_trait))
-    };
-
-    // Assert that this struct iterator adapter, excludes like `Range<usize>`.
-    if !is_core_adapter && !is_custom_adapter() {
+    // Assert that this struct comes from `core::iter`.
+    if !(strukt.visibility(db) == hir::Visibility::Public
+        && strukt.module(db).path_to_root(db).contains(&iter_mod))
+    {
         return None;
     }
 
@@ -942,8 +929,7 @@ mod tests {
     use crate::{LifetimeElisionHints, fixture, inlay_hints::InlayHintsConfig};
 
     use super::{
-        ClosureReturnTypeHints, GenericParameterHints, ImplicitDropHints, InlayFieldsToResolve,
-        TypeHintsPlacement,
+        ClosureReturnTypeHints, GenericParameterHints, InlayFieldsToResolve, TypeHintsPlacement,
     };
 
     pub(super) const DISABLED_CONFIG: InlayHintsConfig<'_> = InlayHintsConfig {
@@ -977,7 +963,7 @@ mod tests {
         max_length: None,
         closing_brace_hints_min_lines: None,
         fields_to_resolve: InlayFieldsToResolve::empty(),
-        implicit_drop_hints: ImplicitDropHints::Never,
+        implicit_drop_hints: false,
         implied_dyn_trait_hints: false,
         range_exclusive_hints: false,
         ra_fixture: RaFixtureConfig::default(),

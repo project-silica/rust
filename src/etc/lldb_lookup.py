@@ -1,53 +1,50 @@
 from __future__ import annotations
-
-from typing import TYPE_CHECKING, Callable, List
+from typing import TYPE_CHECKING, List, Callable
 
 import lldb
+
 from lldb_providers import (
-    FEATURE_FLAGS,
-    ClangEncodedEnumProvider,
-    ClangEncodedEnumSummaryProvider,
-    DefaultSyntheticProvider,
-    EmptySyntheticProvider,
     LLDBFeature,
+    FEATURE_FLAGS,
     LLDBOpaque,
-    MSVCEnumSummaryProvider,
-    MSVCEnumSyntheticProvider,
-    MSVCStdSliceSyntheticProvider,
-    MSVCStrSyntheticProvider,
-    MSVCTupleSyntheticProvider,
-    SizeSummaryProvider,
-    StdCellSyntheticProvider,
+    StructSyntheticProvider,
     StdHashMapSyntheticProvider,
-    StdNonZeroNumberSummaryProvider,
     StdOldHashMapSyntheticProvider,
+    StdRcSyntheticProvider,
+    TupleSyntheticProvider,
+    EmptySyntheticProvider,
+    ClangEncodedEnumProvider,
+    DefaultSyntheticProvider,
+    StdStringSyntheticProvider,
+    StdStringSummaryProvider,
+    StdSliceSyntheticProvider,
+    StdStrSummaryProvider,
+    MSVCStrSyntheticProvider,
+    SizeSummaryProvider,
+    MSVCStdSliceSyntheticProvider,
+    StdSliceSummaryProvider,
     StdOsStringSummaryProvider,
+    StdVecSyntheticProvider,
+    StdVecDequeSyntheticProvider,
+    StdRcSummaryProvider,
+    StdCellSyntheticProvider,
+    StdRefSyntheticProvider,
+    StdRefSummaryProvider,
+    StdNonZeroNumberSummaryProvider,
     StdPathBufSummaryProvider,
     StdPathSummaryProvider,
-    StdRcSummaryProvider,
-    StdRcSyntheticProvider,
-    StdRefSummaryProvider,
-    StdRefSyntheticProvider,
-    StdSliceSummaryProvider,
-    StdSliceSyntheticProvider,
-    StdStringSummaryProvider,
-    StdStringSyntheticProvider,
-    StdStrSummaryProvider,
-    StdVecDequeSyntheticProvider,
-    StdVecSyntheticProvider,
-    StructSummaryProvider,
-    StructSyntheticProvider,
+    MSVCEnumSyntheticProvider,
+    MSVCEnumSummaryProvider,
     TupleSummaryProvider,
-    TupleSyntheticProvider,
-    UnsizedSyntheticProvider,
-    WidePtrSyntheticProvider,
+    MSVCTupleSyntheticProvider,
+    ClangEncodedEnumSummaryProvider,
+    StructSummaryProvider,
     f16SummaryProvider,
     f128SummaryProvider,
+    # re-exports
+    get_template_args as get_template_args,
+    resolve_msvc_template_arg as resolve_msvc_template_arg,
 )
-
-# re-exports
-from lldb_providers import get_template_args as get_template_args
-from lldb_providers import resolve_msvc_template_arg as resolve_msvc_template_arg
 from rust_types import (
     ENUM_DISR_FIELD_NAME,
     ENUM_LLDB_ENCODED_VARIANTS,
@@ -92,8 +89,6 @@ DEFAULT_TYPE_OPTIONS: int = (
     | lldb.eTypeOptionFrontEndWantsDereference
 )
 
-SKIP_INDIRECTION: int = lldb.eTypeOptionSkipPointers | lldb.eTypeOptionSkipReferences
-
 
 def __lldb_init_module(debugger: lldb.SBDebugger, _dict: LLDBOpaque):
     global RUST_CATEGORY
@@ -135,7 +130,9 @@ def register_providers_compatibility():
     # Don't format 8-bit builtins as chars
     unsigned_format = lldb.SBTypeFormat(
         lldb.eFormatUnsigned,
-        lldb.eTypeOptionCascade | SKIP_INDIRECTION,
+        lldb.eTypeOptionCascade
+        | lldb.eTypeOptionSkipPointers
+        | lldb.eTypeOptionSkipReferences,
     )
 
     RUST_CATEGORY.AddTypeFormat(lldb.SBTypeNameSpecifier("u8", False), unsigned_format)
@@ -146,7 +143,9 @@ def register_providers_compatibility():
 
     signed_format = lldb.SBTypeFormat(
         lldb.eFormatDecimal,
-        lldb.eTypeOptionCascade | SKIP_INDIRECTION,
+        lldb.eTypeOptionCascade
+        | lldb.eTypeOptionSkipPointers
+        | lldb.eTypeOptionSkipReferences,
     )
     RUST_CATEGORY.AddTypeFormat(
         lldb.SBTypeNameSpecifier("i8", False), lldb.SBTypeFormat(lldb.eFormatDecimal)
@@ -159,14 +158,6 @@ def register_providers_compatibility():
     )
     # Does not conflict with rust char, which ends up with the type name `char32_t`
     RUST_CATEGORY.AddTypeFormat(lldb.SBTypeNameSpecifier("char", False), signed_format)
-
-    # Format arrays of u8/i8 as an array instead of a C-string
-    RUST_CATEGORY.AddTypeSummary(
-        lldb.SBTypeNameSpecifier(r"^((un)?signed )?char ?\[[0-9]+\]$", True),
-        lldb.SBTypeSummary.CreateWithSummaryString(
-            "${var[]}", DEFAULT_TYPE_OPTIONS | SKIP_INDIRECTION
-        ),
-    )
 
     if LLDBFeature.TypeRecognizers in FEATURE_FLAGS:
         # enforce uniform aggregate formatting
@@ -201,26 +192,6 @@ def register_providers_compatibility():
                 ),
                 DEFAULT_TYPE_OPTIONS | lldb.eTypeOptionHideChildren,
             )
-
-        # Catches all types of the form `T[]` and `[T]`
-        # MUST be registered before slice and &str visualizers so that those specialized ones can
-        # override this one.
-        register_synth(
-            UnsizedSyntheticProvider,
-            lldb.SBTypeNameSpecifier(
-                MOD_PREFIX + is_empty_array_type.__name__, lldb.eFormatterMatchCallback
-            ),
-        )
-
-        # Handles generic wide pointers.
-        # MUST be registered before slice and &str visualizers so that those specialized ones can
-        # override this one.
-        register_synth(
-            WidePtrSyntheticProvider,
-            lldb.SBTypeNameSpecifier(
-                MOD_PREFIX + is_wide_ptr_type.__name__, lldb.eFormatterMatchCallback
-            ),
-        )
 
         # Tuple-structs
         register_synth(
@@ -545,40 +516,6 @@ def is_msvc_f16(type: lldb.SBType, _dict: LLDBOpaque) -> bool:
 def is_msvc_f128(type: lldb.SBType, _dict: LLDBOpaque) -> bool:
     # Most Windows debuggers don't support PDB f128.
     return type.GetName() == "f128" and type.IsAggregateType()
-
-
-def is_wide_ptr_type(type: lldb.SBType, _dict: LLDBOpaque) -> bool:
-    if type.GetNumberOfFields() == 2:
-        data_ptr = None
-        length = None
-
-        for f in type.fields:
-            if f.GetName() == "data_ptr":
-                data_ptr = f
-            elif f.GetName() == "length":
-                length = f
-
-        return (
-            length is not None
-            and data_ptr is not None
-            and data_ptr.GetType().IsPointerType()
-        )
-
-    return False
-
-
-def is_empty_array_type(type: lldb.SBType, _dict: LLDBOpaque) -> bool:
-    # there's not a great way to check if an array is 0-sized. `GetByteSize` returns the
-    # same size as an array of length 1. The length isn't considered a template arg.
-    # `GetNumberOfFields` returns 0 regardless of the number of elements.
-    # While we could just check if the type name ends in `[]` (normalized) or starts
-    # with '[' and ends with ']' (non-normalized), it's a bit safer and more general
-    # purpose to compare it with the expected type.
-    if not type.IsArrayType():
-        return False
-    expected = type.GetArrayElementType().GetArrayType(0)
-
-    return type.GetName() == expected.GetName()
 
 
 def classify_rust_type(type: lldb.SBType, is_msvc: bool) -> RustType:

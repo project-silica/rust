@@ -371,7 +371,9 @@ impl<Node: Idx> Dominators<Node> {
 
     /// Returns true if `a` dominates `b`.
     ///
-    /// `a` dominates `b` if every path from the start node to `b` goes through `a`.
+    /// # Panics
+    ///
+    /// Panics if `b` is unreachable.
     #[inline]
     pub fn dominates(&self, a: Node, b: Node) -> bool {
         match &self.kind {
@@ -379,7 +381,26 @@ impl<Node: Idx> Dominators<Node> {
             Kind::General(g) => {
                 let a = g.time[a];
                 let b = g.time[b];
-                b.start == 0 || (a.start <= b.start && b.finish <= a.finish)
+                assert!(b.start != 0, "node {b:?} is not reachable");
+                a.start <= b.start && b.finish <= a.finish
+            }
+        }
+    }
+
+    /// Returns true if `a` **strictly** dominates `b`
+    ///
+    /// # Panics
+    ///
+    /// Panics if `b` is unreachable
+    #[inline]
+    pub fn strictly_dominates(&self, a: Node, b: Node) -> bool {
+        match &self.kind {
+            Kind::Path => a.index() < b.index(),
+            Kind::General(g) => {
+                let a = g.time[a];
+                let b = g.time[b];
+                assert!(b.start != 0, "node {b:?} is not reachable");
+                a.start < b.start && b.finish < a.finish
             }
         }
     }

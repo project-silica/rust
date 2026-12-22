@@ -1,6 +1,6 @@
-use rustc_data_structures::thin_vec::thin_vec;
+use rustc_data_structures::thin_vec::ThinVec;
 use rustc_middle::mir::*;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{self, TyCtxt};
 use tracing::debug;
 
 use crate::patch::MirPatch;
@@ -42,11 +42,13 @@ impl<'tcx> crate::MirPass<'tcx> for AddMovesForPackedDrops {
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         debug!("add_moves_for_packed_drops({:?} @ {:?})", body.source, body.span);
         let mut patch = MirPatch::new(body);
-        let typing_env = body.typing_env(tcx);
+        // FIXME(#132279): This is used during the phase transition from analysis
+        // to runtime, so we have to manually specify the correct typing mode.
+        let typing_env = ty::TypingEnv::post_analysis(tcx, body.source.def_id());
 
         for (bb, data) in body.basic_blocks.iter_enumerated() {
             let loc = Location { block: bb, statement_index: data.statements.len() };
-            let terminator = &data.terminator;
+            let terminator = data.terminator();
 
             match terminator.kind {
                 TerminatorKind::Drop { place, .. }
@@ -92,8 +94,12 @@ fn add_move_for_packed_drop<'tcx>(
     let temp = patch.new_temp(ty, source_info.span);
 
     let storage_dead_block = patch.new_block(BasicBlockData::new_stmts(
-        thin_vec![Statement::new(source_info, StatementKind::StorageDead(temp))],
-        Terminator { source_info, kind: TerminatorKind::goto(target) },
+        vec![Statement::new(source_info, StatementKind::StorageDead(temp))],
+        Some(Terminator {
+            source_info,
+            kind: TerminatorKind::Goto { target },
+            attributes: ThinVec::new(),
+        }),
         is_cleanup,
     ));
 

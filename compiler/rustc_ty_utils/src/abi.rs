@@ -10,7 +10,7 @@ use rustc_middle::query::Providers;
 use rustc_middle::ty::layout::{
     FnAbiError, HasTyCtxt, HasTypingEnv, LayoutCx, LayoutOf, TyAndLayout, fn_can_unwind,
 };
-use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt, Unnormalized};
+use rustc_middle::ty::{self, InstanceKind, ShimKind, Ty, TyCtxt, Unnormalized};
 use rustc_span::def_id::DefId;
 use rustc_span::{DUMMY_SP, bug};
 use rustc_target::callconv::{
@@ -43,7 +43,7 @@ fn fn_sig_for_fn_abi<'tcx>(
     }
 
     let ty = instance.ty(tcx, typing_env);
-    match ty.kind() {
+    match *ty.kind() {
         ty::FnDef(def_id, args) => {
             let mut sig = tcx.instantiate_bound_regions_with_erased(
                 tcx.fn_sig(def_id).instantiate(tcx, args.no_bound_vars().unwrap()).skip_norm_wip(),
@@ -159,7 +159,7 @@ fn fn_sig_for_fn_abi<'tcx>(
                         if let ty::Adt(resume_ty_adt, _) = sig.resume_ty.kind() {
                             let expected_adt =
                                 tcx.adt_def(tcx.require_lang_item(LangItem::ResumeTy, DUMMY_SP));
-                            assert_eq!(resume_ty_adt, expected_adt);
+                            assert_eq!(*resume_ty_adt, expected_adt);
                         } else {
                             panic!("expected `ResumeTy`, found `{:?}`", sig.resume_ty);
                         };
@@ -195,7 +195,7 @@ fn fn_sig_for_fn_abi<'tcx>(
                         if let ty::Adt(resume_ty_adt, _) = sig.resume_ty.kind() {
                             let expected_adt =
                                 tcx.adt_def(tcx.require_lang_item(LangItem::ResumeTy, DUMMY_SP));
-                            assert_eq!(resume_ty_adt, expected_adt);
+                            assert_eq!(*resume_ty_adt, expected_adt);
                         } else {
                             panic!("expected `ResumeTy`, found `{:?}`", sig.resume_ty);
                         };
@@ -231,7 +231,8 @@ struct FnAbiDesc<'tcx> {
     layout_cx: LayoutCx<'tcx>,
     sig: ty::FnSig<'tcx>,
 
-    instance: Option<Instance<'tcx>>,
+    /// The function's definition, if its body can be used to deduce parameter attributes.
+    determined_fn_def_id: Option<DefId>,
     caller_location: Option<Ty<'tcx>>,
     is_virtual_call: bool,
     extra_args: &'tcx [Ty<'tcx>],
@@ -249,7 +250,9 @@ impl<'tcx> FnAbiDesc<'tcx> {
                 typing_env,
                 Unnormalized::new_wip(tcx.instantiate_bound_regions_with_erased(sig)),
             ),
-            instance: None,
+            // Parameter attributes can never be deduced for indirect calls, as there is no
+            // function body available to use.
+            determined_fn_def_id: None,
             caller_location: None,
             is_virtual_call: false,
             extra_args,
@@ -262,13 +265,19 @@ impl<'tcx> FnAbiDesc<'tcx> {
     ) -> Self {
         let ty::PseudoCanonicalInput { typing_env, value: (instance, extra_args) } = query;
         let is_virtual_call = matches!(instance.def, ty::InstanceKind::Virtual(..));
+        let is_tls_shim_call =
+            matches!(instance.def, ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(_)));
         Self {
             layout_cx: LayoutCx::new(tcx, typing_env),
             sig: tcx.normalize_erasing_regions(
                 typing_env,
                 Unnormalized::new_wip(fn_sig_for_fn_abi(tcx, instance, typing_env)),
             ),
-            instance: Some(instance),
+            // Parameter attributes can be deduced from the bodies of neither:
+            // - virtual calls, as they might call other functions from the vtable; nor
+            // - TLS shims, as they would refer to the underlying static.
+            determined_fn_def_id: (!is_virtual_call && !is_tls_shim_call)
+                .then(|| instance.def_id()),
             caller_location: instance
                 .def
                 .requires_caller_location(tcx)
@@ -303,14 +312,11 @@ fn fn_abi_of_instance_raw<'tcx>(
     // delegate to it here in order to reuse (and, if necessary, augment) its result.
     tcx.fn_abi_of_instance_no_deduced_attrs(query).map(|fn_abi| {
         let params = FnAbiDesc::for_instance(tcx, query);
-        // Apply attributes deduced from MIR body. This requires that an instance MIR is its optimized MIR.
-        // For example, DropGlue(def_id, ty) MIR is compiler generated, while optimized MIR for def_id is
-        // that of an empty placeholder function `drop_glue` from the standard library.
-        if let Some(Instance { def: InstanceKind::Item(fn_def_id), .. }) = params.instance {
+        // If the function's body can be used to deduce parameter attributes, then adjust such
+        // "no deduced attrs" ABI; otherwise, return that ABI unadjusted.
+        params.determined_fn_def_id.map_or(fn_abi, |fn_def_id| {
             fn_abi_adjust_for_deduced_attrs(&params.layout_cx, fn_abi, params.sig.abi(), fn_def_id)
-        } else {
-            fn_abi
-        }
+        })
     })
 }
 
@@ -321,7 +327,7 @@ fn arg_attrs_for_rust_scalar<'tcx>(
     layout: TyAndLayout<'tcx>,
     offset: Size,
     is_return: bool,
-    instance: Option<Instance<'tcx>>,
+    determined_fn_def_id: Option<DefId>,
 ) -> ArgAttributes {
     let mut attrs = ArgAttributes::new();
 
@@ -375,11 +381,13 @@ fn arg_attrs_for_rust_scalar<'tcx>(
                 && matches!(kind, PointerKind::MutableRef { unpin: true })
                 && !is_return
             {
-                if let Some(Instance { def: InstanceKind::Item(def_id), .. }) = instance {
-                    let rustc_no_writable = find_attr!(tcx, def_id, RustcNoWritable);
-                    if !rustc_no_writable {
-                        attrs.set(ArgAttribute::Writable);
-                    }
+                let rustc_no_writable = match determined_fn_def_id {
+                    Some(def_id) => find_attr!(tcx, def_id, RustcNoWritable),
+                    None => true, // If no def_id exists, we make the conservative choice and disable the feature.
+                };
+
+                if !rustc_no_writable {
+                    attrs.set(ArgAttribute::Writable);
                 }
             }
 
@@ -492,7 +500,7 @@ fn fn_abi_sanity_check<'tcx>(
                 // `Cast` means "transmute to `CastType`"; that only makes sense for sized types.
                 assert!(arg.layout.is_sized());
             }
-            PassMode::Indirect { attrs, .. } => {
+            PassMode::Indirect { meta_attrs: None, attrs, .. } => {
                 // No metadata, must be sized.
                 // Conceptually, unsized arguments must be copied around, which requires dynamically
                 // determining their size, which we cannot do without metadata. Consult
@@ -501,11 +509,9 @@ fn fn_abi_sanity_check<'tcx>(
                 // Indirect returns are arguments from an ABI perspective.
                 fn_arg_attrs_sanity_check(attrs, false);
             }
-            PassMode::IndirectUnsized { attrs, meta_attrs } => {
-                // With metadata. Must be unsized.
-                assert!(arg.layout.is_unsized());
-                // And must not be a return value
-                assert!(!is_ret);
+            PassMode::Indirect { meta_attrs: Some(meta_attrs), attrs, address_space: _, mode } => {
+                // With metadata. Must be unsized and not on the stack.
+                assert!(arg.layout.is_unsized() && *mode == IndirectMode::Pointer);
                 // Also, must not be `extern` type.
                 let tail = tcx.struct_tail_for_codegen(arg.layout.ty, cx.typing_env);
                 if matches!(tail.kind(), ty::Foreign(..)) {
@@ -528,24 +534,21 @@ fn fn_abi_sanity_check<'tcx>(
     fn_arg_sanity_check(cx, spec_abi, &fn_abi.ret, true);
 }
 
-#[tracing::instrument(level = "debug", skip(cx, caller_location, instance, is_virtual_call))]
+#[tracing::instrument(
+    level = "debug",
+    skip(cx, caller_location, determined_fn_def_id, is_virtual_call)
+)]
 fn fn_abi_new_uncached<'tcx>(
     FnAbiDesc {
         layout_cx: ref cx,
         sig,
-        instance,
+        determined_fn_def_id,
         caller_location,
         is_virtual_call,
         extra_args,
     }: FnAbiDesc<'tcx>,
 ) -> Result<&'tcx FnAbi<'tcx, Ty<'tcx>>, &'tcx FnAbiError<'tcx>> {
     let tcx = cx.tcx();
-
-    assert_ne!(
-        sig.abi(),
-        ExternAbi::LlvmIntrinsic,
-        "fn_abi_of_instance should not be called on LLVM intrinsics"
-    );
 
     let abi_map = AbiMap::from_target(&tcx.sess.target);
     let conv = abi_map.canonize_abi(sig.abi(), sig.c_variadic()).unwrap();
@@ -586,7 +589,7 @@ fn fn_abi_new_uncached<'tcx>(
         };
 
         Ok(ArgAbi::new(layout, |scalar, offset| {
-            arg_attrs_for_rust_scalar(*cx, scalar, layout, offset, is_return, instance)
+            arg_attrs_for_rust_scalar(*cx, scalar, layout, offset, is_return, determined_fn_def_id)
         }))
     };
 
@@ -606,32 +609,33 @@ fn fn_abi_new_uncached<'tcx>(
         // FIXME return false for tls shim
         can_unwind: fn_can_unwind(
             tcx,
-            instance.and_then(|instance| match instance.def {
-                InstanceKind::Item(item) => Some(item),
-                InstanceKind::Intrinsic(item) => Some(item),
-                // Used to recognize that with -Z panic-in-drop=abort, `drop_glue` never unwinds.
-                InstanceKind::Shim(ShimKind::DropGlue(def_id, _ty)) => Some(def_id),
-                InstanceKind::Shim(_) => None,
-                // Don't apply rustc_nounwind from trait method to impls.
-                InstanceKind::Virtual(..) => None,
-                // Not used with fn_abi_of_instance.
-                InstanceKind::LlvmIntrinsic(_) => None,
-            }),
+            // Since `#[rustc_nounwind]` can change unwinding, we cannot infer unwinding by `fn_def_id` for a virtual call.
+            determined_fn_def_id,
             sig.abi(),
         ),
     };
-    fn_abi_adjust_for_abi(cx, &mut fn_abi);
+    fn_abi_adjust_for_abi(cx, &mut fn_abi, sig.abi());
     debug!("fn_abi_new_uncached = {:?}", fn_abi);
     fn_abi_sanity_check(cx, &fn_abi, sig.abi());
     Ok(tcx.arena.alloc(fn_abi))
 }
 
 #[tracing::instrument(level = "trace", skip(cx))]
-fn fn_abi_adjust_for_abi<'tcx>(cx: &LayoutCx<'tcx>, fn_abi: &mut FnAbi<'tcx, Ty<'tcx>>) {
-    if fn_abi.conv.is_rustic_abi() {
+fn fn_abi_adjust_for_abi<'tcx>(
+    cx: &LayoutCx<'tcx>,
+    fn_abi: &mut FnAbi<'tcx, Ty<'tcx>>,
+    abi: ExternAbi,
+) {
+    assert_ne!(
+        abi,
+        ExternAbi::LlvmIntrinsic,
+        "fn_abi_of_instance should not be called on LLVM intrinsics"
+    );
+
+    if abi.is_rustic_abi() {
         fn_abi.adjust_for_rust_abi(cx);
     } else {
-        fn_abi.adjust_for_foreign_abi(cx);
+        fn_abi.adjust_for_foreign_abi(cx, abi);
     }
 }
 

@@ -11,7 +11,8 @@ where
 }
 
 fn cond<T: PartialEq>(val: MyType<T>) -> bool {
-    val == val //~ ERROR: cannot compare `MyType<T>`
+    val == val
+    //~^ ERROR binary operation `==` cannot be applied to type `MyType<T>`
 }
 
 fn main() {

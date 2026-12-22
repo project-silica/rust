@@ -1,5 +1,5 @@
 fn foo() {
-    k#asm(
+    builtin#asm(
         "mov {tmp}, {x}",
         "shl {tmp}, 1",
         "shl {x}, 2",

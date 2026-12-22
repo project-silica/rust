@@ -2,15 +2,15 @@ use std::cmp::min;
 
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_data_structures::sorted_map::SortedMap;
-use rustc_errors::{Diag, Diagnostic, EmissionOverride, MultiSpan};
+use rustc_errors::{Diag, DiagLocation, Diagnostic, EmissionOverride, MultiSpan};
 use rustc_hir::{HirId, ItemLocalId};
 use rustc_lint_defs::{
-    EditionFcw, FutureIncompatibilityReason, Level, Lint, LintExpectationId, LintId, LintName,
+    EditionFcw, FutureIncompatibilityReason, Level, Lint, LintExpectationId, LintId,
     StableLintExpectationId, UnstableLintExpectationId, builtin,
 };
 use rustc_macros::{Decodable, Encodable, StableHash};
 use rustc_session::Session;
-use rustc_span::{DUMMY_SP, ExpnKind, Span, Symbol, kw, sym};
+use rustc_span::{DUMMY_SP, ExpnKind, Span, Symbol, kw};
 use tracing::instrument;
 
 use crate::ty::TyCtxt;
@@ -23,7 +23,7 @@ pub enum LintLevelSource {
 
     /// Lint level was set by an attribute.
     Node {
-        name: LintName,
+        name: Symbol,
         span: Span,
         /// RFC 2383 reason
         reason: Option<Symbol>,
@@ -32,20 +32,20 @@ pub enum LintLevelSource {
     /// Lint level was set by a command-line flag.
     /// The provided `Level` is the level specified on the command line.
     /// (The actual level may be lower due to `--cap-lints`.)
-    CommandLine(LintName, Level),
+    CommandLine(Symbol, Level),
 }
 
 impl LintLevelSource {
-    pub fn name(self) -> LintName {
-        match self {
-            LintLevelSource::Default => LintName { tool: None, name: kw::Default },
+    pub fn name(&self) -> Symbol {
+        match *self {
+            LintLevelSource::Default => kw::Default,
             LintLevelSource::Node { name, .. } => name,
             LintLevelSource::CommandLine(name, _) => name,
         }
     }
 
-    pub fn span(self) -> Span {
-        match self {
+    pub fn span(&self) -> Span {
+        match *self {
             LintLevelSource::Default => DUMMY_SP,
             LintLevelSource::Node { span, .. } => span,
             LintLevelSource::CommandLine(_, _) => DUMMY_SP,
@@ -167,7 +167,10 @@ pub fn reveal_actual_level_spec<Id: Copy>(
                 // See tests/ui/lint/rfc-2383-lint-reason/expect_warnings.rs.
                 Level::Expect => true,
                 Level::ForceWarn => {
-                    sess.dcx().delayed_bug("cannot --force-warn the `warnings` lint group");
+                    sess.dcx().span_delayed_bug(
+                        configured_level_spec.src.span(),
+                        "cannot --force-warn the `warnings` lint group",
+                    );
                     false
                 }
             };
@@ -300,7 +303,7 @@ fn explain_lint_level_source(
             })
             .map(|lint_group| lint_group.name)
     };
-    let name = LintName::from_str(&lint.name_lower());
+    let name = lint.name_lower();
     if let Level::Allow = level {
         // Do not point at `#[allow(compat_lint)]` as the reason for a compatibility lint
         // triggering. (#121009)
@@ -320,18 +323,18 @@ fn explain_lint_level_source(
         }
         LintLevelSource::CommandLine(lint_flag_val, orig_level) => {
             let flag = orig_level.to_cmd_flag();
-            let hyphen_case_lint_name = name.to_string().replace('_', "-");
-            if lint_flag_val == name {
+            let hyphen_case_lint_name = name.replace('_', "-");
+            if lint_flag_val.as_str() == name {
                 err.note_once(format!(
                     "requested on the command line with `{flag} {hyphen_case_lint_name}`"
                 ));
             } else {
-                let hyphen_case_flag_val = lint_flag_val.to_string().replace('_', "-");
+                let hyphen_case_flag_val = lint_flag_val.as_str().replace('_', "-");
                 err.note_once(format!(
                     "`{flag} {hyphen_case_lint_name}` implied by `{flag} {hyphen_case_flag_val}`"
                 ));
                 if matches!(orig_level, Level::Warn | Level::Deny) {
-                    let help = if name.is(sym::dead_code) {
+                    let help = if name == "dead_code" {
                         format!(
                             "to override `{flag} {hyphen_case_flag_val}` add `#[expect({name})]` or `#[allow({name})]`"
                         )
@@ -349,7 +352,7 @@ fn explain_lint_level_source(
                 err.note(rationale.to_string());
             }
             err.span_note_once(span, "the lint level is defined here");
-            if lint_attr_name != name {
+            if lint_attr_name.as_str() != name {
                 let level_str = level.as_str();
                 err.note_once(format!(
                     "`#[{level_str}({name})]` implied by `#[{level_str}({lint_attr_name})]`"
@@ -491,6 +494,8 @@ pub fn emit_lint_base<'a, D: Diagnostic<'a> + 'a>(
         } else {
             Diag::new(sess.dcx(), err_level, "")
         };
+        // FIXME: Find a nicer way to expose the `DiagLocation`
+        err.emitted_at = DiagLocation::caller();
 
         if let Some(span) = span
             && err.span.primary_span().is_none()
@@ -502,9 +507,6 @@ pub fn emit_lint_base<'a, D: Diagnostic<'a> + 'a>(
             }
             for (label_span, label) in span.span_labels_raw() {
                 err.span.push_span_diag(*label_span, label.clone());
-            }
-            for span in span.span_context() {
-                err.span.push_span_context(*span);
             }
         }
 
@@ -562,6 +564,7 @@ pub fn emit_lint_base<'a, D: Diagnostic<'a> + 'a>(
                     )
                 }
                 FutureIncompatibilityReason::Custom(reason, _) => reason.to_owned(),
+                FutureIncompatibilityReason::Unreachable => unreachable!(),
             };
 
             if future_incompatible.explain_reason {

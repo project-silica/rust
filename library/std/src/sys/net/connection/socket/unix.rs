@@ -171,10 +171,22 @@ impl Socket {
         }
     }
 
-    pub fn poll_connected(&self, timeout: Duration) -> io::Result<()> {
-        let mut pollfd: libc::pollfd = unsafe { mem::zeroed() };
-        pollfd.fd = self.as_raw_fd();
-        pollfd.events = libc::POLLOUT;
+    pub fn connect_timeout(&self, addr: &SocketAddr, timeout: Duration) -> io::Result<()> {
+        self.set_nonblocking(true)?;
+        let r = unsafe {
+            let (addr, len) = socket_addr_to_c(addr);
+            cvt(libc::connect(self.as_raw_fd(), addr.as_ptr(), len))
+        };
+        self.set_nonblocking(false)?;
+
+        match r {
+            Ok(_) => return Ok(()),
+            // there's no ErrorKind for EINPROGRESS :(
+            Err(ref e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+            Err(e) => return Err(e),
+        }
+
+        let mut pollfd = libc::pollfd { fd: self.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
 
         if timeout.as_secs() == 0 && timeout.subsec_nanos() == 0 {
             return Err(io::Error::ZERO_TIMEOUT);
@@ -208,28 +220,27 @@ impl Socket {
                 }
                 0 => {}
                 _ => {
-                    // A completed connect makes the socket writable, but that doesn't guarantee it
-                    // succeeded: whether a failed connect also sets `POLLERR`/`POLLHUP` is
-                    // platform-specific. On Linux a clean `revents` means success. Elsewhere
-                    // (`illumos`, `VxWorks`) only `SO_ERROR` holds the actual status.
-                    let failure_shows_in_revents =
-                        cfg!(any(target_os = "linux", target_os = "android"));
-                    let hup_or_err = pollfd.revents & (libc::POLLHUP | libc::POLLERR) != 0;
-
-                    if failure_shows_in_revents && !hup_or_err {
-                        return Ok(());
+                    if cfg!(target_os = "vxworks") {
+                        // VxWorks poll does not return  POLLHUP or POLLERR in revents. Check if the
+                        // connection actually succeeded and return ok only when the socket is
+                        // ready and no errors were found.
+                        if let Some(e) = self.take_error()? {
+                            return Err(e);
+                        }
+                    } else {
+                        // linux returns POLLOUT|POLLERR|POLLHUP for refused connections (!), so look
+                        // for POLLHUP or POLLERR rather than read readiness
+                        if pollfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                            let e = self.take_error()?.unwrap_or_else(|| {
+                                io::const_error!(
+                                    io::ErrorKind::Uncategorized,
+                                    "no error set after POLLHUP",
+                                )
+                            });
+                            return Err(e);
+                        }
                     }
 
-                    if let Some(e) = self.take_error()? {
-                        return Err(e);
-                    }
-
-                    if hup_or_err {
-                        return Err(io::const_error!(
-                            io::ErrorKind::Uncategorized,
-                            "no error set after POLLHUP"
-                        ));
-                    }
                     return Ok(());
                 }
             }
@@ -479,15 +490,15 @@ impl Socket {
 
     // bionic libc makes no use of this flag
     #[cfg(target_os = "linux")]
-    pub fn set_defer_accept(&self, timeout: Duration) -> io::Result<()> {
-        let val = cmp::min(timeout.as_secs(), c_int::MAX as u64) as c_int;
+    pub fn set_deferaccept(&self, accept: Duration) -> io::Result<()> {
+        let val = cmp::min(accept.as_secs(), c_int::MAX as u64) as c_int;
         unsafe { setsockopt(self, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, val) }
     }
 
     #[cfg(target_os = "linux")]
-    pub fn defer_accept(&self) -> io::Result<Option<Duration>> {
+    pub fn deferaccept(&self) -> io::Result<Duration> {
         let raw: c_int = unsafe { getsockopt(self, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT)? };
-        Ok((raw != 0).then(|| Duration::from_secs(raw as u64)))
+        Ok(Duration::from_secs(raw as _))
     }
 
     #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]

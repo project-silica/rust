@@ -898,10 +898,6 @@ impl CommandLineStep for Priroda {
     fn run(self, builder: &Builder<'_>) {
         let host = builder.sess.host_target;
         let target = self.target;
-        if target != host {
-            builder.info(&format!("skipping Priroda tests for non-host target {target}"));
-            return;
-        }
         let stage = builder.top_stage;
 
         // Priroda tests run under Miri, so reuse the Miri binary and sysroot.
@@ -919,11 +915,10 @@ impl CommandLineStep for Priroda {
             Mode::ToolRustcPrivate,
             host,
             Kind::Test,
-            "src/tools/miri",
+            "src/tools/miri/priroda",
             SourceType::InTree,
-            &["priroda".into()],
+            &[],
         );
-        cargo.args(["--test", "priroda"]);
 
         cargo.add_rustc_lib_path(builder);
 
@@ -931,8 +926,7 @@ impl CommandLineStep for Priroda {
 
         cargo.env("MIRI_SYSROOT", &miri_sysroot);
         cargo.env("MIRI_HOST_SYSROOT", &host_sysroot);
-        // Keep `MIRI_TEST_TARGET` unset so the harness doesn't invoke `rustc` from `PATH`.
-        cargo.env_remove("MIRI_TEST_TARGET");
+        cargo.env("MIRI_TEST_TARGET", target.rustc_target_arg());
 
         {
             let _guard = builder.msg_test("priroda", target, target_compiler.stage);
@@ -1076,17 +1070,12 @@ pub struct IntrinsicTest {
     host: TargetSelection,
 }
 
-impl IntrinsicTest {
-    const ALIAS: &'static str = "stdarch-intrinsic-test";
-}
-
 impl CommandLineStep for IntrinsicTest {
     type Output = ();
     const IS_HOST: bool = true;
 
     fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
-        // Not using a path since we don't want this to be part of `./x test library`.
-        run.alias(Self::ALIAS)
+        run.alias("intrinsic-test")
     }
 
     fn is_default_step(_builder: &Builder<'_>) -> bool {
@@ -1097,12 +1086,12 @@ impl CommandLineStep for IntrinsicTest {
         let target = run.target;
         let builder = run.builder;
 
-        let is_explicit = builder.config.paths.iter().any(|p| p.to_string_lossy() == Self::ALIAS);
+        let is_explicit =
+            builder.config.paths.iter().any(|p| p.to_string_lossy() == "intrinsic-test");
 
         if target.contains("x86_64-unknown-linux") && builder.config.sde.is_none() && is_explicit {
             panic!(
-                "SDE is required to run {}. Please configure `build.sde` in config.toml.",
-                Self::ALIAS
+                "SDE is required to run intrinsic-test. Please configure `build.sde` in config.toml."
             );
         }
 
@@ -1232,85 +1221,6 @@ impl CommandLineStep for IntrinsicTest {
 
     fn metadata(&self) -> Option<StepMetadata> {
         Some(StepMetadata::test("intrinsic-test", self.host))
-    }
-}
-
-/// Runs stdarch's gen-checks (arm, loongarch, hexagon) to
-/// verify the committed `core_arch` files are up to date with their specs.
-/// With `--bless`, regenerates and writes them back instead.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct StdarchGenCheck {
-    host: TargetSelection,
-}
-
-impl CommandLineStep for StdarchGenCheck {
-    type Output = ();
-    const IS_HOST: bool = true;
-
-    fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
-        run.alias("stdarch-gen-check")
-    }
-
-    fn is_default_step(_builder: &Builder<'_>) -> bool {
-        true
-    }
-
-    fn make_run(run: RunConfig<'_>) {
-        run.builder.ensure(StdarchGenCheck { host: run.target });
-    }
-
-    fn run(self, builder: &Builder<'_>) {
-        let stdarch_root = builder.src.join("library/stdarch");
-
-        // `--bless` regenerates and writes back into the tree otherwise just check.
-        let mode = if builder.config.cmd.bless() { "bless" } else { "check" };
-
-        // Generators shell out to `rustfmt`. Skip this step if bootstrap has none for this channel.
-        let Some(rustfmt_path) = builder.ensure(InternalRustfmt) else {
-            eprintln!(
-                "WARNING: stdarch-gen-check skipped because rustfmt is required but not available on this channel"
-            );
-            return;
-        };
-
-        // Keep cargo's build artifacts out of the (possibly read-only) source tree.
-        let cargo_target_dir = builder.out.join("stdarch-gen-check").join("target");
-
-        let manifest = stdarch_root.join("Cargo.toml");
-        let arm_spec = stdarch_root.join("crates/stdarch-gen-arm/spec");
-        let core_arch_src = stdarch_root.join("crates/core_arch/src");
-
-        // `stdarch-gen-common` runs each generator into a temp dir and diffs/blesses
-        // against the committed files itself, driven by STDARCH_GEN_MODE.
-        let run_gen = |selector: &str, pkg: &str, args: &[&OsStr]| {
-            let mut cmd = command(&builder.initial_cargo);
-            // Note: it is important to run this command from this directory, so that Cargo doesn't
-            // pick up library/.cargo/config.toml, which may point to vendored sources (which
-            // currently do not contain dependencies from stdarch).
-            cmd.current_dir(&builder.src);
-            cmd.arg("run")
-                .arg("--manifest-path")
-                .arg(&manifest)
-                .arg(selector)
-                .arg(pkg)
-                .arg("--release")
-                .arg("--")
-                .args(args)
-                .arg("--rustfmt-path")
-                .arg(&rustfmt_path);
-            // RUSTC_BOOTSTRAP=1 allow nightly features when building tools against stage0.
-            cmd.env("RUSTC_BOOTSTRAP", "1");
-            cmd.env("RUSTC", &builder.initial_rustc);
-            cmd.env("CARGO_TARGET_DIR", &cargo_target_dir);
-            cmd.env("STDARCH_GEN_MODE", mode);
-            cmd.run(builder);
-        };
-
-        run_gen("--bin", "stdarch-gen-arm", &[arm_spec.as_os_str(), core_arch_src.as_os_str()]);
-        run_gen("-p", "stdarch-gen-loongarch", &[OsStr::new("lsx")]);
-        run_gen("-p", "stdarch-gen-loongarch", &[OsStr::new("lasx")]);
-        run_gen("-p", "stdarch-gen-hexagon", &[]);
-        run_gen("-p", "stdarch-gen-riscv", &[]);
     }
 }
 
@@ -1834,10 +1744,7 @@ HELP: to skip test's attempt to check tidiness, pass `--skip src/tools/tidy` to 
         }
 
         builder.info("tidy check");
-        let ctx = builder.as_ref();
-        let mut cmd = cmd.delay_failure();
-        // spawn child in background so we can do additional work in parallel
-        let tidy = cmd.start(ctx);
+        cmd.delay_failure().run(builder);
 
         builder.info("x.py completions check");
         let completion_paths = get_completion_paths(builder);
@@ -1852,9 +1759,6 @@ HELP: to skip test's attempt to check tidiness, pass `--skip src/tools/tidy` to 
             );
             helpers::exit_process(1);
         }
-
-        // now wait for the child to complete
-        tidy.wait_for_output(ctx);
 
         builder.info("x.py help check");
         if builder.config.cmd.bless() {
@@ -2405,12 +2309,6 @@ NOTE: if you're sure you want to do this, please open an issue as to why. In the
             builder.ensure(compile::Rustc::new(test_compiler, target));
         }
 
-        let lint_driver_compiler = query_compiler.unwrap_or(test_compiler);
-        if suite == "ui-fulldeps" {
-            builder.std(lint_driver_compiler, target);
-            builder.std(lint_driver_compiler, lint_driver_compiler.host);
-        }
-
         // Build the standard library for wasm32-wasip2 (current target for wasm proc macros).
         if builder.config.wasm_proc_macros {
             builder.ensure(compile::Std::new(
@@ -2484,17 +2382,6 @@ NOTE: if you're sure you want to do this, please open an issue as to why. In the
         cmd.arg("--compile-lib-path").arg(builder.rustc_libdir(test_compiler));
         cmd.arg("--run-lib-path").arg(builder.sysroot_target_libdir(test_compiler, target));
         cmd.arg("--rustc-path").arg(builder.rustc(test_compiler));
-        if suite == "ui-fulldeps" {
-            let lint_driver: PathBuf = builder
-                .ensure(tool::CompiletestLintDriver {
-                    compiler: test_compiler,
-                    target: test_compiler.host,
-                })
-                .tool_path;
-            cmd.arg("--rustc-lint-driver-path").arg(lint_driver);
-            cmd.arg("--rustc-lint-driver-lib-path").arg(builder.rustc_libdir(lint_driver_compiler));
-            cmd.arg("--rustc-lint-driver-sysroot").arg(builder.sysroot(lint_driver_compiler));
-        }
         if let Some(query_compiler) = query_compiler {
             cmd.arg("--query-rustc-path").arg(builder.rustc(query_compiler));
             cmd.arg("--query-rustc-lib-path").arg(builder.rustc_libdir(query_compiler));
@@ -2651,10 +2538,6 @@ Please disable assertions with `rust.debug-assertions = false`.
 
         if builder.sess.config.llvm_offload {
             cmd.arg("--has-offload");
-        }
-
-        if builder.sess.config.llvm_tpde {
-            cmd.arg("--has-tpde");
         }
 
         if builder.config.cmd.bless() {
@@ -3002,10 +2885,6 @@ Please disable assertions with `rust.debug-assertions = false`.
             // Note that if we encounter `PATH` we make sure to append to our own `PATH`
             // rather than stomp over it.
             if !builder.config.dry_run() && target.is_msvc() {
-                // Update VSCMD_ARG_TGT_ARCH when cross compiling to i686-msvc
-                if std::env::var_os("VSCMD_ARG_TGT_ARCH").is_some() && target.contains("i686") {
-                    cmd.env("VSCMD_ARG_TGT_ARCH", "x86");
-                }
                 for (k, v) in builder.cc[&target].env() {
                     if k != "PATH" {
                         cmd.env(k, v);
@@ -3427,7 +3306,7 @@ fn markdown_test(builder: &Builder<'_>, compiler: Compiler, markdown: &Path) -> 
     builder.do_if_verbose(|| println!("doc tests for: {}", markdown.display()));
     let mut cmd = builder.rustdoc_cmd(compiler);
     builder.add_rust_test_threads(&mut cmd);
-    // FIXME(#160895): While the new solver is already enabled by default,
+    // FIXME(#160895): While the new solver is enabled by default on nightly,
     // we don't want to use it in our tests for now.
     cmd.arg("-Znext-solver=coherence");
     // allow for unstable options such as new editions
@@ -3502,7 +3381,7 @@ impl CommandLineStep for CrateLibrustc {
 ///
 /// Returns whether the test succeeded.
 fn run_cargo_test<'a>(
-    cargo: builder::Cargo,
+    mut cargo: builder::Cargo,
     libtest_args: &[&str],
     crates: &[String],
     description: impl Into<Option<&'a str>>,
@@ -3515,6 +3394,10 @@ fn run_cargo_test<'a>(
         Mode::Std => compiler.stage,
         _ => compiler.stage + 1,
     };
+
+    // FIXME(#160895): While the new solver is enabled by default on nightly,
+    // we don't want to use it in our tests for now.
+    cargo.rustdocflag("-Znext-solver=coherence");
 
     let mut cargo = prepare_cargo_test(cargo, libtest_args, crates, target, builder);
     let _time = helpers::timeit(builder);
@@ -3593,18 +3476,6 @@ fn prepare_cargo_test(
         helpers::add_dylib_path(dylib_paths, &mut cargo);
     }
 
-    add_cargo_target_runner(&mut cargo, target, builder);
-
-    cargo
-}
-
-/// Tells cargo how to execute binaries built for `target`, e.g. under an emulator or on a remote
-/// device.
-fn add_cargo_target_runner(
-    cargo: &mut BootstrapCommand,
-    target: TargetSelection,
-    builder: &Builder<'_>,
-) {
     if builder.remote_tested(target) {
         cargo.env(
             format!("CARGO_TARGET_{}_RUNNER", envify(&target.triple)),
@@ -3613,6 +3484,8 @@ fn add_cargo_target_runner(
     } else if let Some(tool) = builder.runner(target) {
         cargo.env(format!("CARGO_TARGET_{}_RUNNER", envify(&target.triple)), tool);
     }
+
+    cargo
 }
 
 /// Runs `cargo test` for standard library crates.
@@ -3775,108 +3648,6 @@ impl CommandLineStep for Crate {
             description.push_str("in Miri");
         }
         run_cargo_test(cargo, &[], &crates, &*description, target, builder, record_failed_tests);
-    }
-}
-
-/// Test compiler-builtins via its testcrate.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CompilerBuiltins {
-    compiler: Compiler,
-    target: TargetSelection,
-}
-
-impl CommandLineStep for CompilerBuiltins {
-    type Output = ();
-
-    fn is_default_step(_builder: &Builder<'_>) -> bool {
-        true
-    }
-
-    fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
-        run.alias("compiler-builtins")
-    }
-
-    fn make_run(run: RunConfig<'_>) {
-        let builder = run.builder;
-        let host = run.build_triple();
-        let compiler = builder.compiler(builder.top_stage, host);
-
-        builder.ensure(CompilerBuiltins { compiler, target: run.target });
-    }
-
-    fn run(self, builder: &Builder<'_>) -> Self::Output {
-        let compiler = self.compiler;
-        let target = self.target;
-        let record_failed_tests = builder.ensure(SetupFailedTestsFile);
-
-        builder.ensure(compile::Std::new(compiler, compiler.host));
-        builder.ensure(compile::Std::new(compiler, target));
-
-        const COMPILER_BUILTINS_ALLOW_FEATURES: &[&str] = &[
-            // tidy-alphabetical-start
-            "abi_custom",
-            "asm_experimental_arch",
-            "cfg_target_has_atomic",
-            "compiler_builtins",
-            "compiler_builtins_lib",
-            "complex_numbers",
-            "core_intrinsics",
-            "decl_macro",
-            "f16",
-            "f128",
-            "lang_items",
-            "linkage",
-            "macro_metavar_expr_concat",
-            "repr_simd",
-            "rustc_attrs",
-            "rustc_private",
-            "wasm_numeric_instr",
-            // tidy-alphabetical-end
-        ];
-
-        let make_cargo = |f: fn(&mut builder::Cargo) -> &mut builder::Cargo| {
-            let mut cargo = builder::Cargo::new(
-                builder,
-                compiler,
-                Mode::ToolStd,
-                SourceType::InTree,
-                target,
-                Kind::Test,
-            );
-            // We have to run from the root directory to make offline builds work.
-            // We have to use the combined vendored dependencies
-            // from the `default_paths_to_vendor` function, rather than only the vendored
-            // dependencies of the standard library, which do not contain compiler-builtins
-            // dependencies.
-            cargo.arg("--manifest-path");
-            cargo.arg(builder.src.join("library").join("compiler-builtins").join("Cargo.toml"));
-            cargo.allow_features(&COMPILER_BUILTINS_ALLOW_FEATURES.join(","));
-            f(&mut cargo);
-            cargo
-        };
-
-        // Most tests are in the builtins-test crate.
-        let crates = ["compiler_builtins".to_string(), "builtins-test".to_string()];
-        let cargo = make_cargo(|c| c);
-        run_cargo_test(
-            cargo,
-            &[],
-            &crates,
-            "compiler-builtins",
-            target,
-            builder,
-            record_failed_tests.clone(),
-        );
-        let cargo = make_cargo(|c| c.arg("--features=c"));
-        run_cargo_test(
-            cargo,
-            &[],
-            &crates,
-            "compiler-builtins --features c",
-            target,
-            builder,
-            record_failed_tests,
-        );
     }
 }
 
@@ -4290,6 +4061,9 @@ impl CommandLineStep for Bootstrap {
         let build_compiler = builder.compiler(0, host);
         let record_failed_tests = builder.ensure(SetupFailedTestsFile);
 
+        // Some tests require cargo submodule to be present.
+        builder.sess.require_submodule("src/tools/cargo", None);
+
         let mut cargo = tool::prepare_tool_cargo(
             builder,
             build_compiler,
@@ -4311,9 +4085,10 @@ impl CommandLineStep for Bootstrap {
             .env("RUSTC_BOOTSTRAP", "1");
 
         if builder.config.cmd.bless() {
-            // Tell `expect-test` to automatically bless any failing `.snap` files
-            // and inline snapshots.
-            cargo.env("UPDATE_EXPECT", "1");
+            // Tell `insta` to automatically bless any failing `.snap` files.
+            // Unlike compiletest blessing, the tests might still report failure.
+            // Does not bless inline snapshots.
+            cargo.env("INSTA_UPDATE", "always");
         }
 
         run_cargo_test(cargo, &[], &[], None, host, builder, record_failed_tests);
@@ -4728,6 +4503,14 @@ impl CommandLineStep for CodegenGCC {
             return;
         }
 
+        let triple = run.target.triple;
+        let target_supported =
+            if triple.contains("linux") { triple.contains("x86_64") } else { false };
+        if !target_supported {
+            builder.info("target not supported by rustc_codegen_gcc. skipping");
+            return;
+        }
+
         if builder.remote_tested(run.target) {
             builder.info("remote testing is not supported by rustc_codegen_gcc. skipping");
             return;
@@ -4747,25 +4530,20 @@ impl CommandLineStep for CodegenGCC {
 
         let gcc = builder.ensure(Gcc { target_pair: GccTargetPair::for_native_build(target) });
 
-        if builder.config.rustc_debug_assertions {
-            eprintln!(
-                "WARNING: cg_gcc tests will likely fail when debug assertions are enabled for rustc"
-            );
-        }
-
-        // We need to run the cg_gcc tests with the compiler which it links against, not with
-        // the build compiler.
-        let target_compiler = compilers.target_compiler();
-
         builder.ensure(
-            compile::Std::new(target_compiler, target)
+            compile::Std::new(compilers.build_compiler(), target)
                 .extra_rust_args(&["-Csymbol-mangling-version=v0", "-Cpanic=abort"]),
         );
 
-        let _guard = builder.msg_test("rustc_codegen_gcc", target, target_compiler.stage);
+        let _guard = builder.msg_test(
+            "rustc_codegen_gcc",
+            compilers.target(),
+            compilers.target_compiler().stage,
+        );
+
         let mut cargo = builder::Cargo::new(
             builder,
-            target_compiler,
+            compilers.build_compiler(),
             Mode::Codegen, // Must be codegen to ensure dlopen on compiled dylibs works
             SourceType::InTree,
             target,
@@ -4831,7 +4609,7 @@ pub struct TestFloatParse {
 
 impl CommandLineStep for TestFloatParse {
     type Output = ();
-    const IS_HOST: bool = false;
+    const IS_HOST: bool = true;
 
     fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
         run.path("src/tools/test-float-parse")
@@ -4842,15 +4620,8 @@ impl CommandLineStep for TestFloatParse {
     }
 
     fn make_run(run: RunConfig<'_>) {
-        let builder = run.builder;
-
-        // Other targets usually run under an emulator, which is too slow to do by default.
-        if run.target != run.build_triple() && !builder.was_invoked_explicitly::<Self>(Kind::Test) {
-            return;
-        }
-
-        builder.ensure(Self {
-            build_compiler: builder.compiler(builder.top_stage, run.build_triple()),
+        run.builder.ensure(Self {
+            build_compiler: get_compiler_to_test(run.builder, run.target),
             target: run.target,
         });
     }
@@ -4862,8 +4633,6 @@ impl CommandLineStep for TestFloatParse {
         // Build the standard library that will be tested, and a stdlib for host code
         builder.std(build_compiler, target);
         builder.std(build_compiler, builder.host_target);
-        // Start the emulator or remote test server, if the tests need one.
-        builder.ensure(RemoteCopyLibs { build_compiler, target });
         let record_failed_tests = builder.ensure(SetupFailedTestsFile);
 
         // Run any unit tests in the crate
@@ -4906,13 +4675,7 @@ impl CommandLineStep for TestFloatParse {
             cargo_run.args(["--", "--skip-huge"]);
         }
 
-        let mut cargo_run = cargo_run.into_cmd();
-        add_cargo_target_runner(&mut cargo_run, target, builder);
-        cargo_run.run(builder);
-    }
-
-    fn metadata(&self) -> Option<StepMetadata> {
-        Some(StepMetadata::test("test-float-parse", self.target))
+        cargo_run.into_cmd().run(builder);
     }
 }
 
@@ -5124,7 +4887,7 @@ impl CommandLineStep for StdSemverCheck {
                         res.stdout()
                     );
                     if builder.fail_fast {
-                        eprintln!("{error}");
+                        eprintln!("{error}",);
                         helpers::exit_process(1);
                     } else {
                         builder.config.exec_ctx().add_to_delay_failure(error);

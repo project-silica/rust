@@ -274,16 +274,7 @@ impl<'a> FmtVisitor<'a> {
 
         let comment_shape = Shape::indented(comment_indent, self.config).comment(self.config);
 
-        // Style Edition 2024 has stable behavior where first line is preserved for
-        // trailing block comments. We preserve SE 2024 stable behavior here but rewrite
-        // block comment as a whole on SE 2027+, or in case where SE 2024 was producing
-        // broken code.
-        let can_preserve_first_line = subslice.starts_with("//")
-            || (self.config.style_edition() == StyleEdition::Edition2024
-                && !self.config.wrap_comments()
-                && !self.config.normalize_comments());
-
-        if on_same_line && can_preserve_first_line {
+        if on_same_line {
             match subslice.find('\n') {
                 None => {
                     self.push_str(subslice);
@@ -365,8 +356,8 @@ impl<'a> FmtVisitor<'a> {
 
                 status.cur_line += 1;
                 status.line_start = i + 1;
-            } else if c.is_whitespace() {
-                status.last_wspace.get_or_insert(i);
+            } else if c.is_whitespace() && status.last_wspace.is_none() {
+                status.last_wspace = Some(i);
             } else {
                 status.last_wspace = None;
             }

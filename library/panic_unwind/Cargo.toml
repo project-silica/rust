@@ -18,6 +18,3 @@ unwind = { path = "../unwind" }
 
 [target.'cfg(not(all(windows, target_env = "msvc")))'.dependencies]
 libc = { version = "0.2", default-features = false }
-
-[lints.cargo]
-unused_dependencies = "allow"

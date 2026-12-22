@@ -1,36 +1,31 @@
 use rustc_ast::ast::{AttrStyle, LitKind, MetaItemLit};
-use rustc_attr_ir::target::{AssocCtxt, AstTarget, ConstTypeAstTarget, MethodKind, Target};
+use rustc_attr_ir::target::Target;
 use rustc_attr_ir::{
     AttributeKind, CfgEntry, CfgHideShow, DocAttribute, DocCfgHideShow, DocCfgHideShowValue,
-    DocInline, HideOrShow, NotableTraitColor,
+    DocInline, HideOrShow,
 };
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap, IndexEntry};
-use rustc_errors::{Applicability, MultiSpan, msg};
+use rustc_errors::Applicability;
 use rustc_feature::AttributeStability;
 use rustc_lint_defs::builtin::{INVALID_DOC_ATTRIBUTES, UNUSED_ATTRIBUTES};
-use rustc_span::{Span, Symbol, edition, kw, sym};
+use rustc_span::{Span, Symbol, edition, sym};
 
-use super::prelude::AllowedTargets;
+use super::prelude::{ALL_TARGETS, AllowedTargets};
 use super::{AcceptMapping, AttributeParser, template};
-use crate::DuplicateAttribute;
-use crate::attributes::doc_comment::DOC_TARGETS;
 use crate::context::{AcceptContext, FinalizeContext};
 use crate::diagnostics::{
-    DocAliasBadChar, DocAliasDuplicated, DocAliasEmpty, DocAliasMalformed, DocAliasStartEnd,
-    DocAttrNotCrateLevel, DocAttrNotTraitLevel, DocAttributeNotAttribute,
-    DocAutoCfgExpectsHideOrShow, DocAutoCfgHideShowExpectsList,
-    DocAutoCfgHideShowNoIdentBeforeValues, DocAutoCfgHideShowUnexpectedItem,
-    DocAutoCfgHideShowUnexpectedItemAfterValues, DocAutoCfgHideShowValuesMix,
-    DocAutoCfgWrongLiteral, DocInlineConflict, DocInlineOnlyUse, DocKeywordAttributeNotAnonConst,
-    DocKeywordNotKeyword, DocTestLiteral, DocTestTakesList, DocTestUnknown, DocUnknownAny,
-    DocUnknownInclude, DocUnknownPasses, DocUnknownPlugins, DocUnknownSpotlight,
-    DuplicateNotableTraitColor, ExpectedNameValue, ExpectedNoArgs, IllFormedAttributeInput,
-    InvalidNotableTraitAttr, InvalidNotableTraitColor, MalformedDoc,
+    AttrCrateLevelOnly, DocAliasBadChar, DocAliasDuplicated, DocAliasEmpty, DocAliasMalformed,
+    DocAliasStartEnd, DocAttrNotCrateLevel, DocAttributeNotAttribute, DocAutoCfgExpectsHideOrShow,
+    DocAutoCfgHideShowExpectsList, DocAutoCfgHideShowNoIdentBeforeValues,
+    DocAutoCfgHideShowUnexpectedItem, DocAutoCfgHideShowUnexpectedItemAfterValues,
+    DocAutoCfgHideShowValuesMix, DocAutoCfgWrongLiteral, DocKeywordNotKeyword, DocTestLiteral,
+    DocTestTakesList, DocTestUnknown, DocUnknownAny, DocUnknownInclude, DocUnknownPasses,
+    DocUnknownPlugins, DocUnknownSpotlight, ExpectedNameValue, ExpectedNoArgs,
+    IllFormedAttributeInput, MalformedDoc, UnusedDuplicate,
 };
 use crate::parser::{
     ArgParser, MetaItemListParser, MetaItemOrLitParser, MetaItemParser, OwnedPathParser,
 };
-use crate::target_checking::Policy::{Allow, Warn};
 
 fn check_keyword(cx: &mut AcceptContext<'_, '_>, keyword: Symbol, span: Span) -> bool {
     // FIXME: Once rustdoc can handle URL conflicts on case insensitive file systems, we
@@ -68,6 +63,15 @@ fn check_attr_not_crate_level(
     true
 }
 
+/// Checks that an attribute is used at the crate level. Returns `true` if valid.
+fn check_attr_crate_level(cx: &mut AcceptContext<'_, '_>, span: Span) -> bool {
+    if cx.shared.target != Target::Crate {
+        cx.emit_lint(INVALID_DOC_ATTRIBUTES, AttrCrateLevelOnly, span);
+        return false;
+    }
+    true
+}
+
 // FIXME: To be removed once merged and replace with `cx.expected_name_value(span, _name)`.
 fn expected_name_value(cx: &mut AcceptContext<'_, '_>, span: Span, _name: Option<Symbol>) {
     cx.emit_lint(INVALID_DOC_ATTRIBUTES, ExpectedNameValue, span);
@@ -86,124 +90,6 @@ fn expected_string_literal(
     _actual_literal: Option<&MetaItemLit>,
 ) {
     cx.emit_lint(INVALID_DOC_ATTRIBUTES, MalformedDoc, span);
-}
-
-fn parse_notable_trait(
-    cx: &mut AcceptContext<'_, '_>,
-    path: &OwnedPathParser,
-    args: &ArgParser,
-    attr_value: &mut Option<(Option<(NotableTraitColor, Span)>, Span)>,
-    attr_name: Symbol,
-) {
-    let span = path.span();
-
-    let notable_trait_color_attr = match args {
-        ArgParser::NoArgs => None,
-        ArgParser::List(meta_item_list_parser) => {
-            if meta_item_list_parser.is_empty() {
-                None
-            } else if let Some(meta_item) = meta_item_list_parser.as_single() {
-                Some(meta_item)
-            } else {
-                let color_spans: Option<Vec<_>> = meta_item_list_parser
-                    .mixed()
-                    .map(|item| {
-                        let meta = item.meta_item()?;
-                        meta.path().word_is(sym::color).then(|| meta.path().span())
-                    })
-                    .collect();
-
-                if let Some(color_spans) = color_spans {
-                    let first_span = color_spans[0];
-                    let duplicate_spans = &color_spans[1..];
-
-                    let mut spans = MultiSpan::from_spans(duplicate_spans.to_vec());
-                    spans.push_span_label(first_span, "");
-
-                    for &duplicate_span in duplicate_spans {
-                        spans.push_span_label(duplicate_span, msg!("multiple colors specified"));
-                    }
-
-                    cx.emit_lint(INVALID_DOC_ATTRIBUTES, DuplicateNotableTraitColor, spans);
-                } else {
-                    let spans = meta_item_list_parser
-                        .mixed()
-                        .map(|item| match item.meta_item() {
-                            Some(meta) => meta.path().span(),
-                            None => item.span(),
-                        })
-                        .collect();
-
-                    cx.emit_lint(
-                        INVALID_DOC_ATTRIBUTES,
-                        InvalidNotableTraitAttr,
-                        MultiSpan::from_spans(spans),
-                    );
-                }
-
-                return;
-            }
-        }
-        ArgParser::NameValue(_) => {
-            // FIXME(164728): every invalid notable trait attribute lint produces exactly
-            // the same warning and we should switch to more specific diagnostics
-            cx.emit_lint(INVALID_DOC_ATTRIBUTES, InvalidNotableTraitAttr, span);
-            return;
-        }
-    };
-
-    let notable_trait_color_and_span = if let Some(notable_trait_color_attr) =
-        notable_trait_color_attr
-    {
-        let Some(notable_trait_color_attr) = notable_trait_color_attr.meta_item() else {
-            cx.emit_lint(INVALID_DOC_ATTRIBUTES, InvalidNotableTraitAttr, span);
-            return;
-        };
-        if !notable_trait_color_attr.path().word_is(sym::color) {
-            cx.emit_lint(INVALID_DOC_ATTRIBUTES, InvalidNotableTraitAttr, span);
-            return;
-        }
-        let Some(notable_trait_color) = notable_trait_color_attr.args().as_name_value() else {
-            cx.emit_lint(
-                INVALID_DOC_ATTRIBUTES,
-                InvalidNotableTraitAttr,
-                notable_trait_color_attr.path().span(),
-            );
-            return;
-        };
-
-        let color_value_span = notable_trait_color.value_span;
-
-        let Some(notable_trait_color) = notable_trait_color.value_as_str() else {
-            cx.emit_lint(INVALID_DOC_ATTRIBUTES, InvalidNotableTraitAttr, span);
-            return;
-        };
-
-        let notable_trait_color = match notable_trait_color.as_str() {
-            "grey" | "gray" => NotableTraitColor::Grey,
-            "red" => NotableTraitColor::Red,
-            "green" => NotableTraitColor::Green,
-            "yellow" => NotableTraitColor::Yellow,
-            "blue" => NotableTraitColor::Blue,
-            "magenta" => NotableTraitColor::Magenta,
-            "cyan" => NotableTraitColor::Cyan,
-            "transparent" => NotableTraitColor::Transparent,
-            _ => {
-                cx.emit_lint(INVALID_DOC_ATTRIBUTES, InvalidNotableTraitColor, color_value_span);
-                return;
-            }
-        };
-        Some((notable_trait_color, notable_trait_color_attr.span()))
-    } else {
-        None
-    };
-
-    if cx.shared.target != Target::Trait {
-        cx.emit_lint(INVALID_DOC_ATTRIBUTES, DocAttrNotTraitLevel { span, attr_name }, span);
-        return;
-    }
-
-    *attr_value = Some((notable_trait_color_and_span, span));
 }
 
 fn parse_keyword_and_attribute(
@@ -242,15 +128,6 @@ fn parse_keyword_and_attribute(
         return;
     }
 
-    if !matches!(
-        cx.ast_target,
-        AstTarget::Const(ConstTypeAstTarget::ConstItem(item))
-        if item.ident.name == kw::Underscore)
-    {
-        cx.emit_err(DocKeywordAttributeNotAnonConst { span, attr_name });
-        return;
-    }
-
     *attr_value = Some((value, span));
 }
 
@@ -280,31 +157,28 @@ impl DocParser {
                     let unused_span = path.span();
                     cx.emit_lint(
                         INVALID_DOC_ATTRIBUTES,
-                        DuplicateAttribute {
-                            this: unused_span,
-                            other: used_span,
-                            name: sym::no_crate_inject,
-                            warning: true,
-                        },
+                        UnusedDuplicate { this: unused_span, other: used_span, warning: true },
                         unused_span,
                     );
                     return;
                 }
 
-                cx.check_target(sym::no_crate_inject.as_str(), &CRATE_DOC_TARGETS);
+                if !check_attr_crate_level(cx, path.span()) {
+                    return;
+                }
 
                 self.attribute.no_crate_inject = Some(path.span())
             }
             Some(sym::attr) => {
                 let Some(list) = args.as_list() else {
-                    // FIXME(164728): remove this method once merged and uncomment the line
-                    // below instead. cx.expected_list(cx.attr_span, args);
+                    // FIXME: remove this method once merged and uncomment the line below instead.
+                    // cx.expected_list(cx.attr_span, args);
                     let span = cx.attr_span;
                     cx.emit_lint(INVALID_DOC_ATTRIBUTES, MalformedDoc, span);
                     return;
                 };
-                // FIXME(164728): remove this method once merged and uncomment the line
-                // below instead. cx.expected_list(cx.attr_span, args);
+
+                // FIXME: convert list into a Vec of `AttributeKind` because current code is awful.
                 for attr in list.mixed() {
                     // Arguments of `attr` are checked via the span, so can be safely ignored
                     attr.ignore_args();
@@ -389,29 +263,7 @@ impl DocParser {
             return;
         }
 
-        let span = path.span();
-        if let Some((previous_inline, previous_span)) = self.attribute.inline {
-            if previous_inline != inline {
-                let mut spans = MultiSpan::from_spans(vec![previous_span, span]);
-                spans.push_span_label(previous_span, msg!("this attribute..."));
-                spans.push_span_label(span, msg!("{\".\"}..conflicts with this attribute"));
-                cx.emit_err(DocInlineConflict { spans });
-            }
-        } else {
-            self.attribute.inline = Some((inline, span));
-        }
-
-        match cx.target {
-            Target::Use | Target::ExternCrate | Target::Param => {} // Param has a custom error
-            _ => {
-                let item_span = cx.target_span;
-                cx.emit_lint(
-                    INVALID_DOC_ATTRIBUTES,
-                    DocInlineOnlyUse { attr_span: span, item_span },
-                    span,
-                );
-            }
-        }
+        self.attribute.inline.push((inline, path.span()));
     }
 
     fn parse_cfg(&mut self, cx: &mut AcceptContext<'_, '_>, args: &ArgParser) {
@@ -678,7 +530,9 @@ impl DocParser {
                     return;
                 }
                 let span = path.span();
-                cx.check_target(concat!("(", stringify!($ident), ")"), &CRATE_DOC_TARGETS);
+                if !check_attr_crate_level(cx, span) {
+                    return;
+                }
                 self.attribute.$ident = Some(span);
             }};
         }
@@ -694,7 +548,9 @@ impl DocParser {
                     return;
                 };
 
-                cx.check_target(s.as_str(), &CRATE_DOC_TARGETS);
+                if !check_attr_crate_level(cx, path.span()) {
+                    return;
+                }
 
                 // FIXME: It's errorring when the attribute is passed multiple times on the command
                 // line.
@@ -738,13 +594,7 @@ impl DocParser {
             }
             Some(sym::notable_trait) => {
                 gated!(doc_notable_trait);
-                parse_notable_trait(
-                    cx,
-                    path,
-                    args,
-                    &mut self.attribute.notable_trait,
-                    sym::notable_trait,
-                )
+                no_args!(notable_trait)
             }
             Some(sym::keyword) => {
                 gated!(rustdoc_internals);
@@ -775,13 +625,14 @@ impl DocParser {
                 no_args_and_not_crate_level!(search_unbox)
             }
             Some(sym::rust_logo) => {
-                gated!(
-                    rustdoc_internals,
-                    "the `#[doc(rust_logo)]` attribute is used for Rust branding"
-                );
-
-                no_args!(rust_logo);
-                cx.check_target("", &AllowedTargets::AllowList(&[Allow(Target::Crate)]));
+                // FIXME: Only feature gated at the crate level (!!)
+                if cx.target == Target::Crate {
+                    gated!(
+                        rustdoc_internals,
+                        "the `#[doc(rust_logo)]` attribute is used for Rust branding"
+                    );
+                }
+                no_args_and_crate_level!(rust_logo)
             }
             Some(sym::auto_cfg) => {
                 gated!(doc_cfg);
@@ -920,7 +771,43 @@ impl AttributeParser for DocParser {
             this.accept_single_doc_attr(cx, args);
         },
     )];
-    const ALLOWED_TARGETS: AllowedTargets<'_> = DOC_TARGETS;
+    // FIXME: Currently emitted from 2 different places, generating duplicated warnings.
+    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(ALL_TARGETS);
+    // const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowListWarnRest(&[
+    //     Allow(Target::ExternCrate),
+    //     Allow(Target::Use),
+    //     Allow(Target::Static),
+    //     Allow(Target::Const),
+    //     Allow(Target::Fn),
+    //     Allow(Target::Mod),
+    //     Allow(Target::ForeignMod),
+    //     Allow(Target::TyAlias),
+    //     Allow(Target::Enum),
+    //     Allow(Target::Variant),
+    //     Allow(Target::Struct),
+    //     Allow(Target::Field),
+    //     Allow(Target::Union),
+    //     Allow(Target::Trait),
+    //     Allow(Target::TraitAlias),
+    //     Allow(Target::Impl { of_trait: true }),
+    //     Allow(Target::Impl { of_trait: false }),
+    //     Allow(Target::AssocConst(AssocCtxt::Impl { of_trait: false })),
+    //     Allow(Target::AssocConst(AssocCtxt::Trait)),
+    //     Allow(Target::AssocConst(AssocCtxt::Impl { of_trait: true })),
+    //     Allow(Target::Method(MethodKind::Inherent)),
+    //     Allow(Target::Method(MethodKind::Trait { body: true })),
+    //     Allow(Target::Method(MethodKind::Trait { body: false })),
+    //     Allow(Target::Method(MethodKind::TraitImpl)),
+    //     Allow(Target::AssocTy(AssocCtxt::Impl { of_trait: false })),
+    //     Allow(Target::AssocTy(AssocCtxt::Trait)),
+    //     Allow(Target::AssocTy(AssocCtxt::Impl { of_trait: true })),
+    //     Allow(Target::ForeignFn),
+    //     Allow(Target::ForeignStatic),
+    //     Allow(Target::ForeignTy),
+    //     Allow(Target::MacroDef),
+    //     Allow(Target::Crate),
+    //     Error(Target::WherePredicate),
+    // ]);
 
     fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         if self.nb_doc_attrs != 0 {
@@ -930,57 +817,3 @@ impl AttributeParser for DocParser {
         }
     }
 }
-
-const CRATE_DOC_TARGETS: AllowedTargets<'static> = {
-    AllowedTargets::AllowList(&[
-        // tidy-alphabetical-start
-        Allow(Target::Crate),
-        Warn(Target::Arm),
-        Warn(Target::AssocConst(AssocCtxt::Impl { of_trait: false })),
-        Warn(Target::AssocConst(AssocCtxt::Impl { of_trait: true })),
-        Warn(Target::AssocConst(AssocCtxt::Trait)),
-        Warn(Target::AssocTy(AssocCtxt::Impl { of_trait: false })),
-        Warn(Target::AssocTy(AssocCtxt::Impl { of_trait: true })),
-        Warn(Target::AssocTy(AssocCtxt::Trait)),
-        Warn(Target::Break),
-        Warn(Target::Closure),
-        Warn(Target::Const),
-        Warn(Target::ConstParam),
-        Warn(Target::Enum),
-        Warn(Target::ExprField),
-        Warn(Target::Expression),
-        Warn(Target::ExternCrate),
-        Warn(Target::Field),
-        Warn(Target::Fn),
-        Warn(Target::ForLoop),
-        Warn(Target::ForeignFn),
-        Warn(Target::ForeignMod),
-        Warn(Target::ForeignStatic),
-        Warn(Target::ForeignTy),
-        Warn(Target::GlobalAsm),
-        Warn(Target::Impl { of_trait: false }),
-        Warn(Target::Impl { of_trait: true }),
-        Warn(Target::LifetimeParam),
-        Warn(Target::Loop),
-        Warn(Target::MacroCall),
-        Warn(Target::MacroDef),
-        Warn(Target::Method(MethodKind::Inherent)),
-        Warn(Target::Method(MethodKind::Trait { body: false })),
-        Warn(Target::Method(MethodKind::Trait { body: true })),
-        Warn(Target::Method(MethodKind::TraitImpl)),
-        Warn(Target::Mod),
-        Warn(Target::PatField),
-        Warn(Target::Statement),
-        Warn(Target::Static),
-        Warn(Target::Struct),
-        Warn(Target::Trait),
-        Warn(Target::TraitAlias),
-        Warn(Target::TyAlias),
-        Warn(Target::TypeParam),
-        Warn(Target::Union),
-        Warn(Target::Use),
-        Warn(Target::Variant),
-        Warn(Target::While),
-        // tidy-alphabetical-end
-    ])
-};

@@ -194,16 +194,12 @@ def verify(path, expected, verbose):
     return verified
 
 
-def unpack(tarball, tarball_suffix, dst, verbose=0, match=None, directories_only=False):
+def unpack(tarball, tarball_suffix, dst, verbose=0, match=None):
     """Unpack the given tarball file"""
-    if not directories_only:
-        eprint("extracting", tarball)
+    eprint("extracting", tarball)
     fname = os.path.basename(tarball).replace(tarball_suffix, "")
     with contextlib.closing(tarfile.open(tarball)) as tar:
-        for member_info in tar:
-            if directories_only and not member_info.isdir():
-                break
-            member = member_info.name
+        for member in tar.getnames():
             if "/" not in member:
                 continue
             name = member.replace(fname + "/", "", 1)
@@ -214,7 +210,7 @@ def unpack(tarball, tarball_suffix, dst, verbose=0, match=None, directories_only
             dst_path = os.path.join(dst, name)
             if verbose > 0:
                 eprint("  extracting", member)
-            tar.extract(member_info, dst)
+            tar.extract(member, dst)
             src_path = os.path.join(dst, member)
             if os.path.isdir(src_path) and os.path.exists(dst_path):
                 continue
@@ -539,14 +535,13 @@ def download_component(download_info):
         )
 
 
-def unpack_component(download_info, directories_only=False):
+def unpack_component(download_info):
     unpack(
         download_info.tarball_path,
         download_info.tarball_suffix,
         download_info.bin_root,
         match=download_info.pattern,
         verbose=download_info.verbose,
-        directories_only=directories_only,
     )
 
 
@@ -556,7 +551,6 @@ class FakeArgs:
     def __init__(self):
         self.build = ""
         self.build_dir = ""
-        self.set = []
         self.clean = False
         self.verbose = False
         self.json_output = False
@@ -590,22 +584,7 @@ class RustBuild(object):
         self.use_vendored_sources = self.get_toml("vendor", "build") == "true"
         self.use_locked_deps = self.get_toml("locked-deps", "build") == "true"
 
-        # Rust bootstrap also accepts build.build-dir through --set.
-        # Use the same directory when preparing the stage0 toolchain.
-        build_dir_override = None
-        for option in args.set:
-            value = self.get_toml_static(option, "build-dir", "build")
-            if value is not None:
-                if build_dir_override is not None:
-                    raise ValueError("Duplicate build.build-dir override")
-                build_dir_override = value
-
-        build_dir = (
-            args.build_dir
-            or build_dir_override
-            or self.get_toml("build-dir", "build")
-            or "build"
-        )
+        build_dir = args.build_dir or self.get_toml("build-dir", "build") or "build"
         self.build_dir = os.path.abspath(build_dir)
 
         self.stage0_data = parse_stage0_file(
@@ -716,11 +695,6 @@ class RustBuild(object):
             # Download the components serially to show the progress bars properly.
             for download_info in tarballs_download_info:
                 download_component(download_info)
-
-            # rust-installer writes all directories before files. Move them serially
-            # so parallel extraction cannot race when creating shared directories.
-            for download_info in tarballs_download_info:
-                unpack_component(download_info, directories_only=True)
 
             # Unpack the tarballs in parallel.
             # In Python 2.7, Pool cannot be used as a context manager.
@@ -1327,7 +1301,6 @@ def parse_args(args):
     parser.add_argument("-h", "--help", action="store_true")
     parser.add_argument("--config")
     parser.add_argument("--build-dir")
-    parser.add_argument("--set", action="append", default=[])
     parser.add_argument("--build")
     parser.add_argument("--color", choices=["always", "never", "auto"])
     parser.add_argument("--clean", action="store_true")

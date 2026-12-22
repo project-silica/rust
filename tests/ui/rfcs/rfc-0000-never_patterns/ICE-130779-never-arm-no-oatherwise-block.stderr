@@ -10,15 +10,10 @@ error: a never pattern is always unreachable
   --> $DIR/ICE-130779-never-arm-no-oatherwise-block.rs:10:20
    |
 LL |         if true => {}
-   |                    ^^ this will never be executed
-   |
-help: remove the match arm body, leaving only the pattern
-   |
-LL -         ! |
-LL -
-LL -         if true => {}
-LL +         ! |
-   |
+   |                    ^^
+   |                    |
+   |                    this will never be executed
+   |                    help: remove this expression
 
 error: mismatched types
   --> $DIR/ICE-130779-never-arm-no-oatherwise-block.rs:8:9

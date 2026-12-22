@@ -5,7 +5,6 @@
 
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_ast::{InlineAsmOptions, InlineAsmTemplatePiece, Mutability};
-use rustc_attr_ir::UnrollAttr;
 use rustc_data_structures::packed::Pu128;
 use rustc_hir::CoroutineKind;
 use rustc_hir::def_id::DefId;
@@ -15,12 +14,11 @@ use rustc_span::def_id::LocalDefId;
 use rustc_span::{Span, Spanned, Symbol};
 use rustc_target::asm::InlineAsmRegOrRegClass;
 use smallvec::SmallVec;
-use thin_vec::ThinVec;
 
 use super::{BasicBlock, Const, Local, UserTypeProjection};
 use crate::mir::coverage::CoverageKind;
 use crate::ty::adjustment::PointerCoercion;
-use crate::ty::{self, GenericArgs, List, Region, Ty, UserTypeAnnotationIndex};
+use crate::ty::{self, GenericArgsRef, List, Region, Ty, UserTypeAnnotationIndex};
 
 /// Represents the "flavors" of MIR.
 ///
@@ -127,6 +125,7 @@ pub enum RuntimePhase {
     /// disallowed:
     /// * [`TerminatorKind::Yield`]
     /// * [`TerminatorKind::CoroutineDrop`]
+    /// * [`Rvalue::Aggregate`] for any `AggregateKind` except `Array`
     /// * [`Rvalue::CopyForDeref`]
     /// * [`PlaceElem::OpaqueCast`]
     /// * [`LocalInfo::DerefTemp`](super::LocalInfo::DerefTemp)
@@ -334,11 +333,7 @@ pub enum StatementKind<'tcx> {
     /// [`Scalar::Initialized`][rustc_abi::Scalar::Initialized]. As a part of this discussion, it is
     /// also unclear in what order the components are evaluated.
     ///
-    /// With `-Zmir-move-elimination`, the rvalue's operands and source places are evaluated before
-    /// the destination place. See [RFC 3943].
-    ///
     /// [#68364]: https://github.com/rust-lang/rust/issues/68364
-    /// [RFC 3943]: https://github.com/rust-lang/rfcs/pull/3943
     ///
     /// See [`Rvalue`] documentation for details on each of those.
     Assign(Box<(Place<'tcx>, Rvalue<'tcx>)>),
@@ -385,30 +380,10 @@ pub enum StatementKind<'tcx> {
     /// If the local is already allocated, calling `StorageLive` again will implicitly free the
     /// local and then allocate fresh uninitialized memory. If a local is already deallocated,
     /// calling `StorageDead` again is a NOP.
-    ///
-    /// With `-Zmir-move-elimination`, `StorageLive` leaves locals live but unallocated. Storage is
-    /// allocated when a destination place directly based on the local is evaluated, or by
-    /// [`StorageAlloc`](StatementKind::StorageAlloc). See [RFC 3943].
-    ///
-    /// [RFC 3943]: https://github.com/rust-lang/rfcs/pull/3943
     StorageLive(Local),
 
     /// See `StorageLive` above.
     StorageDead(Local),
-
-    /// If the local is live but unallocated, allocates backing storage containing uninitialized
-    /// bytes for it. This has no effect if the local already has an allocation.
-    ///
-    /// Calling this on a dead local is UB.
-    ///
-    /// This only has an effect when `-Zmir-move-elimination` is enabled since that is the only way
-    /// to get a live-but-unallocated local. This can be used to ensure a local has storage without
-    /// writing a value, for example before taking its address. See [RFC 3943].
-    ///
-    /// This statement is only permitted in runtime MIR.
-    ///
-    /// [RFC 3943]: https://github.com/rust-lang/rfcs/pull/3943
-    StorageAlloc(Local),
 
     /// This statement exists to preserve a trace of a scrutinee matched against a wildcard binding.
     /// This is especially useful for `let _ = PLACE;` bindings that desugar to a single
@@ -510,8 +485,7 @@ pub enum NonDivergingIntrinsic<'tcx> {
 
 /// Describes whether this operand use performs a retag.
 #[derive(Copy, Clone, TyEncodable, TyDecodable, Debug, PartialEq, Eq, StableHash)]
-#[cfg_attr(bootstrap, rustc_pass_by_value)]
-#[cfg_attr(not(bootstrap), lint::pass_by_value)]
+#[rustc_pass_by_value]
 pub enum WithRetag {
     Yes,
     No,
@@ -709,7 +683,7 @@ pub enum InlineAsmMacro {
 #[derive(Clone, TyEncodable, TyDecodable, StableHash, PartialEq, TypeFoldable, TypeVisitable)]
 pub enum TerminatorKind<'tcx> {
     /// Block has one successor; we continue execution there.
-    Goto { target: BasicBlock, loop_hint_attrs: ThinVec<UnrollAttr> },
+    Goto { target: BasicBlock },
 
     /// Switches based on the computed value.
     ///
@@ -810,13 +784,7 @@ pub enum TerminatorKind<'tcx> {
     /// The evaluation order is currently "first compute destination place, then `func` operand,
     /// then the arguments in left-to-right order".
     ///
-    /// [RFC 3943] semantics (enabled with -Z mir-move-elimination) changes the evaluation order to
-    /// evaluate the destination place last instead. Additionally, a direct destination must not be
-    /// rooted in a local that is also a whole-local move argument. Violating this restriction makes
-    /// the MIR malformed.
-    ///
     /// [#71117]: https://github.com/rust-lang/rust/issues/71117
-    /// [RFC 3943]: https://github.com/rust-lang/rfcs/pull/3943
     Call {
         /// The function that’s being called.
         func: Operand<'tcx>,
@@ -978,9 +946,6 @@ pub enum TerminatorKind<'tcx> {
         template: &'tcx [InlineAsmTemplatePiece],
 
         /// The operands for the inline assembly, as `Operand`s or `Place`s.
-        ///
-        /// For the purposes of MIR analyzes, `out` and `inout` operands are only considered
-        /// written-to when execution continues with `targets`.
         operands: Box<[InlineAsmOperand<'tcx>]>,
 
         /// Miscellaneous options for the inline assembly.
@@ -1202,15 +1167,6 @@ pub struct Place<'tcx> {
     pub projection: &'tcx List<PlaceElem<'tcx>>,
 }
 
-/// Type constructor for [`ProjectionElem::Wrap`] to wrap a place with.
-/// Currently, only `MaybeDangling` is supported.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-#[derive(TyEncodable, TyDecodable, StableHash, TypeFoldable, TypeVisitable)]
-pub enum PlaceWrapperTy {
-    /// `T` → `MaybeDangling<T>`
-    MaybeDangling,
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[derive(TyEncodable, TyDecodable, StableHash, TypeFoldable, TypeVisitable)]
 pub enum ProjectionElem<V, T> {
@@ -1320,10 +1276,6 @@ pub enum ProjectionElem<V, T> {
     ///
     /// [PR]: https://github.com/rust-lang/rust/pull/159103
     PhantomDeref,
-
-    /// Wraps the type of the place with the specified wrapper.
-    /// Currently disallowed in analysis MIR, though this may be relaxed in the future.
-    Wrap(PlaceWrapperTy),
 }
 
 /// Alias for projections as they appear in places, where the base is a place
@@ -1371,12 +1323,7 @@ pub enum Operand<'tcx> {
     /// inherently tied to a function call. Are these the semantics we want for MIR? Is this
     /// something we can even decide without knowing more about Rust's memory model?
     ///
-    /// With `-Zmir-move-elimination`, moving a whole local loads its value, frees its allocation,
-    /// and leaves it live but unallocated. This happens during operand evaluation, including for
-    /// call arguments, before evaluating subsequent operands. See [RFC 3943].
-    ///
     /// [UCG#188]: https://github.com/rust-lang/unsafe-code-guidelines/issues/188
-    /// [RFC 3943]: https://github.com/rust-lang/rfcs/pull/3943
     Move(Place<'tcx>),
 
     /// Constants are already semantically values, and remain unchanged.
@@ -1500,6 +1447,9 @@ pub enum Rvalue<'tcx> {
     /// This is needed because dataflow analysis needs to distinguish
     /// `dest = Foo { x: ..., y: ... }` from `dest.x = ...; dest.y = ...;` in the case that `Foo`
     /// has a destructor.
+    ///
+    /// Disallowed after deaggregation for all aggregate kinds except `Array` and `Coroutine`. After
+    /// coroutine lowering, `Coroutine` aggregate kinds are disallowed too.
     Aggregate(Box<AggregateKind<'tcx>>, IndexVec<FieldIdx, Operand<'tcx>>),
 
     /// A CopyForDeref is equivalent to a read from a place at the
@@ -1611,11 +1561,11 @@ pub enum AggregateKind<'tcx> {
     /// active field number and is present only for union expressions
     /// -- e.g., for a union expression `SomeUnion { c: .. }`, the
     /// active field index would identity the field `c`
-    Adt(DefId, VariantIdx, GenericArgs<'tcx>, Option<UserTypeAnnotationIndex>, Option<FieldIdx>),
+    Adt(DefId, VariantIdx, GenericArgsRef<'tcx>, Option<UserTypeAnnotationIndex>, Option<FieldIdx>),
 
-    Closure(DefId, GenericArgs<'tcx>),
-    Coroutine(DefId, GenericArgs<'tcx>),
-    CoroutineClosure(DefId, GenericArgs<'tcx>),
+    Closure(DefId, GenericArgsRef<'tcx>),
+    Coroutine(DefId, GenericArgsRef<'tcx>),
+    CoroutineClosure(DefId, GenericArgsRef<'tcx>),
 
     /// Construct a raw pointer from the data pointer and metadata.
     ///

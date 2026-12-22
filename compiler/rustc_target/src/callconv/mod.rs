@@ -2,8 +2,8 @@ use std::{fmt, iter};
 
 use arrayvec::ArrayVec;
 use rustc_abi::{
-    AddressSpace, Align, BackendRepr, CanonAbi, FieldsShape, HasDataLayout, InterruptKind,
-    Primitive, Reg, RegKind, Scalar, Size, TyAbiInterface, TyAndLayout, Variants, X86Call,
+    AddressSpace, Align, BackendRepr, CanonAbi, ExternAbi, FieldsShape, HasDataLayout, Primitive,
+    Reg, RegKind, Scalar, Size, TyAbiInterface, TyAndLayout, Variants,
 };
 use rustc_macros::StableHash;
 
@@ -79,16 +79,20 @@ pub enum PassMode {
     Cast { pad_i32_count: u8, cast: Box<CastTarget> },
     /// Pass the argument indirectly via a hidden pointer.
     ///
+    /// The `meta_attrs` value, if any, is for the metadata (vtable or length) of an unsized
+    /// argument. (This is the only mode that supports unsized arguments.)
+    ///
     /// `address_space` specifies if the pointer is in a special address space or the default one.
     ///
     /// `mode` can be a special way to pass an argument indirectly.
-    Indirect { attrs: ArgAttributes, address_space: Option<AddressSpace>, mode: IndirectMode },
-
-    /// Like `Indirect`, but for unsized parameters.
-    ///
-    /// The `meta_attrs` value, is for the metadata (vtable or length) of an unsized argument.
-    /// (This is the only mode that supports unsized arguments.) `on_stack` is always false.
-    IndirectUnsized { attrs: ArgAttributes, meta_attrs: ArgAttributes },
+    /// `OnStack` and `AmdgpuKernelArg` cannot be used for unsized arguments, i.e., when
+    /// `meta_attrs` is `Some`.
+    Indirect {
+        attrs: ArgAttributes,
+        meta_attrs: Option<ArgAttributes>,
+        address_space: Option<AddressSpace>,
+        mode: IndirectMode,
+    },
 }
 
 impl PassMode {
@@ -105,13 +109,23 @@ impl PassMode {
                 PassMode::Cast { cast: c2, pad_i32_count: pad2 },
             ) => c1.eq_abi(c2) && pad1 == pad2,
             (
-                PassMode::Indirect { attrs: a1, address_space: as1, mode: m1 },
-                PassMode::Indirect { attrs: a2, address_space: as2, mode: m2 },
+                PassMode::Indirect { attrs: a1, meta_attrs: None, address_space: as1, mode: m1 },
+                PassMode::Indirect { attrs: a2, meta_attrs: None, address_space: as2, mode: m2 },
             ) => a1.eq_abi(a2) && as1 == as2 && m1 == m2,
             (
-                PassMode::IndirectUnsized { attrs: a1, meta_attrs: e1 },
-                PassMode::IndirectUnsized { attrs: a2, meta_attrs: e2 },
-            ) => a1.eq_abi(a2) && e1.eq_abi(e2),
+                PassMode::Indirect {
+                    attrs: a1,
+                    meta_attrs: Some(e1),
+                    address_space: as1,
+                    mode: m1,
+                },
+                PassMode::Indirect {
+                    attrs: a2,
+                    meta_attrs: Some(e2),
+                    address_space: as2,
+                    mode: m2,
+                },
+            ) => a1.eq_abi(a2) && as1 == as2 && e1.eq_abi(e2) && m1 == m2,
             _ => false,
         }
     }
@@ -150,18 +164,14 @@ mod attr_impl {
     rustc_data_structures::external_bitflags_debug! { ArgAttribute }
 }
 
-/// Sometimes an ABI requires small integers to be extended to a full or partial register. This
-/// struct defines if this extension should be zero-extension or sign-extension when necessary.
+/// Sometimes an ABI requires small integers to be extended to a full or partial register. This enum
+/// defines if this extension should be zero-extension or sign-extension when necessary. When it is
+/// not necessary to extend the argument, this enum is ignored.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, StableHash)]
-pub struct ArgExtension {
-    /// Whether to sign or zero extend.
-    pub is_signed: bool,
-    /// Whether the receiver should assume that the incoming value is extended. If false, the
-    /// value is only extended by the sender, without an assumption on the receiver side. This is
-    /// used for backwards-compatibility with old Clang versions on x86, which failed to guarantee
-    /// sender-side extension (<https://github.com/llvm/llvm-project/issues/12579>).
-    /// Currently only supported for arguments.
-    pub with_assumption: bool,
+pub enum ArgExtension {
+    None,
+    Zext,
+    Sext,
 }
 
 /// A compact representation of LLVM attributes (at least those relevant for this module)
@@ -169,7 +179,7 @@ pub struct ArgExtension {
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, StableHash)]
 pub struct ArgAttributes {
     pub regular: ArgAttribute,
-    pub arg_ext: Option<ArgExtension>,
+    pub arg_ext: ArgExtension,
     /// If the pointer is not null, the minimum dereferenceable size of the pointee, at the time of
     /// function entry (for arguments) or function return (for return values).
     pub pointee_size: Size,
@@ -181,7 +191,7 @@ impl ArgAttributes {
     pub fn new() -> Self {
         ArgAttributes {
             regular: ArgAttribute::default(),
-            arg_ext: None,
+            arg_ext: ArgExtension::None,
             pointee_size: Size::ZERO,
             pointee_align: None,
         }
@@ -189,12 +199,12 @@ impl ArgAttributes {
 
     pub fn ext(&mut self, ext: ArgExtension) -> &mut Self {
         assert!(
-            self.arg_ext.is_none() || self.arg_ext == Some(ext),
+            self.arg_ext == ArgExtension::None || self.arg_ext == ext,
             "cannot set {:?} when {:?} is already set",
             ext,
             self.arg_ext
         );
-        self.arg_ext = Some(ext);
+        self.arg_ext = ext;
         self
     }
 
@@ -228,7 +238,12 @@ impl ArgAttributes {
 
 impl From<ArgAttribute> for ArgAttributes {
     fn from(value: ArgAttribute) -> Self {
-        Self { regular: value, arg_ext: None, pointee_size: Size::ZERO, pointee_align: None }
+        Self {
+            regular: value,
+            arg_ext: ArgExtension::None,
+            pointee_size: Size::ZERO,
+            pointee_align: None,
+        }
     }
 }
 
@@ -259,9 +274,8 @@ impl From<Reg> for Uniform {
 }
 
 impl Uniform {
-    /// Alignment used for the scratch space when this type is part of a `PassMode::Cast`.
-    pub fn scratch_align<C: HasDataLayout>(&self, cx: &C) -> Align {
-        self.unit.scratch_align(cx)
+    pub fn align<C: HasDataLayout>(&self, cx: &C) -> Align {
+        self.unit.align(cx)
     }
 
     /// Pass using one or more values of the given type, without requiring them to be consecutive.
@@ -296,12 +310,6 @@ pub struct CastTarget {
     pub rest_offset: Option<Size>,
     pub rest: Uniform,
     pub attrs: ArgAttributes,
-    /// If `true`, indicates that this type will be passed on the x87 floating point stack on
-    /// 32-bit x86, changing the backend type to `x87_f80`. This is needed as LLVM needs to generate
-    /// extra code to ensure that signalling NaNs are passed losslessly on the x87 floating point
-    /// stack. Only valid on return types on 32-bit x86 with a cast target of either `Reg::f32()` or
-    /// `Reg::f64()`.
-    pub pass_via_x87_floating_point_stack: bool,
 }
 
 impl From<Reg> for CastTarget {
@@ -318,13 +326,7 @@ impl From<Uniform> for CastTarget {
 
 impl CastTarget {
     pub fn prefixed(prefix: ArrayVec<Reg, 8>, rest: Uniform) -> Self {
-        Self {
-            prefix,
-            rest_offset: None,
-            rest,
-            attrs: ArgAttributes::new(),
-            pass_via_x87_floating_point_stack: false,
-        }
+        Self { prefix, rest_offset: None, rest, attrs: ArgAttributes::new() }
     }
 
     pub fn offset_pair(a: Reg, offset_from_start: Size, b: Reg) -> Self {
@@ -335,7 +337,6 @@ impl CastTarget {
             rest_offset: Some(offset_from_start),
             rest: b.into(),
             attrs: ArgAttributes::new(),
-            pass_via_x87_floating_point_stack: false,
         }
     }
 
@@ -373,8 +374,10 @@ impl CastTarget {
     pub fn align<C: HasDataLayout>(&self, cx: &C) -> Align {
         self.prefix
             .iter()
-            .map(|reg| reg.scratch_align(cx))
-            .fold(self.rest.scratch_align(cx), Align::max)
+            .map(|reg| reg.align(cx))
+            .fold(cx.data_layout().aggregate_align.max(self.rest.align(cx)), |acc, align| {
+                acc.max(align)
+            })
     }
 
     /// Checks if these two `CastTarget` are equal enough to be considered "the same for all
@@ -385,20 +388,17 @@ impl CastTarget {
             rest_offset: rest_offset_l,
             rest: rest_l,
             attrs: attrs_l,
-            pass_via_x87_floating_point_stack: x87_l,
         } = self;
         let CastTarget {
             prefix: prefix_r,
             rest_offset: rest_offset_r,
             rest: rest_r,
             attrs: attrs_r,
-            pass_via_x87_floating_point_stack: x87_r,
         } = other;
         prefix_l == prefix_r
             && rest_offset_l == rest_offset_r
             && rest_l == rest_r
             && attrs_l.eq_abi(attrs_r)
-            && x87_l == x87_r
     }
 }
 
@@ -450,13 +450,11 @@ impl<'a, Ty> ArgAbi<'a, Ty> {
             .set(ArgAttribute::NoUndef)
             .set(ArgAttribute::NoFree);
         attrs.pointee_size = layout.size;
-        attrs.pointee_align = Some(layout.align);
+        attrs.pointee_align = Some(layout.align.abi);
 
-        if layout.is_unsized() {
-            PassMode::IndirectUnsized { attrs, meta_attrs: ArgAttributes::new() }
-        } else {
-            PassMode::Indirect { attrs, address_space: None, mode: IndirectMode::Pointer }
-        }
+        let meta_attrs = layout.is_unsized().then_some(ArgAttributes::new());
+
+        PassMode::Indirect { attrs, meta_attrs, address_space: None, mode: IndirectMode::Pointer }
     }
 
     /// Pass this argument indirectly, by passing a (thin or wide) pointer to the argument instead.
@@ -467,8 +465,12 @@ impl<'a, Ty> ArgAbi<'a, Ty> {
             PassMode::Direct(_) | PassMode::Pair(_, _) => {
                 self.mode = Self::indirect_pass_mode(&self.layout);
             }
-            PassMode::Indirect { attrs: _, address_space: _, mode: IndirectMode::Pointer }
-            | PassMode::IndirectUnsized { attrs: _, meta_attrs: _ } => {
+            PassMode::Indirect {
+                attrs: _,
+                meta_attrs: _,
+                address_space: _,
+                mode: IndirectMode::Pointer,
+            } => {
                 // already indirect
             }
             _ => panic!("Tried to make {:?} indirect", self.mode),
@@ -496,8 +498,12 @@ impl<'a, Ty> ArgAbi<'a, Ty> {
             PassMode::Ignore => {
                 self.mode = Self::indirect_pass_mode(&self.layout);
             }
-            PassMode::Indirect { attrs: _, address_space: _, mode: IndirectMode::Pointer }
-            | PassMode::IndirectUnsized { attrs: _, meta_attrs: _ } => {
+            PassMode::Indirect {
+                attrs: _,
+                meta_attrs: _,
+                address_space: _,
+                mode: IndirectMode::Pointer,
+            } => {
                 // already indirect
             }
             _ => panic!("Tried to make {:?} indirect (expected `PassMode::Ignore`)", self.mode),
@@ -524,7 +530,7 @@ impl<'a, Ty> ArgAbi<'a, Ty> {
         assert!(!self.layout.is_unsized(), "used byval ABI for unsized layout");
         self.make_indirect();
         match self.mode {
-            PassMode::Indirect { ref mut attrs, address_space: _, ref mut mode } => {
+            PassMode::Indirect { ref mut attrs, meta_attrs: _, address_space: _, ref mut mode } => {
                 *mode = IndirectMode::OnStack;
 
                 // Some platforms, like 32-bit x86, change the alignment of the type when passing
@@ -547,7 +553,7 @@ impl<'a, Ty> ArgAbi<'a, Ty> {
         assert!(!self.layout.is_unsized(), "used amdgpu kernel arg ABI for unsized layout");
         self.make_indirect();
         match self.mode {
-            PassMode::Indirect { attrs: _, ref mut address_space, ref mut mode } => {
+            PassMode::Indirect { attrs: _, meta_attrs: _, ref mut address_space, ref mut mode } => {
                 *mode = IndirectMode::AmdgpuKernelArg;
                 *address_space = addrspace;
             }
@@ -555,30 +561,21 @@ impl<'a, Ty> ArgAbi<'a, Ty> {
         }
     }
 
-    fn extend_integer_width_to_impl(&mut self, bits: u64, with_assumption: bool) {
+    pub fn extend_integer_width_to(&mut self, bits: u64) {
+        // Only integers have signedness
         if let BackendRepr::Scalar(scalar) = self.layout.backend_repr
+            && let Primitive::Int(i, signed) = scalar.primitive()
+            // bools are i1 but their primitive is i8. Unlike other types,
+            // bools can be extended to their primitive size.
+            && (i.size().bits() < bits || self.layout.backend_repr.is_bool())
             && let PassMode::Direct(ref mut attrs) = self.mode
         {
-            match scalar.primitive() {
-                Primitive::Int(i, signed) => {
-                    if i.size().bits() < bits {
-                        attrs.ext(ArgExtension { is_signed: signed, with_assumption });
-                    }
-                }
-                Primitive::Bool => {
-                    attrs.ext(ArgExtension { is_signed: false, with_assumption });
-                }
-                Primitive::Float(..) | Primitive::Pointer(..) => {}
-            }
+            if signed {
+                attrs.ext(ArgExtension::Sext)
+            } else {
+                attrs.ext(ArgExtension::Zext)
+            };
         }
-    }
-
-    pub fn extend_integer_width_to(&mut self, bits: u64) {
-        self.extend_integer_width_to_impl(bits, true);
-    }
-
-    pub fn extend_integer_width_to_without_assuming_extension(&mut self, bits: u64) {
-        self.extend_integer_width_to_impl(bits, false);
     }
 
     pub fn cast_to<T: Into<CastTarget>>(&mut self, target: T) {
@@ -615,15 +612,21 @@ impl<'a, Ty> ArgAbi<'a, Ty> {
     }
 
     pub fn is_indirect(&self) -> bool {
-        matches!(self.mode, PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. })
+        matches!(self.mode, PassMode::Indirect { .. })
     }
 
     pub fn is_sized_indirect(&self) -> bool {
-        matches!(self.mode, PassMode::Indirect { attrs: _, address_space: _, mode: _ })
+        matches!(
+            self.mode,
+            PassMode::Indirect { attrs: _, meta_attrs: None, address_space: _, mode: _ }
+        )
     }
 
     pub fn is_unsized_indirect(&self) -> bool {
-        matches!(self.mode, PassMode::IndirectUnsized { attrs: _, meta_attrs: _ })
+        matches!(
+            self.mode,
+            PassMode::Indirect { attrs: _, meta_attrs: Some(_), address_space: _, mode: _ }
+        )
     }
 
     pub fn is_ignore(&self) -> bool {
@@ -636,9 +639,36 @@ impl<'a, Ty> ArgAbi<'a, Ty> {
     where
         Ty: PartialEq,
     {
-        // Ideally we'd just compare the `mode`, but that is not enough -- for some modes LLVM will
-        // look at the type.
-        self.layout.eq_abi(&other.layout) && self.mode.eq_abi(&other.mode)
+        // Ideally we'd just compare the `mode`, but that is not enough -- for some modes LLVM will look
+        // at the type.
+        self.layout.eq_abi(&other.layout) && self.mode.eq_abi(&other.mode) && {
+            // `fn_arg_sanity_check` accepts `PassMode::Direct` for some aggregates.
+            // That elevates any type difference to an ABI difference since we just use the
+            // full Rust type as the LLVM argument/return type.
+            if matches!(self.mode, PassMode::Direct(..))
+                && matches!(self.layout.backend_repr, BackendRepr::Memory { .. })
+            {
+                // For aggregates in `Direct` mode to be compatible, the types need to be equal.
+                self.layout.ty == other.layout.ty
+            } else {
+                true
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, StableHash)]
+pub enum RiscvInterruptKind {
+    Machine,
+    Supervisor,
+}
+
+impl RiscvInterruptKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::Supervisor => "supervisor",
+        }
     }
 }
 
@@ -689,71 +719,13 @@ impl<'a, Ty: fmt::Display> fmt::Debug for FnAbi<'a, Ty> {
     }
 }
 
-fn compute_abi<'a, CC, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
-where
-    CC: ComputeCallConv<'a, Ty, C>,
-    Ty: TyAbiInterface<'a, C> + Copy,
-{
-    let mut cc = CC::new(cx, fn_abi.conv, fn_abi.c_variadic);
-
-    // Some ABIs pass ZSTs by pointer indirection rather than ignoring them. We follow
-    // that for `repr(C)` ZSTs (and `repr(transparent)` wrappers around them), but
-    // `repr(Rust)` ones are always ignored (ensuring that `()` matches C `void`).
-    fn ignore_zst<'a, CC, Ty, C>(cc: &CC, arg: &ArgAbi<'a, Ty>) -> bool
-    where
-        CC: ComputeCallConv<'a, Ty, C>,
-        Ty: TyAbiInterface<'a, C> + Copy,
-    {
-        if !arg.is_ignore() {
-            // Not a ZST
-            return false;
-        }
-
-        if !cc.passes_zsts() {
-            // ZSTs ignored by callconv
-            return true;
-        }
-
-        // ZSTs with trivial ABI are always ignored.
-        arg.layout.has_trivial_abi()
-    }
-
-    if !ignore_zst(&cc, &fn_abi.ret) {
-        cc.compute_ret_abi(cx, &mut fn_abi.ret);
-    }
-
-    let c_variadic = fn_abi.c_variadic;
-    let fixed_count = fn_abi.fixed_count as usize;
-    for (idx, arg) in fn_abi.args.iter_mut().enumerate() {
-        if ignore_zst(&cc, arg) {
-            continue;
-        }
-
-        cc.compute_arg_abi(cx, arg, c_variadic && idx >= fixed_count);
-    }
-}
-
-trait ComputeCallConv<'a, Ty, C>
-where
-    Ty: TyAbiInterface<'a, C> + Copy,
-{
-    fn new(cx: &C, conv: CanonAbi, c_variadic: bool) -> Self;
-
-    fn passes_zsts(&self) -> bool {
-        false
-    }
-
-    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>);
-    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, is_vararg: bool);
-}
-
 impl<'a, Ty> FnAbi<'a, Ty> {
-    pub fn adjust_for_foreign_abi<C>(&mut self, cx: &C)
+    pub fn adjust_for_foreign_abi<C>(&mut self, cx: &C, abi: ExternAbi)
     where
         Ty: TyAbiInterface<'a, C> + Copy,
         C: HasDataLayout + HasTargetSpec + HasX86AbiOpt,
     {
-        if self.conv == CanonAbi::Interrupt(InterruptKind::X86) {
+        if abi == ExternAbi::X86Interrupt {
             if let Some(arg) = self.args.first_mut() {
                 arg.pass_by_stack_offset(None);
             }
@@ -763,58 +735,72 @@ impl<'a, Ty> FnAbi<'a, Ty> {
         let spec = cx.target_spec();
         match &spec.arch {
             Arch::X86 => {
+                let (flavor, regparm) = match abi {
+                    ExternAbi::Fastcall { .. } | ExternAbi::Vectorcall { .. } => {
+                        (x86::Flavor::FastcallOrVectorcall, None)
+                    }
+                    ExternAbi::C { .. } | ExternAbi::Cdecl { .. } | ExternAbi::Stdcall { .. } => {
+                        (x86::Flavor::General, cx.x86_abi_opt().regparm)
+                    }
+                    _ => (x86::Flavor::General, None),
+                };
+                let reg_struct_return = cx.x86_abi_opt().reg_struct_return;
+                let opts = x86::X86Options { flavor, regparm, reg_struct_return };
                 if spec.is_like_msvc {
-                    compute_abi::<x86_win32::X86Win32CallConv, _, _>(cx, self)
+                    x86_win32::compute_abi_info(cx, self, opts);
                 } else {
-                    compute_abi::<x86::X86CallConv, _, _>(cx, self)
+                    x86::compute_abi_info(cx, self, opts);
                 }
             }
-            Arch::X86_64 => match self.conv {
-                CanonAbi::X86(X86Call::SysV64) => {
-                    compute_abi::<x86_64::X86_64CallConv, _, _>(cx, self)
-                }
-                CanonAbi::X86(X86Call::Win64 | X86Call::Vectorcall) => {
-                    compute_abi::<x86_win64::X86Win64CallConv, _, _>(cx, self)
+            Arch::X86_64 => match abi {
+                ExternAbi::SysV64 { .. } => x86_64::compute_abi_info(cx, self),
+                ExternAbi::Win64 { .. } | ExternAbi::Vectorcall { .. } => {
+                    x86_win64::compute_abi_info(cx, self)
                 }
                 _ => {
                     if cx.target_spec().is_like_windows {
-                        compute_abi::<x86_win64::X86Win64CallConv, _, _>(cx, self)
+                        x86_win64::compute_abi_info(cx, self)
                     } else {
-                        compute_abi::<x86_64::X86_64CallConv, _, _>(cx, self)
+                        x86_64::compute_abi_info(cx, self)
                     }
                 }
             },
             Arch::AArch64 | Arch::Arm64EC => {
-                compute_abi::<aarch64::AArch64CallConv, _, _>(cx, self)
-            }
-            Arch::AmdGpu => compute_abi::<amdgpu::AmdGpuCallConv, _, _>(cx, self),
-            Arch::Arm => compute_abi::<arm::ArmCallConv, _, _>(cx, self),
-            Arch::Avr => compute_abi::<avr::AvrCallConv, _, _>(cx, self),
-            Arch::LoongArch32 | Arch::LoongArch64 => {
-                compute_abi::<loongarch::LoongArchCallConv, _, _>(cx, self)
-            }
-            Arch::M68k => compute_abi::<m68k::M64KCallConv, _, _>(cx, self),
-            Arch::CSky => compute_abi::<csky::CSkyCallConv, _, _>(cx, self),
-            Arch::Mips | Arch::Mips32r6 => compute_abi::<mips::MipsCallConv, _, _>(cx, self),
-            Arch::Mips64 | Arch::Mips64r6 => compute_abi::<mips64::Mips64CallConv, _, _>(cx, self),
-            Arch::PowerPC => compute_abi::<powerpc::PowerPCCallConv, _, _>(cx, self),
-            Arch::PowerPC64 => compute_abi::<powerpc64::PowerPC64CallConv, _, _>(cx, self),
-            Arch::S390x => compute_abi::<s390x::S390XCallConv, _, _>(cx, self),
-            Arch::Msp430 => compute_abi::<msp430::MSP430CallConv, _, _>(cx, self),
-            Arch::Sparc => compute_abi::<sparc::SparcCallConv, _, _>(cx, self),
-            Arch::Sparc64 => compute_abi::<sparc64::Sparc64CallConv, _, _>(cx, self),
-            Arch::Nvptx64 => {
-                if self.conv == CanonAbi::GpuKernel {
-                    compute_abi::<nvptx64::Nvptx64KernelCallConv, _, _>(cx, self)
+                let kind = if cx.target_spec().is_like_darwin {
+                    aarch64::AbiKind::DarwinPCS
+                } else if cx.target_spec().is_like_windows {
+                    aarch64::AbiKind::Win64
                 } else {
-                    compute_abi::<nvptx64::Nvptx64CallConv, _, _>(cx, self)
+                    aarch64::AbiKind::AAPCS
+                };
+                aarch64::compute_abi_info(cx, self, kind)
+            }
+            Arch::AmdGpu => amdgpu::compute_abi_info(cx, self),
+            Arch::Arm => arm::compute_abi_info(cx, self),
+            Arch::Avr => avr::compute_abi_info(cx, self),
+            Arch::LoongArch32 | Arch::LoongArch64 => loongarch::compute_abi_info(cx, self),
+            Arch::M68k => m68k::compute_abi_info(cx, self),
+            Arch::CSky => csky::compute_abi_info(cx, self),
+            Arch::Mips | Arch::Mips32r6 => mips::compute_abi_info(cx, self),
+            Arch::Mips64 | Arch::Mips64r6 => mips64::compute_abi_info(cx, self),
+            Arch::PowerPC => powerpc::compute_abi_info(cx, self),
+            Arch::PowerPC64 => powerpc64::compute_abi_info(cx, self),
+            Arch::S390x => s390x::compute_abi_info(cx, self),
+            Arch::Msp430 => msp430::compute_abi_info(cx, self),
+            Arch::Sparc => sparc::compute_abi_info(cx, self),
+            Arch::Sparc64 => sparc64::compute_abi_info(cx, self),
+            Arch::Nvptx64 => {
+                if abi == ExternAbi::PtxKernel || abi == ExternAbi::GpuKernel {
+                    nvptx64::compute_ptx_kernel_abi_info(cx, self)
+                } else {
+                    nvptx64::compute_abi_info(cx, self)
                 }
             }
-            Arch::Hexagon => compute_abi::<hexagon::HexagonCallConv, _, _>(cx, self),
-            Arch::Xtensa => compute_abi::<xtensa::XtensaCallConv, _, _>(cx, self),
-            Arch::RiscV32 | Arch::RiscV64 => compute_abi::<riscv::RiscvCallConv, _, _>(cx, self),
-            Arch::Wasm32 | Arch::Wasm64 => compute_abi::<wasm::WasmCallConv, _, _>(cx, self),
-            Arch::Bpf => compute_abi::<bpf::BpfCallConv, _, _>(cx, self),
+            Arch::Hexagon => hexagon::compute_abi_info(cx, self),
+            Arch::Xtensa => xtensa::compute_abi_info(cx, self),
+            Arch::RiscV32 | Arch::RiscV64 => riscv::compute_abi_info(cx, self),
+            Arch::Wasm32 | Arch::Wasm64 => wasm::compute_abi_info(cx, self),
+            Arch::Bpf => bpf::compute_abi_info(cx, self),
             arch @ (Arch::SpirV | Arch::Other(_)) => {
                 panic!("no lowering implemented for {arch}")
             }
@@ -849,10 +835,7 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                 // x86-64 non-softfloat targets all require SSE2 so we can use SSE registers.
                 arg.layout.size.bits() <= 128
             }
-            Arch::AArch64 if spec.rustc_abi != Some(RustcAbi::Softfloat) => {
-                // aarch64 non-softfloat targets all require Neon
-                arg.layout.size.bits() <= 128
-            }
+            // So far, we haven't implemented this logic for any other target.
             _ => false,
         };
 
@@ -872,7 +855,7 @@ impl<'a, Ty> FnAbi<'a, Ty> {
             // Always extend `bool` in the Rust ABI
             let extend_bool = |attrs: &mut ArgAttributes, scalar: Scalar| {
                 if scalar.is_bool() {
-                    attrs.ext(ArgExtension { is_signed: false, with_assumption: true });
+                    attrs.ext(ArgExtension::Zext);
                 }
             };
 
@@ -944,11 +927,8 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                 BackendRepr::Memory { .. } => {
                     // Compute `Aggregate` ABI.
 
-                    let is_indirect_not_on_stack = matches!(
-                        arg.mode,
-                        PassMode::Indirect { mode: IndirectMode::Pointer, .. }
-                            | PassMode::IndirectUnsized { .. }
-                    );
+                    let is_indirect_not_on_stack =
+                        matches!(arg.mode, PassMode::Indirect { mode: IndirectMode::Pointer, .. });
                     assert!(is_indirect_not_on_stack);
 
                     let size = arg.layout.size;
@@ -1059,7 +1039,7 @@ mod size_asserts {
 
     use super::*;
     // tidy-alphabetical-start
-    static_assert_size!(ArgAbi<'_, usize>, 56);
-    static_assert_size!(FnAbi<'_, usize>, 80);
+    static_assert_size!(ArgAbi<'_, usize>, 64);
+    static_assert_size!(FnAbi<'_, usize>, 88);
     // tidy-alphabetical-end
 }

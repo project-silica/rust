@@ -3,9 +3,8 @@ use rustc_abi::{Integer, Size};
 use rustc_apfloat::Float;
 use rustc_apfloat::ieee::{DoubleS, HalfS, IeeeFloat, QuadS, Semantics, SingleS};
 use rustc_ast as ast;
-use rustc_attr_ir as attrs;
 use rustc_hir as hir;
-use rustc_hir::HirId;
+use rustc_hir::{HirId, attrs};
 use rustc_middle::ty;
 use rustc_middle::ty::Ty;
 use rustc_middle::ty::layout::IntegerExt;
@@ -418,7 +417,7 @@ pub(crate) fn lint_literal<'tcx>(
     lit: &hir::Lit,
     surrounding_negation: Option<Span>,
 ) {
-    match cx.typeck_results().node_type(hir_id).kind() {
+    match *cx.typeck_results().node_type(hir_id).kind() {
         ty::Int(t) => {
             match lit.node {
                 ast::LitKind::Int(v, ast::LitIntType::Signed(_) | ast::LitIntType::Unsuffixed) => {

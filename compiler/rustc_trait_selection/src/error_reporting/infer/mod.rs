@@ -54,20 +54,19 @@ use rustc_abi::ExternAbi;
 use rustc_attr_ir::diagnostic::{CustomDiagnostic, Directive, FormatArgs};
 use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap, FxIndexSet};
-use rustc_errors::{
-    Applicability, Diag, DiagStyledString, IntoDiagArg, MultiSpan, StringPart, pluralize,
-};
+use rustc_errors::{Applicability, Diag, DiagStyledString, IntoDiagArg, StringPart, pluralize};
 use rustc_hir as hir;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
 use rustc_hir::intravisit::Visitor;
 use rustc_infer::infer::DefineOpaqueTypes;
 use rustc_macros::extension;
 use rustc_middle::traits::PatternOriginExpr;
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::error::{ExpectedFound, TypeError, TypeErrorToStringExt};
 use rustc_middle::ty::print::{PrintTraitRefExt as _, WrapBinderMode, with_forced_trimmed_paths};
 use rustc_middle::ty::{
-    self, IsRigid, List, Mutability, ParamEnv, Region, Ty, TyCtxt, TypeFoldable,
-    TypeSuperVisitable, TypeVisitable, TypeVisitableExt, Unnormalized,
+    self, List, Mutability, ParamEnv, Region, Ty, TyCtxt, TypeFoldable, TypeSuperVisitable,
+    TypeVisitable, TypeVisitableExt, Unnormalized,
 };
 use rustc_span::{BytePos, DUMMY_SP, DesugaringKind, Pos, Span, bug, sym};
 use thin_vec::ThinVec;
@@ -213,7 +212,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             TypeError::Sorts(ref exp_found) => {
                 // if they are both "path types", there's a chance of ambiguity
                 // due to different versions of the same crate
-                if let (ty::Adt(exp_adt, _), ty::Adt(found_adt, _)) =
+                if let (&ty::Adt(exp_adt, _), &ty::Adt(found_adt, _)) =
                     (exp_found.expected.kind(), exp_found.found.kind())
                 {
                     return self.check_same_definition_different_crate(
@@ -246,7 +245,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         found: Ty<'tcx>,
         param_env: ty::ParamEnv<'tcx>,
     ) {
-        let (alias, def_id, concrete) = match (expected.kind(), found.kind()) {
+        let (alias, &def_id, concrete) = match (expected.kind(), found.kind()) {
             (ty::Alias(_, proj @ ty::AliasTy { kind: ty::Projection { def_id }, .. }), _) => {
                 (proj, def_id, found)
             }
@@ -278,9 +277,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
                 let expected_trait_ref = alias.trait_ref(tcx);
 
-                if let Err(_) = self.infcx.eq_raw(
-                    &ObligationCause::dummy(),
-                    param_env,
+                if let Err(_) = self.infcx.at(&ObligationCause::dummy(), param_env).eq(
                     DefineOpaqueTypes::No,
                     expected_trait_ref,
                     impl_trait_ref,
@@ -717,7 +714,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         t1_out: &mut DiagStyledString,
         t2_out: &mut DiagStyledString,
         path: String,
-        args: &[ty::GenericArg<'tcx>],
+        args: &'tcx [ty::GenericArg<'tcx>],
         other_path: String,
         other_ty: Ty<'tcx>,
     ) -> bool {
@@ -756,9 +753,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
     fn cmp_fn_sig(
         &self,
         sig1: ty::PolyFnSig<'tcx>,
-        fn_def1: Option<(DefId, Option<ty::GenericArgs<'tcx>>)>,
+        fn_def1: Option<(DefId, Option<&'tcx [ty::GenericArg<'tcx>]>)>,
         sig2: ty::PolyFnSig<'tcx>,
-        fn_def2: Option<(DefId, Option<ty::GenericArgs<'tcx>>)>,
+        fn_def2: Option<(DefId, Option<&'tcx [ty::GenericArg<'tcx>]>)>,
     ) -> (DiagStyledString, DiagStyledString) {
         let sig1 = self.normalize_fn_sig(Unnormalized::new_wip(sig1));
         let sig2 = self.normalize_fn_sig(Unnormalized::new_wip(sig2));
@@ -1046,14 +1043,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     // Do the same for const arguments, if they are equal, do not highlight and
                     // elide them from the output.
                     (ty::GenericArgKind::Const(ca1), ty::GenericArgKind::Const(ca2)) => {
-                        if ca1 != ca2 && ca1.to_string() == ca2.to_string() {
-                            // If the consts are different but print the same (e.g. `[1_u16]` vs `[1_i32]`),
-                            // print them with their types so the difference is visible.
-                            values.0.push_highlighted(self.tcx.const_to_string_with_ty(ca1));
-                            values.1.push_highlighted(self.tcx.const_to_string_with_ty(ca2));
-                        } else {
-                            self.maybe_highlight(ca1, ca2, &mut values, self.tcx);
-                        }
+                        self.maybe_highlight(ca1, ca2, &mut values, self.tcx);
                     }
                     // The two params are of different kinds. We don't highlight because the problem
                     // is not with these arguments, but rather with the type containing them.
@@ -1185,9 +1175,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
         // process starts here
         match (t1.kind(), t2.kind()) {
-            (ty::Adt(def1, sub1_args), ty::Adt(def2, sub2_args)) => {
-                let sub1 = sub1_args.as_slice();
-                let sub2 = sub2_args.as_slice();
+            (&ty::Adt(def1, sub1), &ty::Adt(def2, sub2)) => {
                 let did1 = def1.did();
                 let did2 = def2.did();
 
@@ -1195,8 +1183,8 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 let generics2 = self.tcx.generics_of(did2);
 
                 let non_default_after_default = generics1
-                    .check_concrete_type_after_default(self.tcx, sub1_args)
-                    || generics2.check_concrete_type_after_default(self.tcx, sub2_args);
+                    .check_concrete_type_after_default(self.tcx, sub1)
+                    || generics2.check_concrete_type_after_default(self.tcx, sub2);
                 let sub_no_defaults_1 = if non_default_after_default {
                     generics1.own_args(sub1)
                 } else {
@@ -1310,20 +1298,20 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             }
 
             // When finding `&T != &T`, compare the references, then recurse into pointee type
-            (ty::Ref(r1, ref_ty1, mutbl1), ty::Ref(r2, ref_ty2, mutbl2)) => {
+            (&ty::Ref(r1, ref_ty1, mutbl1), &ty::Ref(r2, ref_ty2, mutbl2)) => {
                 let mut values = (DiagStyledString::new(), DiagStyledString::new());
                 cmp_ty_refs(r1, mutbl1, r2, mutbl2, &mut values);
                 self.recurse(ref_ty1, ref_ty2, &mut values);
                 values
             }
             // When finding T != &T, highlight the borrow
-            (ty::Ref(r1, ref_ty1, mutbl1), _) => {
+            (&ty::Ref(r1, ref_ty1, mutbl1), _) => {
                 let mut values = (DiagStyledString::new(), DiagStyledString::new());
                 push_ref(r1, mutbl1, &mut values.0);
                 self.recurse(ref_ty1, t2, &mut values);
                 values
             }
-            (_, ty::Ref(r2, ref_ty2, mutbl2)) => {
+            (_, &ty::Ref(r2, ref_ty2, mutbl2)) => {
                 let mut values = (DiagStyledString::new(), DiagStyledString::new());
                 push_ref(r2, mutbl2, &mut values.1);
                 self.recurse(t1, ref_ty2, &mut values);
@@ -1331,7 +1319,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             }
 
             // When encountering tuples of the same size, highlight only the differing types
-            (ty::Tuple(args1), ty::Tuple(args2)) if args1.len() == args2.len() => {
+            (&ty::Tuple(args1), &ty::Tuple(args2)) if args1.len() == args2.len() => {
                 let mut values = (DiagStyledString::normal("("), DiagStyledString::normal("("));
                 let len = args1.len();
                 for (i, (left, right)) in args1.iter().zip(args2).enumerate() {
@@ -1352,26 +1340,26 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 let args1 = args1.no_bound_vars().unwrap();
                 let args2 = args2.no_bound_vars().unwrap();
 
-                let sig1 = self.tcx.fn_sig(did1).instantiate(self.tcx, args1).skip_norm_wip();
-                let sig2 = self.tcx.fn_sig(did2).instantiate(self.tcx, args2).skip_norm_wip();
-                self.cmp_fn_sig(sig1, Some((did1, Some(args1))), sig2, Some((did2, Some(args2))))
+                let sig1 = self.tcx.fn_sig(*did1).instantiate(self.tcx, args1).skip_norm_wip();
+                let sig2 = self.tcx.fn_sig(*did2).instantiate(self.tcx, args2).skip_norm_wip();
+                self.cmp_fn_sig(sig1, Some((*did1, Some(args1))), sig2, Some((*did2, Some(args2))))
             }
 
             (ty::FnDef(did1, args1), ty::FnPtr(sig_tys2, hdr2)) => {
                 let args1 = args1.no_bound_vars().unwrap();
-                let sig1 = self.tcx.fn_sig(did1).instantiate(self.tcx, args1).skip_norm_wip();
-                self.cmp_fn_sig(sig1, Some((did1, Some(args1))), sig_tys2.with(hdr2), None)
+                let sig1 = self.tcx.fn_sig(*did1).instantiate(self.tcx, args1).skip_norm_wip();
+                self.cmp_fn_sig(sig1, Some((*did1, Some(args1))), sig_tys2.with(*hdr2), None)
             }
 
             (ty::FnPtr(sig_tys1, hdr1), ty::FnDef(did2, args2)) => {
                 let args2 = args2.no_bound_vars().unwrap();
 
-                let sig2 = self.tcx.fn_sig(did2).instantiate(self.tcx, args2).skip_norm_wip();
-                self.cmp_fn_sig(sig_tys1.with(hdr1), None, sig2, Some((did2, Some(args2))))
+                let sig2 = self.tcx.fn_sig(*did2).instantiate(self.tcx, args2).skip_norm_wip();
+                self.cmp_fn_sig(sig_tys1.with(*hdr1), None, sig2, Some((*did2, Some(args2))))
             }
 
             (ty::FnPtr(sig_tys1, hdr1), ty::FnPtr(sig_tys2, hdr2)) => {
-                self.cmp_fn_sig(sig_tys1.with(hdr1), None, sig_tys2.with(hdr2), None)
+                self.cmp_fn_sig(sig_tys1.with(*hdr1), None, sig_tys2.with(*hdr2), None)
             }
 
             (ty::Alias(kind1, alias1), ty::Alias(kind2, alias2))
@@ -1420,8 +1408,8 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                                 }}
                             }
                             // We skip the type of `Self`:
-                            let args1 = &trait_ref1.args.as_slice()[1..];
-                            let args2 = &trait_ref2.args.as_slice()[1..];
+                            let args1 = &trait_ref1.args[1..];
+                            let args2 = &trait_ref2.args[1..];
                             self.compare_generics(&mut values, args1, args2);
                         } else {
                             values
@@ -1475,7 +1463,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         &self,
         diag: &mut Diag<'_>,
         cause: &ObligationCause<'tcx>,
-        secondary_span: Option<(MultiSpan, Cow<'static, str>, bool)>,
+        secondary_span: Option<(Span, Cow<'static, str>, bool)>,
         mut values: Option<ty::ParamEnvAnd<'tcx, ValuePairs<'tcx>>>,
         terr: TypeError<'tcx>,
         prefer_label: bool,
@@ -1620,15 +1608,15 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     ValuePairs::TraitRefs(_) => (false, Mismatch::Fixed("trait")),
                     ValuePairs::Aliases(ExpectedFound { expected, .. }) => {
                         let def_id = match expected.kind {
-                            ty::AliasTermKind::ProjectionTy { def_id }
-                            | ty::AliasTermKind::InherentTy { def_id }
-                            | ty::AliasTermKind::OpaqueTy { def_id }
-                            | ty::AliasTermKind::FreeTy { def_id }
-                            | ty::AliasTermKind::AnonConst { def_id }
-                            | ty::AliasTermKind::ProjectionConst { def_id }
-                            | ty::AliasTermKind::FreeConst { def_id }
-                            | ty::AliasTermKind::InherentConstSelf { def_id }
-                            | ty::AliasTermKind::InherentConstImpl { def_id } => def_id,
+                            ty::AliasTermKind::ProjectionTy { def_id } => def_id.into(),
+                            ty::AliasTermKind::InherentTy { def_id } => def_id.into(),
+                            ty::AliasTermKind::OpaqueTy { def_id } => def_id.into(),
+                            ty::AliasTermKind::FreeTy { def_id } => def_id.into(),
+                            ty::AliasTermKind::AnonConst { def_id } => def_id.into(),
+                            ty::AliasTermKind::ProjectionConst { def_id } => def_id.into(),
+                            ty::AliasTermKind::FreeConst { def_id } => def_id.into(),
+                            ty::AliasTermKind::InherentConstSelf { def_id } => def_id.into(),
+                            ty::AliasTermKind::InherentConstImpl { def_id } => def_id.into(),
                         };
                         (false, Mismatch::Fixed(self.tcx.def_descr(def_id)))
                     }
@@ -1651,15 +1639,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             }
         };
 
-        let mut label_or_note = |span: MultiSpan, msg: Cow<'static, str>| {
-            if !span.has_span_labels()
-                && span.span_context().is_empty()
-                && ((prefer_label && is_simple_error)
-                    || span.primary_spans() == diag.span.primary_spans())
-            {
-                for span in span.primary_spans() {
-                    diag.span_label(*span, msg.clone());
-                }
+        let mut label_or_note = |span: Span, msg: Cow<'static, str>| {
+            if (prefer_label && is_simple_error) || &[span] == diag.span.primary_spans() {
+                diag.span_label(span, msg);
             } else {
                 diag.span_note(span, msg);
             }
@@ -1675,9 +1657,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     terr.to_string(self.tcx)
                 };
                 label_or_note(secondary_span, terr);
-                label_or_note(span.into(), secondary_msg);
+                label_or_note(span, secondary_msg);
             } else {
-                label_or_note(span.into(), terr.to_string(self.tcx));
+                label_or_note(span, terr.to_string(self.tcx));
                 label_or_note(secondary_span, secondary_msg);
             }
         } else if let Some(values) = values
@@ -1689,15 +1671,12 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             let expected = with_forced_trimmed_paths!(e.sort_string(self.tcx));
             let found = with_forced_trimmed_paths!(f.sort_string(self.tcx));
             if expected == found {
-                label_or_note(span.into(), terr.to_string(self.tcx));
+                label_or_note(span, terr.to_string(self.tcx));
             } else {
-                label_or_note(
-                    span.into(),
-                    Cow::from(format!("expected {expected}, found {found}")),
-                );
+                label_or_note(span, Cow::from(format!("expected {expected}, found {found}")));
             }
         } else {
-            label_or_note(span.into(), terr.to_string(self.tcx));
+            label_or_note(span, terr.to_string(self.tcx));
         }
 
         if let Some(param_env) = param_env {
@@ -1731,7 +1710,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     let path = self.tcx.def_path(expected.did()).data;
                     let name = path.last().unwrap().data.get_opt_name();
                     if name == Some(primitive) {
-                        return Some(Similar::PrimitiveFound { expected, found });
+                        return Some(Similar::PrimitiveFound { expected: *expected, found });
                     }
                 } else if let Some(primitive) = expected.primitive_symbol()
                     && let ty::Adt(found, _) = found.kind()
@@ -1739,7 +1718,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     let path = self.tcx.def_path(found.did()).data;
                     let name = path.last().unwrap().data.get_opt_name();
                     if name == Some(primitive) {
-                        return Some(Similar::PrimitiveExpected { expected, found });
+                        return Some(Similar::PrimitiveExpected { expected, found: *found });
                     }
                 } else if let ty::Adt(expected, _) = expected.kind()
                     && let ty::Adt(found, _) = found.kind()
@@ -1756,7 +1735,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     if let (Some(e_last), Some(f_last)) = (e_path.last(), f_path.last())
                         && e_last == f_last
                     {
-                        return Some(Similar::Adts { expected, found });
+                        return Some(Similar::Adts { expected: *expected, found: *found });
                     }
                 }
                 None
@@ -1840,7 +1819,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     let sort_string = |ty: Ty<'tcx>| match (extra, ty.kind()) {
                         (true, ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. })) => {
                             let sm = self.tcx.sess.source_map();
-                            let pos = sm.lookup_char_pos(self.tcx.def_span(def_id).lo());
+                            let pos = sm.lookup_char_pos(self.tcx.def_span(*def_id).lo());
                             DiagStyledString::normal(format!(
                                 " (opaque type at <{}:{}:{}>)",
                                 sm.filename_for_diagnostics(&pos.file.name),
@@ -1850,7 +1829,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                         }
                         (
                             true,
-                            ty::Alias(_, ty::AliasTy { kind: ty::Projection { def_id }, .. }),
+                            &ty::Alias(_, ty::AliasTy { kind: ty::Projection { def_id }, .. }),
                         ) if self.tcx.is_impl_trait_in_trait(def_id) => {
                             let sm = self.tcx.sess.source_map();
                             let pos = sm.lookup_char_pos(self.tcx.def_span(def_id).lo());
@@ -2209,7 +2188,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
     fn format_on_type_error_notes(
         &self,
         directive: &Directive,
-        args: ty::GenericArgs<'tcx>,
+        args: &ty::GenericArgsRef<'tcx>,
         item_def: ty::AdtDef<'tcx>,
         expected_ty: Ty<'tcx>,
         found_ty: Ty<'tcx>,
@@ -2488,7 +2467,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
     /// with the other type. A TyVar inference type is compatible with any type, and an IntVar or
     /// FloatVar inference type are compatible with themselves or their concrete types (Int and
     /// Float types, respectively). When comparing two ADTs, these rules apply recursively.
-    /// Non-rigid aliases are treated just like TyVar since normalization can be ambiguous here.
     pub fn same_type_modulo_infer<T: relate::Relate<TyCtxt<'tcx>>>(&self, a: T, b: T) -> bool {
         let (a, b) = self.deeply_resolve_ignoring_regions((a, b));
         SameTypeModuloInfer(self).relate(a, b).is_ok()
@@ -2507,9 +2485,9 @@ impl<'tcx> TypeRelation<TyCtxt<'tcx>> for SameTypeModuloInfer<'_, 'tcx> {
         a_ty: Ty<'tcx>,
         _: Ty<'tcx>,
         _: DefId,
-        a_args: ty::GenericArgs<'tcx>,
-        b_args: ty::GenericArgs<'tcx>,
-        _: impl FnOnce(ty::GenericArgs<'tcx>) -> Ty<'tcx>,
+        a_args: ty::GenericArgsRef<'tcx>,
+        b_args: ty::GenericArgsRef<'tcx>,
+        _: impl FnOnce(ty::GenericArgsRef<'tcx>) -> Ty<'tcx>,
     ) -> RelateResult<'tcx, Ty<'tcx>> {
         relate::relate_args_invariantly(self, a_args, b_args)?;
         Ok(a_ty)
@@ -2538,9 +2516,7 @@ impl<'tcx> TypeRelation<TyCtxt<'tcx>> for SameTypeModuloInfer<'_, 'tcx> {
                 ty::Float(_) | ty::Infer(ty::InferTy::FloatVar(_)),
             )
             | (ty::Infer(ty::InferTy::TyVar(_)), _)
-            | (_, ty::Infer(ty::InferTy::TyVar(_)))
-            | (ty::Alias(IsRigid::No, _), _)
-            | (_, ty::Alias(IsRigid::No, _)) => Ok(a),
+            | (_, ty::Infer(ty::InferTy::TyVar(_))) => Ok(a),
             (ty::Infer(_), _) | (_, ty::Infer(_)) => Err(TypeError::Mismatch),
             _ => relate::structurally_relate_tys(self, a, b),
         }
@@ -2760,7 +2736,7 @@ impl fmt::Display for TyCategory {
 
 impl TyCategory {
     pub fn from_ty(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<(Self, DefId)> {
-        match ty.kind() {
+        match *ty.kind() {
             ty::Closure(def_id, _) => Some((Self::Closure, def_id)),
             ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. }) => {
                 let kind =

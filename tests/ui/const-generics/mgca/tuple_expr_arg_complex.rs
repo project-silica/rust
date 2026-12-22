@@ -1,4 +1,5 @@
-#![feature(gca_adts, gca_min_const_items, adt_const_params, unsized_const_params)]
+#![feature(gca_min_const_items, adt_const_params, unsized_const_params)]
+#![expect(incomplete_features)]
 
 use std::gca;
 

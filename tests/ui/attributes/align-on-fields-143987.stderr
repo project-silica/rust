@@ -15,7 +15,6 @@ error: the `rustc_align` attribute cannot be used on struct fields
    |
 LL |     #[rustc_align(8)]
    |       ^^^^^^^^^^^
-LL |     x: usize,
    |
    = help: the `rustc_align` attribute can only be applied to functions
 
@@ -24,7 +23,6 @@ error: the `rustc_align` attribute cannot be used on struct fields
    |
 LL |     #[rustc_align(8)]
    |       ^^^^^^^^^^^
-LL |     x: usize8,
    |
    = help: the `rustc_align` attribute can only be applied to functions
 
@@ -33,7 +31,6 @@ error: the `rustc_align` attribute cannot be used on struct fields
    |
 LL |     #[rustc_align(32)]
    |       ^^^^^^^^^^^
-LL |     u32
    |
    = help: the `rustc_align` attribute can only be applied to functions
 

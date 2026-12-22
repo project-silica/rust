@@ -1,7 +1,5 @@
 //! Various operations on integer and floating-point numbers
 
-use rustc_middle::ty::layout::HasTypingEnv as _;
-
 use crate::codegen_f16_f128;
 use crate::prelude::*;
 
@@ -358,7 +356,7 @@ pub(crate) fn codegen_float_binop<'tcx>(
 
     // FIXME(bytecodealliance/wasmtime#8312): Remove once backend lowerings have
     // been added to Cranelift.
-    let (lhs, rhs) = if in_lhs.layout().ty.kind() == ty::Float(FloatTy::F16) {
+    let (lhs, rhs) = if *in_lhs.layout().ty.kind() == ty::Float(FloatTy::F16) {
         (codegen_f16_f128::f16_to_f32(fx, lhs), codegen_f16_f128::f16_to_f32(fx, rhs))
     } else {
         (lhs, rhs)
@@ -367,7 +365,7 @@ pub(crate) fn codegen_float_binop<'tcx>(
         // FIXME(bytecodealliance/wasmtime#8312): Remove once backend lowerings
         // have been added to Cranelift.
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div
-            if in_lhs.layout().ty.kind() == ty::Float(FloatTy::F128) =>
+            if *in_lhs.layout().ty.kind() == ty::Float(FloatTy::F128) =>
         {
             codegen_f16_f128::codegen_f128_binop(fx, bin_op, lhs, rhs)
         }
@@ -421,7 +419,7 @@ pub(crate) fn codegen_float_binop<'tcx>(
 
     // FIXME(bytecodealliance/wasmtime#8312): Remove once backend lowerings have
     // been added to Cranelift.
-    let res = if in_lhs.layout().ty.kind() == ty::Float(FloatTy::F16) {
+    let res = if *in_lhs.layout().ty.kind() == ty::Float(FloatTy::F16) {
         codegen_f16_f128::f32_to_f16(fx, res)
     } else {
         res
@@ -439,7 +437,7 @@ fn codegen_ptr_binop<'tcx>(
         .layout()
         .ty
         .builtin_deref(true)
-        .map(|ty| !fx.tcx.type_has_metadata(ty, fx.typing_env()))
+        .map(|ty| !fx.tcx.type_has_metadata(ty, ty::TypingEnv::fully_monomorphized()))
         .unwrap_or(true);
 
     if is_thin_ptr {

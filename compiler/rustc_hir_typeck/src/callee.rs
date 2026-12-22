@@ -1,22 +1,20 @@
-use std::borrow::Cow;
 use std::iter;
 
 use rustc_abi::{CanonAbi, ExternAbi};
 use rustc_ast::util::parser::ExprPrecedence;
-use rustc_attr_ir::find_attr;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxIndexSet};
 use rustc_errors::{Applicability, Diag, ErrorGuaranteed, StashKey, msg};
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def::{self, CtorKind, Namespace, Res};
 use rustc_hir::def_id::DefId;
-use rustc_hir::{self as hir, HirId};
+use rustc_hir::{self as hir, HirId, find_attr};
 use rustc_hir_analysis::autoderef::Autoderef;
 use rustc_infer::infer::{BoundRegionConversionTime, DefineOpaqueTypes};
-use rustc_infer::traits::{Obligation, ObligationCause, ObligationCauseCode, WellFormedLoc};
+use rustc_infer::traits::{Obligation, ObligationCause, ObligationCauseCode};
 use rustc_middle::ty::adjustment::{
     Adjust, Adjustment, AllowTwoPhase, AutoBorrow, AutoBorrowMutability,
 };
-use rustc_middle::ty::{self, FnSig, GenericArgs, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
+use rustc_middle::ty::{self, FnSig, GenericArgsRef, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
 use rustc_span::def_id::LocalDefId;
 use rustc_span::{Ident, Span, bug, sym};
 use rustc_target::spec::{AbiMap, AbiMapping};
@@ -60,15 +58,13 @@ pub(crate) fn check_legal_trait_for_method_call(
         // Allow calling `Drop::pin_drop` in `Drop::drop`
         && !tcx.is_lang_item(tcx.parent(body_def_id), LangItem::Drop)
     {
-        let sugg = match receiver.filter(|s| !s.is_empty()) {
-            Some(receiver) => receiver
-                .find_ancestor_inside_same_ctxt(expr_span)
-                .filter(|receiver| !receiver.is_empty())
-                .map(|receiver| diagnostics::ExplicitDestructorCallSugg::Snippet {
-                    lo: expr_span.shrink_to_lo().to(receiver.shrink_to_lo()),
-                    hi: receiver.shrink_to_hi().to(expr_span.shrink_to_hi()),
-                }),
-            None => Some(diagnostics::ExplicitDestructorCallSugg::Empty(span)),
+        let sugg = if let Some(receiver) = receiver.filter(|s| !s.is_empty()) {
+            diagnostics::ExplicitDestructorCallSugg::Snippet {
+                lo: expr_span.shrink_to_lo().to(receiver.shrink_to_lo()),
+                hi: receiver.shrink_to_hi().to(expr_span.shrink_to_hi()),
+            }
+        } else {
+            diagnostics::ExplicitDestructorCallSugg::Empty(span)
         };
         return Err(tcx.dcx().emit_err(diagnostics::ExplicitDestructorCall { span, sugg }));
     }
@@ -114,7 +110,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             result = self.try_overloaded_call_step(call_expr, callee_expr, arg_exprs, &autoderef);
         }
 
-        match autoderef.final_ty().kind() {
+        match *autoderef.final_ty().kind() {
             ty::FnDef(def_id, _) => {
                 let abi = self.tcx.fn_sig(def_id).skip_binder().skip_binder().abi();
                 self.check_call_abi(abi, call_expr.span);
@@ -180,7 +176,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         self.register_wf_obligation(
             output.into(),
             call_expr.span,
-            ObligationCauseCode::WellFormed(WellFormedLoc::HirId(call_expr.hir_id)),
+            ObligationCauseCode::WellFormed(None),
         );
 
         output
@@ -244,7 +240,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             self.deeply_resolve_ignoring_regions_with_obligations(autoderef.final_ty());
 
         // If the callee is a function pointer or a closure, then we're all set.
-        match adjusted_ty.kind() {
+        match *adjusted_ty.kind() {
             ty::FnDef(..) | ty::FnPtr(..) => {
                 let adjustments = self.adjust_steps(autoderef);
                 self.apply_adjustments(callee_expr, adjustments);
@@ -434,7 +430,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 if borrow {
                     // Check for &self vs &mut self in the method signature. Since this is either
                     // the Fn or FnMut trait, it should be one of those.
-                    let ty::Ref(_, _, mutbl) = method.sig.inputs()[0].kind() else {
+                    let ty::Ref(_, _, mutbl) = *method.sig.inputs()[0].kind() else {
                         bug!("Expected `FnMut`/`Fn` to take receiver by-ref/by-mut")
                     };
 
@@ -457,7 +453,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     }
 
     fn is_scalable_vector_ctor(&self, callee_ty: Ty<'_>) -> bool {
-        if let ty::FnDef(def_id, _) = callee_ty.kind()
+        if let ty::FnDef(def_id, _) = *callee_ty.kind()
             && let def::DefKind::Ctor(def::CtorOf::Struct, _) = self.tcx.def_kind(def_id)
         {
             self.tcx
@@ -566,7 +562,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         arg_exprs: &'tcx [hir::Expr<'tcx>],
         expected: Expectation<'tcx>,
     ) -> Ty<'tcx> {
-        let (fn_sig, def_id, callee_generic_args) = match callee_ty.kind() {
+        let (fn_sig, def_id, callee_generic_args) = match *callee_ty.kind() {
             ty::FnDef(def_id, args) => {
                 let args = args.no_bound_vars().unwrap();
                 self.enforce_context_effects(Some(call_expr.hir_id), call_expr.span, def_id, args);
@@ -667,22 +663,13 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         expected: Expectation<'tcx>,
         tuple_arguments_flag: TupleArgumentsFlag,
         fn_id: SplatLoweringInfo<'tcx>,
-        callee_generic_args: Option<GenericArgs<'tcx>>,
+        callee_generic_args: Option<GenericArgsRef<'tcx>>,
     ) {
-        let mut formal_inputs = Cow::Borrowed(fn_sig.inputs());
-        if let (SplatLoweringInfo::FnDef(def_id), Some(args)) = (fn_id, callee_generic_args) {
-            for (param, pos) in self.tcx.generics_of(def_id).own_arg_pos_consts() {
-                let ty = self.tcx.type_of(param.def_id).instantiate(self.tcx, args).skip_norm_wip();
-                let ty = self.normalize(call_expr.span, Unnormalized::new_wip(ty));
-                formal_inputs.to_mut().insert(pos as usize, ty);
-            }
-        }
-
         let do_check = || {
             self.check_argument_types(
                 call_expr.span,
                 call_expr,
-                &formal_inputs,
+                fn_sig.inputs(),
                 fn_sig.output(),
                 expected,
                 arg_exprs,
@@ -740,20 +727,10 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 // now we have to unify it with signature input in order to resolve
                 // all inference variables. After that we update input signature for
                 // adjustments search for mapped arguments.
-                let cause = self.cause(
-                    call_expr.span,
-                    ObligationCauseCode::WellFormed(WellFormedLoc::HirId(call_expr.hir_id)),
-                );
-                // FIXME: This needs to happen in a `probe` as the `sup`
-                // call can currently guide type inference.
+                let cause = self.cause(call_expr.span, ObligationCauseCode::Misc);
                 if self
-                    .sup_raw(
-                        &cause,
-                        self.param_env,
-                        DefineOpaqueTypes::Yes,
-                        formal_input_tys[0],
-                        adjusted_arg_type,
-                    )
+                    .at(&cause, self.param_env)
+                    .sup(DefineOpaqueTypes::Yes, formal_input_tys[0], adjusted_arg_type)
                     .is_err()
                 {
                     return do_check();
@@ -786,17 +763,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             let (prev_type, method_adjustments) =
                 prev_types.remove(&arg.hir_id).expect("must be in a map");
 
-            // Insert adjustments that were obtained when we were probing before adjustments
-            // that were potentially obtained during arguments check. As when checking arguments we
-            // change the real arg type with an adjusted one, so new adjustments are created for already
-            // adjusted type. See #165171, in short if we have `self.0` which is `u8` and the expected input
-            // is `&dyn Trait`, we would have:
-            // `adjustments` == [Deref(Builtin) -> u8, Borrow(Ref(Not)) -> &u8, Pointer(Unsize) -> &dyn original_ice::Trait],
-            // `method_adjustments` == [Borrow(Ref(Not)) -> &u8]
-            // This makes sense only if `method_adjustments` are inserted before `adjustments`.
-            // FIXME(fn_delegation): maybe useless adjustments can be optimized away here
+            // Remove any added adjustments for arg expression during `do_check` and replace them with ours.
             let adjustments = adjustments.entry(arg.hir_id).or_default();
-            adjustments.splice(0..0, method_adjustments);
+            *adjustments = method_adjustments;
 
             // Restore original first provided arg type.
             results.node_types_mut().insert(arg.hir_id, prev_type);
@@ -1032,7 +1001,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 .sess
                 .source_map()
                 .is_multiline(call_expr.span.with_lo(callee_expr.span.hi()))
-                && call_expr.span.ctxt() == callee_expr.span.ctxt();
+                && call_expr.span.eq_ctxt(callee_expr.span);
             if call_is_multiline {
                 err.span_suggestion(
                     callee_expr.span.shrink_to_hi(),
@@ -1137,7 +1106,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         call_hir_id: Option<HirId>,
         span: Span,
         callee_did: DefId,
-        callee_args: GenericArgs<'tcx>,
+        callee_args: GenericArgsRef<'tcx>,
     ) {
         let const_context = self.tcx.hir_body_const_context(self.body_def_id);
 
@@ -1145,13 +1114,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             match const_context {
                 Some(hir::ConstContext::Const { .. } | hir::ConstContext::Static(_)) => {}
                 Some(hir::ConstContext::ConstFn) | None => {
-                    self.dcx().emit_err(diagnostics::ComptimeFnCalledOutsideConstContext {
-                        span,
-                        const_block: diagnostics::WrapConstBlock {
-                            left: span.shrink_to_lo(),
-                            right: span.shrink_to_hi(),
-                        },
-                    });
+                    self.dcx().span_err(span, "comptime fns can only be called at compile time");
                 }
             }
         }

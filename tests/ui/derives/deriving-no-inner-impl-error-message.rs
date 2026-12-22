@@ -2,12 +2,12 @@ struct NoCloneOrEq;
 
 #[derive(PartialEq)]
 struct E {
-    x: NoCloneOrEq //~ ERROR: cannot compare `NoCloneOrEq`
+    x: NoCloneOrEq //~ ERROR binary operation `==` cannot be applied to type `NoCloneOrEq`
 }
 #[derive(Clone)]
 struct C {
     x: NoCloneOrEq
-    //~^ ERROR: `NoCloneOrEq: Clone` is not satisfied
+    //~^ ERROR `NoCloneOrEq: Clone` is not satisfied
 }
 
 

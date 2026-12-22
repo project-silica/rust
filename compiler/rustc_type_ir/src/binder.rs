@@ -16,8 +16,7 @@ use crate::fold::{FallibleTypeFolder, TypeFoldable, TypeFolder, TypeSuperFoldabl
 use crate::inherent::*;
 use crate::visit::{Flags, TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor};
 use crate::{
-    self as ty, CallerBoundsIterator, Const, DebruijnIndex, Interner, PredicateProxy, Region,
-    UniverseIndex, Unnormalized,
+    self as ty, Const, DebruijnIndex, Interner, PredicateProxy, Region, UniverseIndex, Unnormalized,
 };
 
 /// `Binder` is a binder for higher-ranked lifetimes or types. It is part of the
@@ -123,10 +122,6 @@ impl<I: Interner, T> Binder<I, T> {
         Binder { value: &self.value, bound_vars: self.bound_vars }
     }
 
-    pub fn as_mut(&mut self) -> Binder<I, &mut T> {
-        Binder { value: &mut self.value, bound_vars: self.bound_vars }
-    }
-
     pub fn as_deref(&self) -> Binder<I, &T::Target>
     where
         T: Deref,
@@ -141,7 +136,6 @@ impl<I: Interner, T> Binder<I, T> {
         self.as_ref().map_bound(f)
     }
 
-    #[inline]
     pub fn map_bound<F, U: TypeVisitable<I>>(self, f: F) -> Binder<I, U>
     where
         F: FnOnce(T) -> U,
@@ -152,19 +146,6 @@ impl<I: Interner, T> Binder<I, T> {
             let mut validator = ValidateBoundVars::new(bound_vars);
             let _ = value.visit_with(&mut validator);
         }
-        Binder { value, bound_vars }
-    }
-
-    /// There are some uses of `map_bound` which are incredibly hot and trivially
-    /// correct. Only use this if this significantly improves the performance of
-    /// builds with debug assertions.
-    #[inline]
-    pub fn map_bound_no_validate_bound_vars<F, U: TypeVisitable<I>>(self, f: F) -> Binder<I, U>
-    where
-        F: FnOnce(T) -> U,
-    {
-        let Binder { value, bound_vars } = self;
-        let value = f(value);
         Binder { value, bound_vars }
     }
 
@@ -260,20 +241,20 @@ impl<I: Interner> TypeVisitor<I> for ValidateBoundVars<I> {
     }
 
     fn visit_ty(&mut self, t: I::Ty) -> Self::Result {
-        if t.outer_exclusive_binder() <= self.binder_index
+        if t.outer_exclusive_binder() < self.binder_index
             || !self.visited.insert((self.binder_index, t))
         {
-            return ControlFlow::Continue(());
+            return ControlFlow::Break(());
         }
         match t.kind() {
             ty::Bound(ty::BoundVarIndexKind::Bound(debruijn), bound_ty)
                 if debruijn == self.binder_index =>
             {
                 let idx = bound_ty.var().as_usize();
-                let Some(bound_var) = self.bound_vars.get(idx) else {
+                if self.bound_vars.len() <= idx {
                     panic!("Not enough bound vars: {:?} not found in {:?}", t, self.bound_vars);
-                };
-                bound_ty.assert_eq(bound_var);
+                }
+                bound_ty.assert_eq(self.bound_vars.get(idx).unwrap());
             }
             _ => {}
         };
@@ -282,18 +263,18 @@ impl<I: Interner> TypeVisitor<I> for ValidateBoundVars<I> {
     }
 
     fn visit_const(&mut self, c: Const<I>) -> Self::Result {
-        if c.outer_exclusive_binder() <= self.binder_index {
-            return ControlFlow::Continue(());
+        if c.outer_exclusive_binder() < self.binder_index {
+            return ControlFlow::Break(());
         }
         match c.kind() {
             ty::ConstKind::Bound(debruijn, bound_const)
                 if debruijn == ty::BoundVarIndexKind::Bound(self.binder_index) =>
             {
                 let idx = bound_const.var().as_usize();
-                let Some(bound_var) = self.bound_vars.get(idx) else {
+                if self.bound_vars.len() <= idx {
                     panic!("Not enough bound vars: {:?} not found in {:?}", c, self.bound_vars);
-                };
-                bound_const.assert_eq(bound_var);
+                }
+                bound_const.assert_eq(self.bound_vars.get(idx).unwrap());
             }
             _ => {}
         };
@@ -305,10 +286,10 @@ impl<I: Interner> TypeVisitor<I> for ValidateBoundVars<I> {
         match r.kind() {
             ty::ReBound(index, br) if index == ty::BoundVarIndexKind::Bound(self.binder_index) => {
                 let idx = br.var().as_usize();
-                let Some(bound_var) = self.bound_vars.get(idx) else {
+                if self.bound_vars.len() <= idx {
                     panic!("Not enough bound vars: {:?} not found in {:?}", r, self.bound_vars);
-                };
-                br.assert_eq(bound_var);
+                }
+                br.assert_eq(self.bound_vars.get(idx).unwrap());
             }
 
             _ => (),
@@ -513,7 +494,7 @@ where
 {
 }
 
-impl<I: Interner, Iter: IntoIterator> EarlyBinder<I, Iter>
+impl<'s, I: Interner, Iter: IntoIterator> EarlyBinder<I, Iter>
 where
     Iter::Item: Deref,
     <Iter::Item as Deref>::Target: Copy + TypeFoldable<I>,
@@ -521,8 +502,8 @@ where
     pub fn iter_instantiated_copied(
         self,
         cx: I,
-        args: I::GenericArgs,
-    ) -> IterInstantiatedCopied<I, Iter> {
+        args: &'s [I::GenericArg],
+    ) -> IterInstantiatedCopied<'s, I, Iter> {
         IterInstantiatedCopied { it: self.value.into_iter(), cx, args }
     }
 
@@ -533,19 +514,21 @@ where
     }
 }
 
-pub struct IterInstantiatedCopied<I: Interner, Iter: IntoIterator> {
+pub struct IterInstantiatedCopied<'a, I: Interner, Iter: IntoIterator> {
     it: Iter::IntoIter,
     cx: I,
-    args: I::GenericArgs,
+    args: &'a [I::GenericArg],
 }
 
-impl<I: Interner, Iter: IntoIterator<IntoIter: Clone>> Clone for IterInstantiatedCopied<I, Iter> {
-    fn clone(&self) -> IterInstantiatedCopied<I, Iter> {
+impl<'a, I: Interner, Iter: IntoIterator<IntoIter: Clone>> Clone
+    for IterInstantiatedCopied<'a, I, Iter>
+{
+    fn clone(&self) -> IterInstantiatedCopied<'a, I, Iter> {
         IterInstantiatedCopied { it: self.it.clone(), cx: self.cx, args: self.args }
     }
 }
 
-impl<I: Interner, Iter: IntoIterator> Iterator for IterInstantiatedCopied<I, Iter>
+impl<I: Interner, Iter: IntoIterator> Iterator for IterInstantiatedCopied<'_, I, Iter>
 where
     Iter::Item: Deref,
     <Iter::Item as Deref>::Target: Copy + TypeFoldable<I>,
@@ -563,7 +546,7 @@ where
     }
 }
 
-impl<I: Interner, Iter: IntoIterator> DoubleEndedIterator for IterInstantiatedCopied<I, Iter>
+impl<I: Interner, Iter: IntoIterator> DoubleEndedIterator for IterInstantiatedCopied<'_, I, Iter>
 where
     Iter::IntoIter: DoubleEndedIterator,
     Iter::Item: Deref,
@@ -576,7 +559,7 @@ where
     }
 }
 
-impl<I: Interner, Iter: IntoIterator> ExactSizeIterator for IterInstantiatedCopied<I, Iter>
+impl<I: Interner, Iter: IntoIterator> ExactSizeIterator for IterInstantiatedCopied<'_, I, Iter>
 where
     Iter::IntoIter: ExactSizeIterator,
     Iter::Item: Deref,
@@ -1277,7 +1260,7 @@ impl<I: Interner> PlaceholderConst<I> {
     }
 
     pub fn find_const_ty_from_env(self, env: I::ParamEnv) -> I::Ty {
-        let mut candidates = env.caller_bounds().non_trait_clauses().iter().filter_map(|clause| {
+        let mut candidates = env.caller_bounds().filter_map(|clause| {
             // `ConstArgHasType` are never desugared to be higher ranked.
             match clause.kind().skip_binder() {
                 ty::ClauseKind::ConstArgHasType(placeholder_ct, ty) => {

@@ -62,7 +62,7 @@
 //! can only happen after all previous accesses on the same locations. This implementation is adapted to allow these operations.
 //! A mixed atomicity read that races with writes, or a write that races with reads or writes will still cause UBs to be thrown.
 //! Mixed size atomic accesses must not race with any other atomic access, whether read or write, or a UB will be thrown.
-//! You can refer to test cases in tests/pass/0weak_memory/extra_cpp.rs for examples of these operations.
+//! You can refer to test cases in weak_memory/extra_cpp.rs and weak_memory/extra_cpp_unsafe.rs for examples of these operations.
 
 // Our and the author's own implementation (tsan11) of the paper have some deviations from the provided operational semantics in §5.3:
 // 1. In the operational semantics, loads acquire the vector clock of the atomic location
@@ -218,8 +218,7 @@ impl StoreBufferAlloc {
             // we can't return anything outdated.
             return interp_ok(None);
         };
-        let store_buffer =
-            Ref::map(self.store_buffers.borrow(), |buffer| buffer.get_pos(pos).unwrap());
+        let store_buffer = Ref::map(self.store_buffers.borrow(), |buffer| &buffer[pos]);
         interp_ok(Some(store_buffer))
     }
 
@@ -256,7 +255,7 @@ impl StoreBufferAlloc {
                 pos_range.start
             }
         };
-        interp_ok(buffers.get_mut_pos(pos).unwrap())
+        interp_ok(&mut buffers[pos])
     }
 }
 
@@ -502,8 +501,8 @@ pub(super) trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         atomic: AtomicRwOrd,
         init: Scalar,
     ) -> InterpResult<'tcx> {
-        let ecx = self.eval_context_mut();
-        let (alloc_id, base_offset, ..) = ecx.ptr_get_alloc_id(place.ptr())?;
+        let this = self.eval_context_mut();
+        let (alloc_id, base_offset, ..) = this.ptr_get_alloc_id(place.ptr(), 0)?;
         if let (
             crate::AllocExtra {
                 data_race: AllocDataRaceHandler::Vclocks(data_race_clocks, Some(alloc_buffers)),
@@ -512,7 +511,7 @@ pub(super) trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             crate::MiriMachine {
                 data_race: GlobalDataRaceHandler::Vclocks(global), threads, ..
             },
-        ) = ecx.get_alloc_extra_mut(alloc_id)?
+        ) = this.get_alloc_extra_mut(alloc_id)?
             && global.race_detecting()
         {
             if atomic == AtomicRwOrd::SeqCst {
@@ -548,19 +547,19 @@ pub(super) trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         latest_in_mo: Scalar,
         validate: impl FnOnce(Option<&VClock>) -> InterpResult<'tcx>,
     ) -> InterpResult<'tcx, Option<Scalar>> {
-        let ecx = self.eval_context_ref();
+        let this = self.eval_context_ref();
         'fallback: {
-            if let Some(global) = ecx.machine.data_race.as_vclocks_ref()
+            if let Some(global) = this.machine.data_race.as_vclocks_ref()
                 && global.race_detecting()
             {
-                let (alloc_id, base_offset, ..) = ecx.ptr_get_alloc_id(place.ptr())?;
+                let (alloc_id, base_offset, ..) = this.ptr_get_alloc_id(place.ptr(), 0)?;
                 if let Some(alloc_buffers) =
-                    ecx.get_alloc_extra(alloc_id)?.data_race.as_weak_memory_ref()
+                    this.get_alloc_extra(alloc_id)?.data_race.as_weak_memory_ref()
                 {
                     if atomic == AtomicReadOrd::SeqCst {
-                        global.sc_read(&ecx.machine.threads);
+                        global.sc_read(&this.machine.threads);
                     }
-                    let mut rng = ecx.machine.rng.borrow_mut();
+                    let mut rng = this.machine.rng.borrow_mut();
                     let Some(buffer) = alloc_buffers
                         .get_store_buffer(alloc_range(base_offset, place.layout.size))?
                     else {
@@ -569,13 +568,13 @@ pub(super) trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     };
                     let (loaded, recency) = buffer.buffered_read(
                         global,
-                        &ecx.machine.threads,
+                        &this.machine.threads,
                         atomic == AtomicReadOrd::SeqCst,
                         &mut *rng,
                         validate,
                     )?;
                     if global.track_outdated_loads && recency == LoadRecency::Outdated {
-                        ecx.emit_diagnostic(NonHaltingDiagnostic::WeakMemoryOutdatedLoad {
+                        this.emit_diagnostic(NonHaltingDiagnostic::WeakMemoryOutdatedLoad {
                             ptr: place.ptr(),
                         });
                     }
@@ -606,8 +605,8 @@ pub(super) trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         atomic: AtomicWriteOrd,
         init: Option<Scalar>,
     ) -> InterpResult<'tcx> {
-        let ecx = self.eval_context_mut();
-        let (alloc_id, base_offset, ..) = ecx.ptr_get_alloc_id(dest.ptr())?;
+        let this = self.eval_context_mut();
+        let (alloc_id, base_offset, ..) = this.ptr_get_alloc_id(dest.ptr(), 0)?;
         if let (
             crate::AllocExtra {
                 data_race: AllocDataRaceHandler::Vclocks(data_race_clocks, Some(alloc_buffers)),
@@ -616,7 +615,7 @@ pub(super) trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             crate::MiriMachine {
                 data_race: GlobalDataRaceHandler::Vclocks(global), threads, ..
             },
-        ) = ecx.get_alloc_extra_mut(alloc_id)?
+        ) = this.get_alloc_extra_mut(alloc_id)?
             && global.race_detecting()
         {
             if atomic == AtomicWriteOrd::SeqCst {
@@ -649,16 +648,16 @@ pub(super) trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         place: &MPlaceTy<'tcx>,
         atomic: AtomicReadOrd,
     ) -> InterpResult<'tcx> {
-        let ecx = self.eval_context_ref();
+        let this = self.eval_context_ref();
 
-        if let Some(global) = ecx.machine.data_race.as_vclocks_ref() {
+        if let Some(global) = this.machine.data_race.as_vclocks_ref() {
             if atomic == AtomicReadOrd::SeqCst {
-                global.sc_read(&ecx.machine.threads);
+                global.sc_read(&this.machine.threads);
             }
             let size = place.layout.size;
-            let (alloc_id, base_offset, ..) = ecx.ptr_get_alloc_id(place.ptr())?;
+            let (alloc_id, base_offset, ..) = this.ptr_get_alloc_id(place.ptr(), 0)?;
             if let Some(alloc_buffers) =
-                ecx.get_alloc_extra(alloc_id)?.data_race.as_weak_memory_ref()
+                this.get_alloc_extra(alloc_id)?.data_race.as_weak_memory_ref()
             {
                 let Some(buffer) =
                     alloc_buffers.get_store_buffer(alloc_range(base_offset, size))?
@@ -668,7 +667,7 @@ pub(super) trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 };
                 buffer.read_from_last_store(
                     global,
-                    &ecx.machine.threads,
+                    &this.machine.threads,
                     atomic == AtomicReadOrd::SeqCst,
                 );
             }

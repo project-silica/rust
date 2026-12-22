@@ -66,10 +66,7 @@ impl<'db> Region<'db> {
     }
 
     pub fn new_var(interner: DbInterner<'db>, v: RegionVid) -> Region<'db> {
-        let Some(region) = interner.preinterned_region_var(v) else {
-            return Region::new(interner, RegionKind::ReVar(v));
-        };
-        region
+        Region::new(interner, RegionKind::ReVar(v))
     }
 
     pub fn new_erased(interner: DbInterner<'db>) -> Region<'db> {
@@ -286,16 +283,13 @@ impl<'db> rustc_type_ir::inherent::Region<DbInterner<'db>> for Region<'db> {
     }
 
     fn new_canonical_bound(interner: DbInterner<'db>, var: rustc_type_ir::BoundVar) -> Self {
-        let Some(region) = interner.preinterned_canonical_bound_region(var) else {
-            return Region::new(
-                interner,
-                RegionKind::ReBound(
-                    BoundVarIndexKind::Canonical,
-                    BoundRegion { var, kind: BoundRegionKind::Anon },
-                ),
-            );
-        };
-        region
+        Region::new(
+            interner,
+            RegionKind::ReBound(
+                BoundVarIndexKind::Canonical,
+                BoundRegion { var, kind: BoundRegionKind::Anon },
+            ),
+        )
     }
 
     fn new_static(interner: DbInterner<'db>) -> Self {

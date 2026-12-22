@@ -24,10 +24,6 @@ pub(crate) fn check_moves<'tcx>(
     instance: Instance<'tcx>,
     body: &'tcx mir::Body<'tcx>,
 ) {
-    if tcx.move_size_limit().0 == 0 {
-        return;
-    }
-
     let mut visitor = MoveCheckVisitor { tcx, instance, body, move_size_spans: vec![] };
     for (bb, data) in traversal::mono_reachable(body, tcx, instance) {
         visitor.visit_basic_block_data(bb, data)
@@ -99,7 +95,7 @@ impl<'tcx> MoveCheckVisitor<'tcx> {
         }
 
         // Allow large moves into container types that themselves are cheap to move
-        let ty::FnDef(def_id, _) = callee_ty.kind() else {
+        let ty::FnDef(def_id, _) = *callee_ty.kind() else {
             return;
         };
         if should_skip_fn(self.tcx, def_id) {

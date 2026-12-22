@@ -28,7 +28,7 @@ impl<'tcx> Stable<'tcx> for mir::Body<'tcx> {
                 .basic_blocks
                 .iter()
                 .map(|block| crate::mir::BasicBlock {
-                    terminator: block.terminator.stable(tables, cx),
+                    terminator: block.terminator().stable(tables, cx),
                     statements: block
                         .statements
                         .iter()
@@ -173,9 +173,6 @@ impl<'tcx> Stable<'tcx> for mir::StatementKind<'tcx> {
                 crate::mir::StatementKind::StorageLive(place.stable(tables, cx))
             }
 
-            mir::StatementKind::StorageAlloc(local) => {
-                crate::mir::StatementKind::StorageAlloc(local.stable(tables, cx))
-            }
             mir::StatementKind::StorageDead(place) => {
                 crate::mir::StatementKind::StorageDead(place.stable(tables, cx))
             }
@@ -471,7 +468,6 @@ impl<'tcx> Stable<'tcx> for mir::PlaceElem<'tcx> {
             Downcast(_, idx) => crate::mir::ProjectionElem::Downcast(idx.stable(tables, cx)),
             OpaqueCast(ty) => crate::mir::ProjectionElem::OpaqueCast(ty.stable(tables, cx)),
             UnwrapUnsafeBinder(..) => unimplemented!("FIXME(unsafe_binders):"),
-            Wrap(_) => unimplemented!(),
         }
     }
 }
@@ -737,7 +733,7 @@ impl<'tcx> Stable<'tcx> for mir::TerminatorKind<'tcx> {
     ) -> Self::T {
         use crate::mir::TerminatorKind;
         match self {
-            mir::TerminatorKind::Goto { target, .. } => {
+            mir::TerminatorKind::Goto { target } => {
                 TerminatorKind::Goto { target: target.as_usize() }
             }
             mir::TerminatorKind::SwitchInt { discr, targets } => TerminatorKind::SwitchInt {

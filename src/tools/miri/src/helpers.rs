@@ -1,6 +1,6 @@
 use std::num::NonZero;
 use std::sync::Mutex;
-use std::{assert_matches, cmp, iter};
+use std::{cmp, iter};
 
 use rand::Rng;
 use rustc_abi::{Align, ExternAbi, FieldIdx, FieldsShape, Size, Variants};
@@ -10,7 +10,7 @@ use rustc_hir::def_id::{CRATE_DEF_INDEX, CrateNum, DefId, LOCAL_CRATE};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::middle::dependency_format::Linkage;
 use rustc_middle::middle::exported_symbols::ExportedSymbol;
-use rustc_middle::ty::layout::{LayoutOf, TyAndLayout};
+use rustc_middle::ty::layout::{LayoutOf, MaybeResult, TyAndLayout};
 use rustc_middle::ty::{self, FnSigKind, IntTy, Ty, TyCtxt, UintTy};
 use rustc_span::{Span, Symbol};
 use rustc_structures::CrateType;
@@ -109,8 +109,6 @@ pub fn resolve_path<'tcx>(
 /// Gets the layout of a type at a path.
 #[track_caller]
 pub fn path_ty_layout<'tcx>(cx: &impl LayoutOf<'tcx>, path: &[&str]) -> TyAndLayout<'tcx> {
-    use rustc_middle::ty::layout::MaybeResult;
-
     let ty = resolve_path(cx.tcx(), path, Namespace::TypeNS).ty(cx.tcx(), cx.typing_env());
     cx.layout_of(ty).to_result().ok().unwrap()
 }
@@ -174,17 +172,17 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
     /// Evaluates the scalar at the specified path.
     fn eval_path(&self, path: &[&str]) -> MPlaceTy<'tcx> {
-        let ecx = self.eval_context_ref();
-        let instance = resolve_path(*ecx.tcx, path, Namespace::ValueNS);
+        let this = self.eval_context_ref();
+        let instance = resolve_path(*this.tcx, path, Namespace::ValueNS);
         // We don't give a span -- this isn't actually used directly by the program anyway.
-        ecx.eval_global(instance).unwrap_or_else(|err| {
+        this.eval_global(instance).unwrap_or_else(|err| {
             panic!("failed to evaluate required Rust item: {path:?}\n{err:?}")
         })
     }
     fn eval_path_scalar(&self, path: &[&str]) -> Scalar {
-        let ecx = self.eval_context_ref();
-        let val = ecx.eval_path(path);
-        ecx.read_scalar(&val)
+        let this = self.eval_context_ref();
+        let val = this.eval_path(path);
+        this.read_scalar(&val)
             .unwrap_or_else(|err| panic!("failed to read required Rust item: {path:?}\n{err:?}"))
     }
 
@@ -195,28 +193,12 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 "`libc` crate is not reliably available on Windows targets; Miri should not use it there"
             );
         }
-        // TODO: Cache the result.
         self.eval_path_scalar(&["libc", name])
-    }
-
-    /// Helper function to get a `libc` constant as an integer, when the actual underlying type
-    /// differs across targets.
-    fn eval_libc_int<T: TryFrom<i128>>(&self, name: &str) -> T {
-        let ecx = self.eval_context_ref();
-        if ecx.tcx.sess.target.os == Os::Windows {
-            panic!(
-                "`libc` crate is not reliably available on Windows targets; Miri should not use it there"
-            );
-        }
-        // TODO: Cache the result.
-        let path = &["libc", name];
-        let val = self.eval_path(path);
-        ecx.read_int::<T>(&val)
-            .unwrap_or_else(|err| panic!("failed to read required Rust item: {path:?}\n{err:?}"))
     }
 
     /// Helper function to get a `libc` constant as an `i16`.
     fn eval_libc_i16(&self, name: &str) -> i16 {
+        // TODO: Cache the result.
         self.eval_libc(name).to_i16().unwrap_or_else(|_err| {
             panic!("required libc item has unexpected type (not `i16`): {name}")
         })
@@ -224,6 +206,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
     /// Helper function to get a `libc` constant as an `u16`.
     fn eval_libc_u16(&self, name: &str) -> u16 {
+        // TODO: Cache the result.
         self.eval_libc(name).to_u16().unwrap_or_else(|_err| {
             panic!("required libc item has unexpected type (not `u16`): {name}")
         })
@@ -231,6 +214,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
     /// Helper function to get a `libc` constant as an `i32`.
     fn eval_libc_i32(&self, name: &str) -> i32 {
+        // TODO: Cache the result.
         self.eval_libc(name).to_i32().unwrap_or_else(|_err| {
             panic!("required libc item has unexpected type (not `i32`): {name}")
         })
@@ -238,6 +222,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
     /// Helper function to get a `libc` constant as an `u32`.
     fn eval_libc_u32(&self, name: &str) -> u32 {
+        // TODO: Cache the result.
         self.eval_libc(name).to_u32().unwrap_or_else(|_err| {
             panic!("required libc item has unexpected type (not `u32`): {name}")
         })
@@ -274,19 +259,27 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
     /// Helper function to get the `TyAndLayout` of a `libc` type
     fn libc_ty_layout(&self, name: &str) -> TyAndLayout<'tcx> {
-        let ecx = self.eval_context_ref();
-        if ecx.tcx.sess.target.os == Os::Windows {
+        let this = self.eval_context_ref();
+        if this.tcx.sess.target.os == Os::Windows {
             panic!(
                 "`libc` crate is not reliably available on Windows targets; Miri should not use it there"
             );
         }
-        path_ty_layout(ecx, &["libc", name])
+        path_ty_layout(this, &["libc", name])
     }
 
     /// Helper function to get the `TyAndLayout` of a `windows` type
     fn windows_ty_layout(&self, name: &str) -> TyAndLayout<'tcx> {
-        let ecx = self.eval_context_ref();
-        path_ty_layout(ecx, &["std", "sys", "pal", "windows", "c", name])
+        let this = self.eval_context_ref();
+        path_ty_layout(this, &["std", "sys", "pal", "windows", "c", name])
+    }
+
+    /// Helper function to get `TyAndLayout` of an array that consists of `libc` type.
+    fn libc_array_ty_layout(&self, name: &str, size: u64) -> TyAndLayout<'tcx> {
+        let this = self.eval_context_ref();
+        let elem_ty_layout = this.libc_ty_layout(name);
+        let array_ty = Ty::new_array(*this.tcx, elem_ty_layout.ty, size);
+        this.layout_of(array_ty).unwrap()
     }
 
     /// Project to the given *named* field (which must be a struct or union type).
@@ -295,11 +288,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         base: &P,
         name: &str,
     ) -> InterpResult<'tcx, Option<P>> {
-        let ecx = self.eval_context_ref();
+        let this = self.eval_context_ref();
         let adt = base.layout().ty.ty_adt_def().unwrap();
         for (idx, field) in adt.non_enum_variant().fields.iter_enumerated() {
             if field.name.as_str() == name {
-                return interp_ok(Some(ecx.project_field(base, idx)?));
+                return interp_ok(Some(this.project_field(base, idx)?));
             }
         }
         interp_ok(None)
@@ -317,22 +310,9 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         )
     }
 
-    /// Assuming `base` is the beginning of a C array (i.e., the already-dereferenced pointer),
-    /// returns the element at position `idx`.
-    fn project_c_array_field<P: Projectable<'tcx, Provenance>>(
-        &self,
-        base: &P,
-        idx: u64,
-    ) -> InterpResult<'tcx, P> {
-        let ecx = self.eval_context_ref();
-        let offset = base.layout().size * idx; // `Size` multiplication
-        base.offset(offset, base.layout(), ecx)
-    }
-
     /// Write an int of the appropriate size to `dest`. The target type may be signed or unsigned,
     /// we try to do the right thing anyway. `i128` can fit all integer types except for `u128` so
     /// this method is fine for almost all integer types.
-    #[track_caller]
     fn write_int(
         &mut self,
         i: impl Into<i128>,
@@ -346,11 +326,8 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         let val = if dest.layout().backend_repr.is_signed() {
             Scalar::from_int(i, dest.layout().size)
         } else {
-            Scalar::from_uint(
-                u128::try_from(i.into())
-                    .expect("should not store a negative value in an unsigned type"),
-                dest.layout().size,
-            )
+            // `unwrap` can only fail here if `i` is negative
+            Scalar::from_uint(u128::try_from(i.into()).unwrap(), dest.layout().size)
         };
         self.eval_context_mut().write_scalar(val, dest)
     }
@@ -361,11 +338,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         values: &[i128],
         dest: &impl Writeable<'tcx, Provenance>,
     ) -> InterpResult<'tcx> {
-        let ecx = self.eval_context_mut();
+        let this = self.eval_context_mut();
         for (idx, &val) in values.iter().enumerate() {
             let idx = FieldIdx::from_usize(idx);
-            let field = ecx.project_field(dest, idx)?;
-            ecx.write_int(val, &field)?;
+            let field = this.project_field(dest, idx)?;
+            this.write_int(val, &field)?;
         }
         interp_ok(())
     }
@@ -376,45 +353,17 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         values: &[(&str, i128)],
         dest: &impl Writeable<'tcx, Provenance>,
     ) -> InterpResult<'tcx> {
-        let ecx = self.eval_context_mut();
+        let this = self.eval_context_mut();
         for &(name, val) in values.iter() {
-            let field = ecx.project_field_named(dest, name)?;
-            ecx.write_int(val, &field)?;
+            let field = this.project_field_named(dest, name)?;
+            this.write_int(val, &field)?;
         }
         interp_ok(())
     }
 
-    /// Read `val` as an integer at the type given in its layout, then convert the result to `T`.
-    #[track_caller]
-    fn read_int<T: TryFrom<i128>>(
-        &self,
-        val: &impl Projectable<'tcx, Provenance>,
-    ) -> InterpResult<'tcx, T> {
-        let ecx = self.eval_context_ref();
-        let scalar = ecx.read_scalar(val)?;
-
-        let size = val.layout().size;
-        // Sanity-check that T is big enough, so we catch too-small Miri host types without having
-        // to actually pass in an extreme value. If the sizes are the same then the signendess
-        // must also match to ensure all values carry over.
-        let host_type_signed = T::try_from(-1).is_ok();
-        if size_of::<T>() < size.bytes_usize()
-            || (size_of::<T>() == size.bytes_usize()
-                && host_type_signed != val.layout().backend_repr.is_signed())
-        {
-            panic!(
-                "reading value of machine type {} which does not fit into the chosen host type",
-                val.layout().ty
-            );
-        }
-        let int = if val.layout().backend_repr.is_signed() {
-            scalar.to_int(size)?
-        } else {
-            // Can only fail for values beyond i128::MAX
-            i128::try_from(scalar.to_uint(size)?).unwrap()
-        };
-        // Based on the size check above, this cannot fail.
-        interp_ok(int.try_into().ok().unwrap())
+    /// Write a 0 of the appropriate size to `dest`.
+    fn write_null(&mut self, dest: &impl Writeable<'tcx, Provenance>) -> InterpResult<'tcx> {
+        self.write_int(0, dest)
     }
 
     /// Test if this pointer equals 0.
@@ -432,20 +381,20 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         if len == 0 {
             return interp_ok(());
         }
-        let ecx = self.eval_context_mut();
+        let this = self.eval_context_mut();
 
         let mut data = vec![0; usize::try_from(len).unwrap()];
 
-        if ecx.machine.communicate() {
+        if this.machine.communicate() {
             // Fill the buffer using the host's rng.
             getrandom::fill(&mut data)
                 .map_err(|err| err_unsup_format!("host getrandom failed: {}", err))?;
         } else {
-            let rng = ecx.machine.rng.get_mut();
+            let rng = this.machine.rng.get_mut();
             rng.fill_bytes(&mut data);
         }
 
-        ecx.write_bytes_ptr(ptr, data.iter().copied())
+        this.write_bytes_ptr(ptr, data.iter().copied())
     }
 
     /// Call a function: Push the stack frame and pass the arguments.
@@ -461,36 +410,32 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         dest: Option<&MPlaceTy<'tcx>>,
         cont: ReturnContinuation,
     ) -> InterpResult<'tcx> {
-        let ecx = self.eval_context_mut();
+        let this = self.eval_context_mut();
 
         // Get MIR.
-        let mir = ecx.load_mir(f.def, None)?;
+        let mir = this.load_mir(f.def, None)?;
         let dest = match dest {
             Some(dest) => dest.clone(),
-            None => MPlaceTy::fake_alloc_zst(ecx.machine.layouts.unit),
+            None => MPlaceTy::fake_alloc_zst(this.machine.layouts.unit),
         };
 
-        let with_caller_location = f.def.requires_caller_location(*ecx.tcx);
-
         // Construct a function pointer type representing the caller perspective.
-        let sig = ecx.tcx.mk_fn_sig(
-            args.iter()
-                .map(|a| a.layout.ty)
-                .chain(with_caller_location.then(|| ecx.tcx.caller_location_ty())),
+        let sig = this.tcx.mk_fn_sig(
+            args.iter().map(|a| a.layout.ty),
             dest.layout.ty,
             // FIXME(splat): Do we need to set splatted here?
             // (Currently this also ignores c_variadic)
             FnSigKind::default().set_abi(caller_abi).set_safety(rustc_hir::Safety::Safe),
         );
-        let caller_fn_abi = ecx.fn_abi_of_fn_ptr(ty::Binder::dummy(sig), ty::List::empty())?;
+        let caller_fn_abi = this.fn_abi_of_fn_ptr(ty::Binder::dummy(sig), ty::List::empty())?;
 
         // This will also show proper errors if there is any ABI mismatch.
-        ecx.init_stack_frame(
+        this.init_stack_frame(
             f,
             mir,
             caller_fn_abi,
             &args.iter().map(|a| FnArg::Copy(a.clone().into())).collect::<Vec<_>>(),
-            with_caller_location,
+            /*with_caller_location*/ false,
             &dest.into(),
             cont,
         )
@@ -505,11 +450,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         dest: Option<&MPlaceTy<'tcx>>,
         span: Span,
     ) -> InterpResult<'tcx> {
-        let ecx = self.eval_context_mut();
-        assert!(ecx.active_thread_stack().is_empty());
-        assert!(ecx.active_thread_ref().origin_span.is_dummy());
-        ecx.active_thread_mut().origin_span = span;
-        ecx.call_function(f, caller_abi, args, dest, ReturnContinuation::Stop { cleanup: true })
+        let this = self.eval_context_mut();
+        assert!(this.active_thread_stack().is_empty());
+        assert!(this.active_thread_ref().origin_span.is_dummy());
+        this.active_thread_mut().origin_span = span;
+        this.call_function(f, caller_abi, args, dest, ReturnContinuation::Stop { cleanup: true })
     }
 
     /// Visits the memory covered by `place`, sensitive to freezing: the 2nd parameter
@@ -521,11 +466,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         size: Size,
         mut action: impl FnMut(AllocRange, bool) -> InterpResult<'tcx>,
     ) -> InterpResult<'tcx> {
-        let ecx = self.eval_context_ref();
+        let this = self.eval_context_ref();
         trace!("visit_frozen(place={:?}, size={:?})", *place, size);
         debug_assert_eq!(
             size,
-            ecx.size_and_align_of_val(place)?
+            this.size_and_align_of_val(place)?
                 .map(|(size, _)| size)
                 .unwrap_or_else(|| place.layout.size)
         );
@@ -561,11 +506,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // Run a visitor
         {
             let mut visitor = UnsafeCellVisitor {
-                ecx,
+                ecx: this,
                 unsafe_cell_action: |place| {
                     trace!("unsafe_cell_action on {:?}", place.ptr());
                     // We need a size to go on.
-                    let unsafe_cell_size = ecx
+                    let unsafe_cell_size = this
                         .size_and_align_of_val(place)?
                         .map(|(size, _)| size)
                         // for extern types, just cover what we can
@@ -582,7 +527,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         }
         // The part between the end_ptr and the end of the place is also frozen.
         // So pretend there is a 0-sized `UnsafeCell` at the end.
-        unsafe_cell_action(&place.ptr().wrapping_offset(size, ecx), Size::ZERO)?;
+        unsafe_cell_action(&place.ptr().wrapping_offset(size, this), Size::ZERO)?;
         // Done!
         return interp_ok(());
 
@@ -674,7 +619,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     /// Helper function used inside the shims of foreign functions which reject the op
     /// when isolation is enabled. It is used to print a warning/backtrace about the rejection.
     fn reject_in_isolation(&self, op_name: &str, reject_with: RejectOpWith) -> InterpResult<'tcx> {
-        let ecx = self.eval_context_ref();
+        let this = self.eval_context_ref();
         match reject_with {
             RejectOpWith::Abort => isolation_abort_error(op_name),
             RejectOpWith::WarningWithoutBacktrace => {
@@ -685,7 +630,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 if !emitted_warnings.contains(op_name) {
                     // First time we are seeing this.
                     emitted_warnings.insert(op_name.to_owned());
-                    ecx.tcx
+                    this.tcx
                         .dcx()
                         .warn(format!("{op_name} was made to return an error due to isolation"));
                 }
@@ -693,7 +638,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 interp_ok(())
             }
             RejectOpWith::Warning => {
-                ecx.emit_diagnostic(NonHaltingDiagnostic::RejectedIsolatedOp(op_name.to_string()));
+                this.emit_diagnostic(NonHaltingDiagnostic::RejectedIsolatedOp(op_name.to_string()));
                 interp_ok(())
             }
             RejectOpWith::NoWarning => interp_ok(()), // no warning
@@ -708,14 +653,6 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             self.eval_context_ref().tcx.sess.target.os,
             target_os,
             "`{name}` is only available on the `{target_os}` target OS",
-        )
-    }
-
-    fn assert_target_os_is_linux_like(&self, name: &str) {
-        assert_matches!(
-            self.eval_context_ref().tcx.sess.target.os,
-            Os::Linux | Os::Android,
-            "`{name}` is only available on Linux-like targets",
         )
     }
 
@@ -741,16 +678,70 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         self.eval_context_ref().tcx.sess.target.families.iter().any(|f| f == "unix")
     }
 
+    /// Dereference a pointer operand to a place using `layout` instead of the pointer's declared type
+    fn deref_pointer_as(
+        &self,
+        op: &impl Projectable<'tcx, Provenance>,
+        layout: TyAndLayout<'tcx>,
+    ) -> InterpResult<'tcx, MPlaceTy<'tcx>> {
+        let this = self.eval_context_ref();
+        let ptr = this.read_pointer(op)?;
+        interp_ok(this.ptr_to_mplace(ptr, layout))
+    }
+
+    /// Calculates the MPlaceTy given the offset and layout of an access on an operand
+    fn deref_pointer_and_offset(
+        &self,
+        op: &impl Projectable<'tcx, Provenance>,
+        offset: u64,
+        base_layout: TyAndLayout<'tcx>,
+        value_layout: TyAndLayout<'tcx>,
+    ) -> InterpResult<'tcx, MPlaceTy<'tcx>> {
+        let this = self.eval_context_ref();
+        let op_place = this.deref_pointer_as(op, base_layout)?;
+        let offset = Size::from_bytes(offset);
+
+        // Ensure that the access is within bounds.
+        assert!(base_layout.size >= offset + value_layout.size);
+        let value_place = op_place.offset(offset, value_layout, this)?;
+        interp_ok(value_place)
+    }
+
+    fn deref_pointer_and_read(
+        &self,
+        op: &impl Projectable<'tcx, Provenance>,
+        offset: u64,
+        base_layout: TyAndLayout<'tcx>,
+        value_layout: TyAndLayout<'tcx>,
+    ) -> InterpResult<'tcx, Scalar> {
+        let this = self.eval_context_ref();
+        let value_place = this.deref_pointer_and_offset(op, offset, base_layout, value_layout)?;
+        this.read_scalar(&value_place)
+    }
+
+    fn deref_pointer_and_write(
+        &mut self,
+        op: &impl Projectable<'tcx, Provenance>,
+        offset: u64,
+        value: impl Into<Scalar>,
+        base_layout: TyAndLayout<'tcx>,
+        value_layout: TyAndLayout<'tcx>,
+    ) -> InterpResult<'tcx, ()> {
+        let this = self.eval_context_mut();
+        let value_place = this.deref_pointer_and_offset(op, offset, base_layout, value_layout)?;
+        this.write_scalar(value, &value_place)
+    }
+
     /// Read bytes from a byte slice.
     fn read_byte_slice<'a>(&'a self, slice: &ImmTy<'tcx>) -> InterpResult<'tcx, &'a [u8]>
     where
         'tcx: 'a,
     {
-        let ecx = self.eval_context_ref();
+        let this = self.eval_context_ref();
         let (ptr, len) = slice.to_scalar_pair();
-        let ptr = ptr.to_pointer(ecx);
-        let len = len.to_target_usize(ecx)?;
-        let bytes = ecx.read_bytes_ptr_strip_provenance(ptr, Size::from_bytes(len))?;
+        let ptr = ptr.to_pointer(this);
+        let len = len.to_target_usize(this)?;
+        let bytes = this.read_bytes_ptr_strip_provenance(ptr, Size::from_bytes(len))?;
         interp_ok(bytes)
     }
 
@@ -759,7 +750,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     where
         'tcx: 'a,
     {
-        let ecx = self.eval_context_ref();
+        let this = self.eval_context_ref();
         let size1 = Size::from_bytes(1);
 
         // Step 1: determine the length.
@@ -767,8 +758,8 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         loop {
             // FIXME: We are re-getting the allocation each time around the loop.
             // Would be nice if we could somehow "extend" an existing AllocRange.
-            let place = ecx.ptr_to_mplace(ptr.wrapping_offset(len, ecx), ecx.machine.layouts.u8);
-            let byte = ecx.read_scalar(&place)?.to_u8()?;
+            let alloc = this.get_ptr_alloc(ptr.wrapping_offset(len, this), size1)?.unwrap(); // not a ZST, so we will get a result
+            let byte = alloc.read_integer(alloc_range(Size::ZERO, size1))?.to_u8()?;
             if byte == 0 {
                 break;
             } else {
@@ -777,7 +768,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         }
 
         // Step 2: get the bytes.
-        ecx.read_bytes_ptr_strip_provenance(ptr, len)
+        this.read_bytes_ptr_strip_provenance(ptr, len)
     }
 
     /// Helper function to write a sequence of bytes with an added null-terminator, which is what
@@ -805,30 +796,33 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
     /// Helper function to read a sequence of unsigned integers of the given size and alignment
     /// until the first null terminator.
-    fn read_c_str_with_char_type<T>(
+    fn read_c_str_with_char_size<T>(
         &self,
         mut ptr: Pointer,
-        char_type: TyAndLayout<'tcx>,
+        size: Size,
+        align: Align,
     ) -> InterpResult<'tcx, Vec<T>>
     where
-        T: TryFrom<i128> + From<u8> + PartialEq,
+        T: TryFrom<u128>,
+        <T as TryFrom<u128>>::Error: std::fmt::Debug,
     {
-        let ecx = self.eval_context_ref();
+        assert_ne!(size, Size::ZERO);
 
-        ecx.check_ptr_align(ptr, char_type.align)?;
+        let this = self.eval_context_ref();
+
+        this.check_ptr_align(ptr, align)?;
 
         let mut wchars = Vec::new();
         loop {
             // FIXME: We are re-getting the allocation each time around the loop.
             // Would be nice if we could somehow "extend" an existing AllocRange.
-            let place = ecx.ptr_to_mplace(ptr, char_type);
-            let wchar = ecx.read_int::<T>(&place)?;
-            if wchar == 0u8.into() {
+            let alloc = this.get_ptr_alloc(ptr, size)?.unwrap(); // not a ZST, so we will get a result
+            let wchar_int = alloc.read_integer(alloc_range(Size::ZERO, size))?.to_bits(size)?;
+            if wchar_int == 0 {
                 break;
             } else {
-                wchars.push(wchar);
-                // Maintains alignment because `size` is a multiple of `align`.
-                ptr = ptr.wrapping_offset(char_type.size, ecx);
+                wchars.push(wchar_int.try_into().unwrap());
+                ptr = ptr.wrapping_offset(size, this);
             }
         }
 
@@ -837,8 +831,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
     /// Read a sequence of u16 until the first null terminator.
     fn read_wide_str(&self, ptr: Pointer) -> InterpResult<'tcx, Vec<u16>> {
-        let ecx = self.eval_context_ref();
-        ecx.read_c_str_with_char_type(ptr, ecx.machine.layouts.u16)
+        self.read_c_str_with_char_size(ptr, Size::from_bytes(2), Align::from_bytes(2).unwrap())
     }
 
     /// Helper function to write a sequence of u16 with an added 0x0000-terminator, which is what
@@ -863,9 +856,9 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
         // Store the UTF-16 string.
         let size2 = Size::from_bytes(2);
-        let ecx = self.eval_context_mut();
-        ecx.check_ptr_align(ptr, Align::from_bytes(2).unwrap())?;
-        let mut alloc = ecx.get_ptr_alloc_mut(ptr, size2 * string_length)?.unwrap(); // not a ZST, so we will get a result
+        let this = self.eval_context_mut();
+        this.check_ptr_align(ptr, Align::from_bytes(2).unwrap())?;
+        let mut alloc = this.get_ptr_alloc_mut(ptr, size2 * string_length)?.unwrap(); // not a ZST, so we will get a result
         for (offset, wchar) in wide_str.iter().copied().chain(iter::once(0x0000)).enumerate() {
             let offset = u64::try_from(offset).unwrap();
             alloc.write_scalar(alloc_range(size2 * offset, size2), Scalar::from_u16(wchar))?;
@@ -876,22 +869,19 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     /// Read a sequence of wchar_t until the first null terminator.
     /// Always returns a `Vec<u32>` no matter the size of `wchar_t`.
     fn read_wchar_t_str(&self, ptr: Pointer) -> InterpResult<'tcx, Vec<u32>> {
-        let ecx = self.eval_context_ref();
-        let wchar_t = if ecx.tcx.sess.target.os == Os::Windows {
+        let this = self.eval_context_ref();
+        let wchar_t = if this.tcx.sess.target.os == Os::Windows {
             // We don't have libc on Windows so we have to hard-code the type ourselves.
-            ecx.machine.layouts.u16
+            this.machine.layouts.u16
         } else {
-            // We always read as unsigned no matter the actual signedness.
-            let real_type = ecx.libc_ty_layout("wchar_t");
-            assert_eq!(real_type.size.bytes(), 4);
-            ecx.machine.layouts.u32
+            this.libc_ty_layout("wchar_t")
         };
-        self.read_c_str_with_char_type(ptr, wchar_t)
+        self.read_c_str_with_char_size(ptr, wchar_t.size, wchar_t.align.abi)
     }
 
     fn frame_in_std(&self) -> bool {
-        let ecx = self.eval_context_ref();
-        let frame = ecx.frame();
+        let this = self.eval_context_ref();
+        let frame = this.frame();
         // Make an attempt to get at the instance of the function this is inlined from.
         let instance: Option<_> = try {
             let scope = frame.current_source_info()?.scope;
@@ -905,35 +895,35 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // the same crate as `start_fn`, but that would not work for running std tests in Miri, so
         // we'd need some more hacks anyway. So we just check the name of the crate. If someone
         // calls their crate `std` then we'll just let them keep the pieces.
-        let frame_crate = ecx.tcx.def_path(instance.def_id()).krate;
-        let crate_name = ecx.tcx.crate_name(frame_crate);
+        let frame_crate = this.tcx.def_path(instance.def_id()).krate;
+        let crate_name = this.tcx.crate_name(frame_crate);
         let crate_name = crate_name.as_str();
         crate_name == "std"
     }
 
     /// Mark a machine allocation that was just created as immutable.
     fn mark_immutable(&mut self, mplace: &MPlaceTy<'tcx>) {
-        let ecx = self.eval_context_mut();
+        let this = self.eval_context_mut();
         // This got just allocated, so there definitely is a pointer here.
         let provenance = mplace.ptr().into_pointer_or_addr().unwrap().provenance;
-        ecx.alloc_mark_immutable(provenance.get_alloc_id().unwrap()).unwrap();
+        this.alloc_mark_immutable(provenance.get_alloc_id().unwrap()).unwrap();
     }
 
     /// Returns an integer type that is twice wide as `ty`
     fn get_twice_wide_int_ty(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
-        let ecx = self.eval_context_ref();
+        let this = self.eval_context_ref();
         match ty.kind() {
             // Unsigned
-            ty::Uint(UintTy::U8) => ecx.tcx.types.u16,
-            ty::Uint(UintTy::U16) => ecx.tcx.types.u32,
-            ty::Uint(UintTy::U32) => ecx.tcx.types.u64,
-            ty::Uint(UintTy::U64) => ecx.tcx.types.u128,
+            ty::Uint(UintTy::U8) => this.tcx.types.u16,
+            ty::Uint(UintTy::U16) => this.tcx.types.u32,
+            ty::Uint(UintTy::U32) => this.tcx.types.u64,
+            ty::Uint(UintTy::U64) => this.tcx.types.u128,
             // Signed
-            ty::Int(IntTy::I8) => ecx.tcx.types.i16,
-            ty::Int(IntTy::I16) => ecx.tcx.types.i32,
-            ty::Int(IntTy::I32) => ecx.tcx.types.i64,
-            ty::Int(IntTy::I64) => ecx.tcx.types.i128,
-            _ => span_bug!(ecx.cur_span(), "unexpected type: {ty:?}"),
+            ty::Int(IntTy::I8) => this.tcx.types.i16,
+            ty::Int(IntTy::I16) => this.tcx.types.i32,
+            ty::Int(IntTy::I32) => this.tcx.types.i64,
+            ty::Int(IntTy::I64) => this.tcx.types.i128,
+            _ => span_bug!(this.cur_span(), "unexpected type: {ty:?}"),
         }
     }
 
@@ -946,8 +936,8 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         intrinsic: Symbol,
         target_feature: &str,
     ) -> InterpResult<'tcx, ()> {
-        let ecx = self.eval_context_ref();
-        if !ecx.tcx.sess.rust_target_features.contains(&Symbol::intern(target_feature)) {
+        let this = self.eval_context_ref();
+        if !this.tcx.sess.internal_target_features.contains(&Symbol::intern(target_feature)) {
             throw_ub_format!(
                 "attempted to call intrinsic `{intrinsic}` that requires missing target feature {target_feature}"
             );
@@ -958,11 +948,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     /// Lookup an array of immediates from any linker sections matching the provided predicate,
     /// with the spans of where they were found.
     fn lookup_link_section(
-        &self,
+        &mut self,
         include_name: impl Fn(&str) -> bool,
     ) -> InterpResult<'tcx, Vec<(ImmTy<'tcx>, Span)>> {
-        let ecx = self.eval_context_ref();
-        let tcx = ecx.tcx.tcx;
+        let this = self.eval_context_mut();
+        let tcx = this.tcx.tcx;
 
         let mut array = vec![];
 
@@ -979,19 +969,19 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             if include_name(link_section.as_str()) {
                 let instance = ty::Instance::mono(tcx, def_id);
                 let span = tcx.def_span(def_id);
-                let const_val = ecx.eval_global(instance).unwrap_or_else(|err| {
+                let const_val = this.eval_global(instance).unwrap_or_else(|err| {
                     panic!(
                         "failed to evaluate static in required link_section: {def_id:?}\n{err:?}"
                     )
                 });
                 match const_val.layout.ty.kind() {
                     ty::FnPtr(..) => {
-                        array.push((ecx.read_immediate(&const_val)?, span));
+                        array.push((this.read_immediate(&const_val)?, span));
                     }
                     ty::Array(elem_ty, _) if matches!(elem_ty.kind(), ty::FnPtr(..)) => {
-                        let mut elems = ecx.project_array_fields(&const_val)?;
-                        while let Some((_idx, elem)) = elems.next(ecx)? {
-                            array.push((ecx.read_immediate(&elem)?, span));
+                        let mut elems = this.project_array_fields(&const_val)?;
+                        while let Some((_idx, elem)) = elems.next(this)? {
+                            array.push((this.read_immediate(&elem)?, span));
                         }
                     }
                     _ =>
@@ -1010,9 +1000,9 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     where
         'tcx: 'a,
     {
-        let ecx = self.eval_context_mut();
-        let tcx = *ecx.tcx;
-        ecx.machine
+        let this = self.eval_context_mut();
+        let tcx = *this.tcx;
+        this.machine
             .mangle_internal_symbol_cache
             .entry(name)
             .or_insert_with(|| mangle_internal_symbol(tcx, name))
@@ -1095,7 +1085,7 @@ pub(crate) fn windows_check_buffer_size((success, len): (bool, u64)) -> u32 {
 
 /// Check whether the local crate has the `#![no_core]` attribute.
 pub fn is_no_core(tcx: TyCtxt<'_>) -> bool {
-    rustc_attr_ir::find_attr!(tcx, crate, NoCore)
+    rustc_hir::find_attr!(tcx, crate, NoCore)
 }
 
 /// We don't support 16-bit systems, so let's have ergonomic conversion from `u32` to `usize`.
@@ -1131,22 +1121,4 @@ macro_rules! enter_trace_span {
     ($($tt:tt)*) => {
         rustc_const_eval::enter_trace_span!($crate::MiriMachine<'static>, $($tt)*)
     };
-}
-
-pub trait OptionExt<T> {
-    fn try_map<'tcx, U>(
-        self,
-        f: impl FnOnce(T) -> InterpResult<'tcx, U>,
-    ) -> InterpResult<'tcx, Option<U>>;
-}
-impl<T> OptionExt<T> for Option<T> {
-    fn try_map<'tcx, U>(
-        self,
-        f: impl FnOnce(T) -> InterpResult<'tcx, U>,
-    ) -> InterpResult<'tcx, Option<U>> {
-        match self {
-            None => interp_ok(None),
-            Some(x) => interp_ok(Some(f(x)?)),
-        }
-    }
 }

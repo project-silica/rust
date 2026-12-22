@@ -2,8 +2,7 @@ use rustc_ast as ast;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_data_structures::unord::UnordMap;
 use rustc_lint_defs::{declare_lint, declare_lint_pass};
-use rustc_span::{OrdSpan, Symbol};
-use rustc_unicode::unicode_security;
+use rustc_span::Symbol;
 use unicode_security::general_security_profile::IdentifierType;
 
 use crate::diagnostics::{
@@ -38,7 +37,7 @@ declare_lint! {
     pub NON_ASCII_IDENTS,
     Allow,
     "detects non-ASCII identifiers",
-    crate_level_only,
+    crate_level_only
 }
 
 declare_lint! {
@@ -72,7 +71,7 @@ declare_lint! {
     pub UNCOMMON_CODEPOINTS,
     Warn,
     "detects uncommon Unicode codepoints in identifiers",
-    crate_level_only,
+    crate_level_only
 }
 
 declare_lint! {
@@ -111,7 +110,7 @@ declare_lint! {
     pub CONFUSABLE_IDENTS,
     Warn,
     "detects visually confusable pairs between identifiers",
-    crate_level_only,
+    crate_level_only
 }
 
 declare_lint! {
@@ -147,7 +146,7 @@ declare_lint! {
     pub MIXED_SCRIPT_CONFUSABLES,
     Warn,
     "detects Unicode scripts whose mixed script confusables codepoints are solely used",
-    crate_level_only,
+    crate_level_only
 }
 
 declare_lint_pass!(NonAsciiIdents => [NON_ASCII_IDENTS, UNCOMMON_CODEPOINTS, CONFUSABLE_IDENTS, MIXED_SCRIPT_CONFUSABLES]);
@@ -181,7 +180,7 @@ impl EarlyLintPass for NonAsciiIdents {
         // We will soon sort, so the initial order does not matter.
         #[allow(rustc::potential_query_instability)]
         let mut symbols: Vec<_> = symbols.iter().collect();
-        symbols.sort_by_key(|k| k.1.lo_hi());
+        symbols.sort_by_key(|k| k.1);
         for &(ref symbol, &sp) in symbols.iter() {
             let symbol_str = symbol.as_str();
             if symbol_str.is_ascii() {
@@ -343,7 +342,7 @@ impl EarlyLintPass for NonAsciiIdents {
                     .collect::<Vec<_>>();
 
                 // we're sorting the output here.
-                let mut lint_reports: BTreeMap<(OrdSpan, Vec<char>), AugmentedScriptSet> =
+                let mut lint_reports: BTreeMap<(Span, Vec<char>), AugmentedScriptSet> =
                     BTreeMap::new();
 
                 // The end result is put in `lint_reports` which is sorted.
@@ -369,7 +368,7 @@ impl EarlyLintPass for NonAsciiIdents {
                     // We sort primitive chars here and can use unstable sort
                     ch_list.sort_unstable();
                     ch_list.dedup();
-                    lint_reports.insert((OrdSpan(sp), ch_list), augment_script_set);
+                    lint_reports.insert((sp, ch_list), augment_script_set);
                 }
 
                 for ((sp, ch_list), script_set) in lint_reports {
@@ -383,7 +382,7 @@ impl EarlyLintPass for NonAsciiIdents {
                     }
                     cx.emit_span_lint(
                         MIXED_SCRIPT_CONFUSABLES,
-                        sp.0,
+                        sp,
                         MixedScriptConfusables { set: script_set.to_string(), includes },
                     );
                 }

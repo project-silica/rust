@@ -1,6 +1,5 @@
 use crate::spec::{
-    Arch, Cc, LinkerFlavor, Lld, PanicStrategy, StackProbeType, StdCrate, StdSupport, Target,
-    TargetMetadata, base,
+    Arch, Cc, LinkerFlavor, Lld, PanicStrategy, StackProbeType, Target, TargetMetadata, base,
 };
 
 pub(crate) fn target() -> Target {
@@ -20,7 +19,6 @@ pub(crate) fn target() -> Target {
             tier: Some(3),
             host_tools: None,
             std: Some(false),
-            standard_library_support: StdSupport::from_crate(StdCrate::Core),
         },
         pointer_width: 64,
         data_layout:

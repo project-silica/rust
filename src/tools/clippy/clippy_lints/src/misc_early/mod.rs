@@ -277,15 +277,21 @@ declare_clippy_lint! {
     ///
     /// In Rust:
     /// ```no_run
-    /// let a = 0123;
-    /// println!("{}", a);
+    /// fn main() {
+    ///     let a = 0123;
+    ///     println!("{}", a);
+    /// }
     /// ```
     ///
     /// prints `123`, while in C:
     ///
     /// ```c
-    /// int a = 0123;
-    /// printf("%d\n", a);
+    /// #include <stdio.h>
+    ///
+    /// int main() {
+    ///     int a = 0123;
+    ///     printf("%d\n", a);
+    /// }
     /// ```
     ///
     /// prints `83` (as `83 == 0o123` while `123 == 0o173`).

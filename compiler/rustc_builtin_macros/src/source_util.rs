@@ -66,12 +66,12 @@ pub(crate) fn expand_file(
     check_zero_tts(cx, sp, tts, "file!");
 
     let topmost = cx.expansion_cause().unwrap_or(sp);
-    let file = cx.source_map().lookup_source_file(topmost.lo());
+    let loc = cx.source_map().lookup_char_pos(topmost.lo());
 
     use rustc_span::RemapPathScopeComponents;
     ExpandResult::Ready(MacEager::expr(cx.expr_str(
         topmost,
-        Symbol::intern(&file.name.display(RemapPathScopeComponents::MACRO).to_string_lossy()),
+        Symbol::intern(&loc.file.name.display(RemapPathScopeComponents::MACRO).to_string_lossy()),
     )))
 }
 
@@ -147,7 +147,7 @@ pub(crate) fn expand_include<'cx>(
                 StripTokens::Nothing,
                 Some(self.span),
             ));
-            let expr = parse_expr(&mut p, self.span).ok()?;
+            let expr = parse_expr(&mut p).ok()?;
             if p.token != token::Eof {
                 p.psess.buffer_lint(
                     INCOMPLETE_INCLUDE,
@@ -169,8 +169,7 @@ pub(crate) fn expand_include<'cx>(
             let mut ret = SmallVec::new();
             loop {
                 match p.parse_item(ForceCollect::No, AllowConstBlockItems::Yes) {
-                    Err(mut err) => {
-                        err.span_note(self.span, "in this include macro");
+                    Err(err) => {
                         err.emit();
                         break;
                     }
@@ -180,7 +179,6 @@ pub(crate) fn expand_include<'cx>(
                             p.dcx().emit_err(diagnostics::ExpectedItem {
                                 span: p.token.span,
                                 token: &pprust::token_to_string(&p.token),
-                                include: self.span,
                             });
                         }
 

@@ -23,6 +23,10 @@ pub(crate) struct IncompleteInclude;
 pub(crate) struct UnnameableTestItems;
 
 #[derive(Diagnostic)]
+#[diag("duplicated attribute")]
+pub(crate) struct DuplicateMacroAttribute;
+
+#[derive(Diagnostic)]
 #[diag("macro requires a cfg-pattern as an argument")]
 pub(crate) struct RequiresCfgPattern {
     #[primary_span]
@@ -174,12 +178,6 @@ mod autodiff {
         pub(crate) span: Span,
     }
     #[derive(Diagnostic)]
-    #[diag("expected an identifier for the generated function name")]
-    pub(crate) struct AutoDiffInvalidName {
-        #[primary_span]
-        pub(crate) span: Span,
-    }
-    #[derive(Diagnostic)]
     #[diag("did not recognize Activity: `{$act}`")]
     pub(crate) struct AutoDiffUnknownActivity {
         #[primary_span]
@@ -233,13 +231,6 @@ mod autodiff {
         #[primary_span]
         pub(crate) span: Span,
     }
-}
-
-#[derive(Diagnostic)]
-#[diag("offload_kernel must be applied to function")]
-pub(crate) struct OffloadKernelInvalidApplication {
-    #[primary_span]
-    pub(crate) span: Span,
 }
 
 #[derive(Diagnostic)]
@@ -438,14 +429,11 @@ pub(crate) struct MultipleDefaultsSugg {
 
 #[derive(Diagnostic)]
 #[diag("the `#[default]` attribute may only be used on unit enum variants{$post}")]
+#[help("consider a manual implementation of `Default`")]
 pub(crate) struct NonUnitDefault {
     #[primary_span]
-    pub(crate) default_span: Span,
-    #[context]
     pub(crate) span: Span,
     pub(crate) post: &'static str,
-    #[help("consider a manual implementation of `Default`")]
-    pub(crate) is_item: Option<()>,
 }
 
 #[derive(Diagnostic)]
@@ -453,8 +441,6 @@ pub(crate) struct NonUnitDefault {
 #[help("consider a manual implementation of `Default`")]
 pub(crate) struct NonExhaustiveDefault {
     #[primary_span]
-    pub(crate) default_span: Span,
-    #[context]
     pub(crate) span: Span,
     #[label("declared `#[non_exhaustive]` here")]
     pub(crate) non_exhaustive: Span,
@@ -1062,8 +1048,6 @@ pub(crate) struct ExpectedItem<'a> {
     #[primary_span]
     pub span: Span,
     pub token: &'a str,
-    #[note("in this include macro")]
-    pub include: Span,
 }
 
 #[derive(Diagnostic)]

@@ -17,11 +17,8 @@
 ))]
 #[inline(always)]
 #[unstable(feature = "stdarch_arm_hints", issue = "117218")]
-pub fn __wfi() {
-    // SAFETY: The right HINT_WFI constant is passed to the llvm intrinsic。
-    unsafe {
-        hint(HINT_WFI);
-    }
+pub unsafe fn __wfi() {
+    hint(HINT_WFI);
 }
 
 /// Generates a WFE (wait for event) hint instruction, or nothing.
@@ -39,11 +36,8 @@ pub fn __wfi() {
 ))]
 #[inline(always)]
 #[unstable(feature = "stdarch_arm_hints", issue = "117218")]
-pub fn __wfe() {
-    // SAFETY: The right HINT_WFE constant is passed to the llvm intrinsic。
-    unsafe {
-        hint(HINT_WFE);
-    }
+pub unsafe fn __wfe() {
+    hint(HINT_WFE);
 }
 
 /// Generates a SEV (send a global event) hint instruction.
@@ -60,11 +54,8 @@ pub fn __wfe() {
 ))]
 #[inline(always)]
 #[unstable(feature = "stdarch_arm_hints", issue = "117218")]
-pub fn __sev() {
-    // SAFETY: The right HINT_SEV constant is passed to the llvm intrinsic。
-    unsafe {
-        hint(HINT_SEV);
-    }
+pub unsafe fn __sev() {
+    hint(HINT_SEV);
 }
 
 /// Generates a send a local event hint instruction.
@@ -81,11 +72,8 @@ pub fn __sev() {
 ))]
 #[inline(always)]
 #[unstable(feature = "stdarch_arm_hints", issue = "117218")]
-pub fn __sevl() {
-    // SAFETY: The right HINT_SEVL constant is passed to the llvm intrinsic。
-    unsafe {
-        hint(HINT_SEVL);
-    }
+pub unsafe fn __sevl() {
+    hint(HINT_SEVL);
 }
 
 /// Generates a YIELD hint instruction.
@@ -106,11 +94,8 @@ pub fn __sevl() {
 ))]
 #[inline(always)]
 #[unstable(feature = "stdarch_arm_hints", issue = "117218")]
-pub fn __yield() {
-    // SAFETY: The right HINT_YIELD constant is passed to the llvm intrinsic。
-    unsafe {
-        hint(HINT_YIELD);
-    }
+pub unsafe fn __yield() {
+    hint(HINT_YIELD);
 }
 
 /// Generates an unspecified no-op instruction.
@@ -121,11 +106,8 @@ pub fn __yield() {
 /// will increase execution time.
 #[inline(always)]
 #[unstable(feature = "stdarch_arm_hints", issue = "117218")]
-pub fn __nop() {
-    // SAFETY: `nop` performs no operation.
-    unsafe {
-        crate::arch::asm!("nop", options(nomem, nostack, preserves_flags));
-    }
+pub unsafe fn __nop() {
+    crate::arch::asm!("nop", options(nomem, nostack, preserves_flags));
 }
 
 unsafe extern "llvm-intrinsic" {

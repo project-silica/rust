@@ -14,28 +14,28 @@ Current focus:
 
 ## Setup
 
-From `miri/`, install the pinned toolchain:
+From `miri/`, install the pinned toolchain and the local `cargo-miri`
+command:
 
 ```sh
 ./miri toolchain
+./miri install
 ```
 
-This is sufficient for running the [tests](#test) with `./miri test-priroda`,
-which builds the driver and prepares the sysroot itself. To run Priroda
-manually, install it together with Miri and prepare the local Miri sysroot:
+Then build the Miri sysroot and export it for Priroda:
 
 ```sh
-./miri install --features priroda
+cargo +miri miri setup
 export MIRI_SYSROOT="$(cargo +miri miri setup --print-sysroot)"
 ```
 
 ## Run
 
-Priroda currently reads `MIRI_SYSROOT` directly. After setup, run the installed
-binary from the miri toolchain:
+Priroda currently reads `MIRI_SYSROOT` directly. After setup, run Priroda
+from `miri/priroda/`:
 
 ```sh
-rustup run miri priroda tests/pass/empty_main.rs
+cargo run -- ../tests/pass/empty_main.rs
 ```
 
 ## DAP Prototype
@@ -93,15 +93,14 @@ Before running the debugger configuration, make sure:
   it in your shell before launching VS Code, or replace the argument with the
   absolute sysroot path.
 - The `cargo` in `command` resolves to the `miri` toolchain's cargo, so the task
-  builds Priroda with `rustc_private`. When using the templates outside a Miri
-  checkout with its toolchain override, pass `+miri` as the first `cargo`
-  argument.
+  builds Priroda with `rustc_private`. That is automatic when the workspace is
+  `miri/priroda`; when using the templates from another project, pass `+miri` as
+  the first `cargo` argument.
 
-The task runs the Priroda binary target from the main Miri package:
+The task runs Priroda through `cargo run` against the Priroda crate:
 
 ```sh
-cargo run --manifest-path /path/to/miri/Cargo.toml \
-    --bin priroda --features priroda -- \
+cargo run --manifest-path /path/to/miri/priroda/Cargo.toml -- \
     --dap --port 4711 --sysroot "$MIRI_SYSROOT" /path/to/project/src/main.rs
 ```
 
@@ -134,16 +133,22 @@ skips unrecognized requests rather than failing, so those are ignored.
 
 ## Test
 
-Run Priroda's tests from the Miri repository root:
+Priroda's CLI tests also need `MIRI_SYSROOT`. Run them from `miri/priroda/`:
 
 ```sh
-./miri test-priroda
+cargo test
 ```
 
-To update the expected output files after an intentional output change, run:
+If the CLI tests fail due to mismatched output, you can update the expected output files by running the tests with the `--bless` flag:
 
 ```sh
-./miri test-priroda --bless
+cargo test -- --bless
+```
+
+or 
+
+```sh
+RUSTC_BLESS=1 cargo test
 ```
 
 ## Commands
@@ -156,7 +161,7 @@ To update the expected output files after an intentional output change, run:
 | `out`, `stepout` | Run until execution returns to a shallower user frame. |
 | `c`, `continue` | Continue until the program finishes or reaches a breakpoint. |
 | `b <path>:<line>`, `break <path>:<line>` | Add a source-location breakpoint. |
-| `l`, `locals` | List the MIR locals of the current frame, with source names and projections where debug info provides them. |
+| `l`, `locals` | List source-level locals in the current frame by name. |
 | `p <local>`, `print <local>` | Print one MIR local by numeric id. |
 | `f <alloc> <offset>`, `follow <alloc> <offset>` | Render allocation bytes from an offset, including the full allocation size. |
 | `q`, `quit` | Exit Priroda. |

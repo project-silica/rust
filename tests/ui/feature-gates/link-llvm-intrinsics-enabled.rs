@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 #![feature(link_llvm_intrinsics)]
 
-extern "llvm-intrinsic" {
+extern "C" {
     #[link_name = "llvm.sqrt.f32"]
     fn sqrt(x: f32) -> f32;
 }

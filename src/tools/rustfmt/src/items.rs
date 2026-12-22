@@ -528,21 +528,21 @@ impl<'a> FmtVisitor<'a> {
         self.push_rewrite(struct_parts.span, rewrite);
     }
 
-    fn format_enum(
+    pub(crate) fn visit_enum(
         &mut self,
         ident: symbol::Ident,
         vis: &ast::Visibility,
         enum_def: &ast::EnumDef,
         generics: &ast::Generics,
         span: Span,
-    ) -> Option<String> {
+    ) {
         let enum_header =
             format_header(&self.get_context(), "enum ", ident, vis, self.block_indent);
+        self.push_str(&enum_header);
 
         let enum_snippet = self.snippet(span);
         let brace_pos = enum_snippet.find_uncommented("{").unwrap();
         let body_start = span.lo() + BytePos(brace_pos as u32 + 1);
-
         let generics_str = format_generics(
             &self.get_context(),
             generics,
@@ -556,34 +556,19 @@ impl<'a> FmtVisitor<'a> {
             // make a span that starts right after `enum Foo`
             mk_sp(ident.span.hi(), body_start),
             last_line_width(&enum_header, self.get_context().config.tab_spaces()),
-        )?;
+        )
+        .unwrap();
+        self.push_str(&generics_str);
+
+        self.last_pos = body_start;
 
         match self.format_variant_list(enum_def, body_start, span.hi()) {
-            Some(ref s) if enum_def.variants.is_empty() => {
-                Some(format!("{enum_header}{generics_str}{s}"))
-            }
-            Some(rw) => {
-                let indent = self.block_indent.to_string(self.config);
+            Some(ref s) if enum_def.variants.is_empty() => self.push_str(s),
+            rw => {
+                self.push_rewrite(mk_sp(body_start, span.hi()), rw);
                 self.block_indent = self.block_indent.block_unindent(self.config);
-                Some(format!("{enum_header}{generics_str}\n{indent}{rw}"))
-            }
-            None => {
-                self.block_indent = self.block_indent.block_unindent(self.config);
-                None
             }
         }
-    }
-
-    pub(crate) fn visit_enum(
-        &mut self,
-        ident: symbol::Ident,
-        vis: &ast::Visibility,
-        enum_def: &ast::EnumDef,
-        generics: &ast::Generics,
-        span: Span,
-    ) {
-        let rewrite = self.format_enum(ident, vis, enum_def, generics, span);
-        self.push_rewrite(span, rewrite);
     }
 
     // Format the body of an enum definition
@@ -1794,10 +1779,6 @@ fn rewrite_ty<R: Rewrite>(
         result.push_str(&generics_str);
     }
 
-    // The bounds are written out here, so anything the `where` clause treats as a
-    // missing comment has to start after them, not after the generics.
-    let mut span_end_before_where = generics.span.hi();
-
     if let Some(bounds) = generic_bounds_opt {
         if !bounds.is_empty() {
             // 2 = `: `
@@ -1807,7 +1788,6 @@ fn rewrite_ty<R: Rewrite>(
                 .rewrite_result(context, shape)
                 .map(|s| format!(": {}", s))?;
             result.push_str(&type_bounds);
-            span_end_before_where = bounds.last().unwrap().span().hi();
         }
     }
 
@@ -1824,7 +1804,7 @@ fn rewrite_ty<R: Rewrite>(
         false,
         "=",
         None,
-        span_end_before_where,
+        generics.span.hi(),
         option,
     )?;
     result.push_str(&before_where_clause_str);
@@ -2725,33 +2705,27 @@ fn rewrite_fn_base(
         }
 
         // Comment between return type and the end of the decl.
+        let snippet_lo = fd.output.span().hi();
         if where_clause.predicates.is_empty() {
-            let snippet_lo = fd.output.span().hi();
             let snippet_hi = span.hi();
             let snippet = context.snippet(mk_sp(snippet_lo, snippet_hi));
-            let remove_empty_where = context.config.style_edition() >= StyleEdition::Edition2027
-                && where_clause.has_where_token
-                && !contains_comment(snippet);
-
-            if !remove_empty_where {
-                // Try to preserve the layout of the original snippet.
-                let original_starts_with_newline = snippet
-                    .find(|c| c != ' ')
-                    .map_or(false, |i| starts_with_newline(&snippet[i..]));
-                let original_ends_with_newline = snippet
-                    .rfind(|c| c != ' ')
-                    .map_or(false, |i| snippet[i..].ends_with('\n'));
-                let snippet = snippet.trim();
-                if !snippet.is_empty() {
-                    result.push(if original_starts_with_newline {
-                        '\n'
-                    } else {
-                        ' '
-                    });
-                    result.push_str(snippet);
-                    if original_ends_with_newline {
-                        force_new_line_for_brace = true;
-                    }
+            // Try to preserve the layout of the original snippet.
+            let original_starts_with_newline = snippet
+                .find(|c| c != ' ')
+                .map_or(false, |i| starts_with_newline(&snippet[i..]));
+            let original_ends_with_newline = snippet
+                .rfind(|c| c != ' ')
+                .map_or(false, |i| snippet[i..].ends_with('\n'));
+            let snippet = snippet.trim();
+            if !snippet.is_empty() {
+                result.push(if original_starts_with_newline {
+                    '\n'
+                } else {
+                    ' '
+                });
+                result.push_str(snippet);
+                if original_ends_with_newline {
+                    force_new_line_for_brace = true;
                 }
             }
         }
@@ -3132,13 +3106,8 @@ fn rewrite_where_keyword(
 
     let (span_before, span_after) =
         missing_span_before_after_where(span_end_before_where, predicates, where_span);
-    let (comment_before, comment_after) = rewrite_comments_before_after_where(
-        context,
-        span_before,
-        span_after,
-        block_shape,
-        clause_shape,
-    )?;
+    let (comment_before, comment_after) =
+        rewrite_comments_before_after_where(context, span_before, span_after, shape)?;
 
     let starting_newline = match where_clause_option.snuggle {
         WhereClauseSpace::Space if comment_before.is_empty() => Cow::from(" "),
@@ -3332,11 +3301,14 @@ fn rewrite_comments_before_after_where(
     context: &RewriteContext<'_>,
     span_before_where: Span,
     span_after_where: Span,
-    before_shape: Shape,
-    after_shape: Shape,
+    shape: Shape,
 ) -> Result<(String, String), RewriteError> {
-    let before_comment = rewrite_missing_comment(span_before_where, before_shape, context)?;
-    let after_comment = rewrite_missing_comment(span_after_where, after_shape, context)?;
+    let before_comment = rewrite_missing_comment(span_before_where, shape, context)?;
+    let after_comment = rewrite_missing_comment(
+        span_after_where,
+        shape.block_indent(context.config.tab_spaces()),
+        context,
+    )?;
     Ok((before_comment, after_comment))
 }
 

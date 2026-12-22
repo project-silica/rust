@@ -15,8 +15,6 @@ If the new feature is small, it may be fine to skip the RFC process. In that
 case, you can use `issue = "none"` in your initial implementation PR. The
 reviewer will ask you to open a tracking issue if they agree your feature can be
 added without an RFC.
-
-Please do not post LLM generated text in issues. LLM text must be clearly quoted, and the issue must stand on its own even if the quote is removed. You are welcome to post in your native language rather than English.
 -->
 
 Feature gate: `#![feature(...)]`
@@ -55,7 +53,8 @@ If the feature is changed later, please add those PRs here as well.
 
 - [ ] ACP: rust-lang/libs-team#...
 - [ ] Implementation: #...
-- [ ] Stabilization PR[^1]
+- [ ] Final comment period (FCP)[^1]
+- [ ] Stabilization PR
 
 <!--
 Once the feature has gone through a few release cycles and there are no

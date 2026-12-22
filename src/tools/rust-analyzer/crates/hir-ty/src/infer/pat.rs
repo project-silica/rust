@@ -868,7 +868,7 @@ impl<'db> InferenceContext<'db> {
             expected,
         );
         if !(ty.is_numeric() || ty.is_char() || ty.references_error()) {
-            self.push_diagnostic(InferenceDiagnostic::InvalidRangePatType { pat });
+            // FIXME: Emit an error.
             return self.types.types.error;
         }
         ty
@@ -1011,7 +1011,7 @@ impl<'db> InferenceContext<'db> {
             | ValueNs::ImplSelf(_)
             | ValueNs::LocalBinding(_)
             | ValueNs::StaticId(_) => {
-                self.push_diagnostic(InferenceDiagnostic::InvalidPatPathRes { pat, res });
+                // FIXME: Emit an error.
                 return Err(());
             }
             ValueNs::ConstId(_) | ValueNs::EnumVariantId(_) | ValueNs::StructId(_) => {} // OK
@@ -1120,7 +1120,7 @@ impl<'db> InferenceContext<'db> {
         let element_tys_iter = (0..max_len).map(|i| {
             self.table.next_ty_var(elements.get(i).copied().map(Span::PatId).unwrap_or(Span::Dummy))
         });
-        let element_tys = Tys::new_from_iter(element_tys_iter);
+        let element_tys = Tys::new_from_iter(interner, element_tys_iter);
         let pat_ty = Ty::new(interner, TyKind::Tuple(element_tys));
         if self.demand_eqtype(pat.into(), expected, pat_ty).is_err() {
             let expected = if let TyKind::Tuple(tys) =
@@ -1383,9 +1383,7 @@ impl<'db> InferenceContext<'db> {
                         // (RFC 3627, Rule 5). If we implement a pattern typing ruleset with Rule 4E
                         // but not Rule 5, we'll need to check that here.
                         debug_assert!(ref_pat_matches_mut_ref);
-                        self.push_diagnostic(
-                            InferenceDiagnostic::MatchInheritedImmRefWithMutRefPat { pat },
-                        );
+                        // FIXME: Emit an error.
                     }
 
                     pat_info.binding_mode = ByRef::No;
@@ -1423,9 +1421,7 @@ impl<'db> InferenceContext<'db> {
                             // falling back to the inherited reference didn't work. This should be
                             // the same error as the old-Edition version below.
                             debug_assert!(ref_pat_matches_mut_ref);
-                            self.push_diagnostic(
-                                InferenceDiagnostic::MatchInheritedImmRefWithMutRefPat { pat },
-                            );
+                            // FIXME: Emit an error.
                         }
 
                         pat_info.binding_mode = ByRef::No;
@@ -1462,9 +1458,7 @@ impl<'db> InferenceContext<'db> {
                         // inherited reference.
                         if pat_mutbl > inh_mut {
                             // We can't match a lone inherited shared reference with `&mut`.
-                            self.push_diagnostic(
-                                InferenceDiagnostic::MatchInheritedImmRefWithMutRefPat { pat },
-                            );
+                            // FIXME: Emit an error.
                         }
 
                         self.result.skipped_ref_pats.insert(pat);

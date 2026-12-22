@@ -1,3 +1,4 @@
+#![feature(optimize_attribute)]
 #![feature(stmt_expr_attributes)]
 #![deny(unused_attributes)]
 #![allow(dead_code)]
@@ -55,11 +56,11 @@ impl Foo for () {
 }
 
 #[optimize(speed)]
-#[optimize(speed)] //~ ERROR duplicate `optimize` attributes
+#[optimize(speed)] //~ ERROR multiple `optimize` attributes
 fn duplicate_same() {}
 
 #[optimize(speed)]
-#[optimize(size)] //~ ERROR duplicate `optimize` attributes
+#[optimize(size)] //~ ERROR multiple `optimize` attributes
 fn duplicate_different() {}
 
 #[optimize(none)] //~ ERROR `#[optimize(none)]` cannot be used with `#[inline]` attributes
@@ -73,11 +74,3 @@ fn inline_conflict_b() {}
 #[inline(never)]
 #[optimize(none)]
 fn inline_conflict_c() {}
-
-#[optimize(none)]
-fn valid_none() {}
-
-#[optimize(none)]
-async fn async_fn_none() {
-    ()
-}

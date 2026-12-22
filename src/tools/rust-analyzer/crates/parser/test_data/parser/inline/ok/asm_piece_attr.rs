@@ -1,1 +1,1 @@
-k#global_asm("", #[cfg(false)] options())
+builtin # global_asm("", #[cfg(false)] options())

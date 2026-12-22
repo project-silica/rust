@@ -18,3 +18,7 @@
    assert!(false)
   // baz
    } // 123
+
+
+  #[expect(unused)]
+pub    const {  let a = 1;  assert!(true); }

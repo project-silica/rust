@@ -2,7 +2,7 @@ use std::fmt;
 use std::ops::Range;
 
 use rustc_data_structures::fx::FxHashMap;
-use rustc_span::Span;
+use rustc_span::{Span, SpanData};
 
 use crate::borrow_tracker::tree_borrows::perms::{PermTransition, Permission};
 use crate::borrow_tracker::tree_borrows::tree::LocationState;
@@ -115,9 +115,12 @@ pub struct History {
 }
 
 /// History formatted for use by `src/diagnostics.rs`.
+///
+/// NOTE: needs to be `Send` because of a bound on `MachineStopType`, hence
+/// the use of `SpanData` rather than `Span`.
 #[derive(Debug, Clone, Default)]
 pub struct HistoryData {
-    pub events: Vec<(Option<Span>, String)>, // includes creation
+    pub events: Vec<(Option<SpanData>, String)>, // includes creation
 }
 
 impl History {
@@ -129,6 +132,8 @@ impl History {
 
 impl HistoryData {
     // Format events from `new_history` into those recorded by `self`.
+    //
+    // NOTE: also converts `Span` to `SpanData`.
     fn extend(&mut self, new_history: History, tag_name: &'static str, show_initial_state: bool) {
         let History { tag, created, events } = new_history;
         let this = format!("the {tag_name} tag {tag:?}");
@@ -138,7 +143,7 @@ impl HistoryData {
             maybe_msg_initial_state = if show_initial_state { &msg_initial_state } else { "" },
         );
 
-        self.events.push((Some(created.0), msg_creation));
+        self.events.push((Some(created.0.data()), msg_creation));
         for &Event {
             transition,
             is_foreign,
@@ -156,7 +161,7 @@ impl HistoryData {
                 None => format!("on every location previously accessed by this tag"),
             };
             self.events.push((
-                Some(span),
+                Some(span.data()),
                 format!(
                     "{this} later transitioned to {endpoint} due to a {access} {access_range_text}",
                     endpoint = transition.endpoint()
@@ -710,11 +715,10 @@ impl DisplayRepr {
                     header_top.push_str(fmt.perm.range_sep);
                 }
                 let s = range.end.to_string();
-                let l = s.chars().count().strict_add(fmt.perm.range_sep.chars().count());
+                let l = s.chars().count() + fmt.perm.range_sep.chars().count();
                 {
-                    let perm_len = fmt.perm.uninit.chars().count();
                     let target_len =
-                        perm_len.strict_add(fmt.accessed.yes.chars().count()).strict_add(1);
+                        fmt.perm.uninit.chars().count() + fmt.accessed.yes.chars().count() + 1;
                     let tot_len = target_len.max(l);
                     let header_top_pad_len = target_len.saturating_sub(l);
                     let body_pad_len = tot_len.saturating_sub(target_len);
@@ -843,7 +847,7 @@ impl DisplayRepr {
                     fmt,
                     indent,
                     protected_tags,
-                    /* is_last_child */ i.strict_add(1) == nb_children,
+                    /* is_last_child */ i + 1 == nb_children,
                     /* is_wildcard_root */ false,
                     acc,
                 );

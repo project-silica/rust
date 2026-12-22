@@ -7,8 +7,8 @@ use rustc_data_structures::fx::FxHashMap;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::ty::Ty;
 use rustc_middle::ty::layout::{LayoutOf, TyAndLayout};
+use rustc_middle::ty::{Instance, Ty};
 use rustc_middle::{mir, ty};
 use rustc_session::config::DebugInfo;
 use rustc_span::{BytePos, DUMMY_SP, Span, Symbol, bug, hygiene, sym};
@@ -18,9 +18,12 @@ use super::place::{PlaceRef, PlaceValue};
 use super::{FunctionCx, LocalRef, PerLocalVarDebugInfoIndexVec};
 use crate::traits::*;
 
-pub struct FunctionDebugContext<S, L> {
+pub struct FunctionDebugContext<'tcx, S, L> {
     /// Maps from source code to the corresponding debug info scope.
     pub scopes: IndexVec<mir::SourceScope, DebugScope<S, L>>,
+
+    /// Maps from an inlined function to its debug info declaration.
+    pub inlined_function_scopes: FxHashMap<Instance<'tcx>, S>,
 }
 
 #[derive(Copy, Clone)]
@@ -297,7 +300,8 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
     fn debug_poison_to_local(&self, bx: &mut Bx, local: mir::Local) {
         let ty = self.monomorphize(self.mir.local_decls[local].ty);
         let layout = bx.cx().layout_of(ty);
-        let place_ref = PlaceRef::new_sized(bx.cx().const_poison(bx.cx().type_ptr()), layout);
+        let to_backend_ty = bx.cx().immediate_backend_type(layout);
+        let place_ref = PlaceRef::new_sized(bx.cx().const_poison(to_backend_ty), layout);
         self.debug_new_val_to_local(bx, local, place_ref, &[]);
     }
 
@@ -564,6 +568,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
 
         let mut per_local = IndexVec::from_elem(vec![], &self.mir.local_decls);
         let mut constants = vec![];
+        let mut params_seen: FxHashMap<_, Bx::DIVariable> = Default::default();
         for var in &self.mir.var_debug_info {
             let dbg_scope_and_span = if full_debug_info {
                 self.adjusted_span_and_dbg_scope(bx, var.source_info)
@@ -610,7 +615,16 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     VariableKind::LocalVariable
                 };
 
-                bx.create_dbg_var(var.name, var_ty, dbg_scope, var_kind, span)
+                if let VariableKind::ArgumentVariable(arg_index) = var_kind {
+                    match params_seen.entry((dbg_scope, arg_index)) {
+                        Entry::Occupied(o) => o.get().clone(),
+                        Entry::Vacant(v) => v
+                            .insert(bx.create_dbg_var(var.name, var_ty, dbg_scope, var_kind, span))
+                            .clone(),
+                    }
+                } else {
+                    bx.create_dbg_var(var.name, var_ty, dbg_scope, var_kind, span)
+                }
             });
 
             let fragment = if let Some(ref fragment) = var.composite {
@@ -727,6 +741,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         // Initialize fn debug context (including scopes).
         self.debug_context = Some(FunctionDebugContext {
             scopes: IndexVec::with_capacity(self.mir.source_scopes.len()),
+            inlined_function_scopes: Default::default(),
         });
 
         // Find all scopes with variables defined in them.
@@ -789,8 +804,16 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         let dbg_scope = match scope_data.inlined {
             Some((callee, _)) => {
                 let callee = self.monomorphize(callee);
-                let callee_fn_abi = self.cx.fn_abi_of_instance(callee, ty::List::empty());
-                bx.dbg_scope_fn(callee, callee_fn_abi, None)
+                *self
+                    .debug_context
+                    .as_mut()
+                    .unwrap()
+                    .inlined_function_scopes
+                    .entry(callee)
+                    .or_insert_with(|| {
+                        let callee_fn_abi = self.cx.fn_abi_of_instance(callee, ty::List::empty());
+                        bx.dbg_scope_fn(callee, callee_fn_abi, None)
+                    })
             }
             None => bx.dbg_create_lexical_block(scope_data.span.lo(), parent_scope.dbg_scope),
         };

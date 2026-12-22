@@ -2,6 +2,5 @@
 use std::gca;
 struct S<const N: usize>;
 fn foo<const N: usize, const M: usize>(_: S<gca!(N, M)>) {}
-//~^ ERROR expected one of
-//~| ERROR type provided when a constant was expected
+//~^ ERROR gca! takes 1 argument
 fn main() {}

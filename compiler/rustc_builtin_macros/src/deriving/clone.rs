@@ -1,13 +1,13 @@
 use rustc_ast::{self as ast, Generics, ItemKind, Safety, VariantData};
 use rustc_data_structures::fx::FxHashSet;
 use rustc_expand::base::ExtCtxt;
-use rustc_span::{DUMMY_SP, Ident, Span, sym};
+use rustc_span::{DUMMY_SP, Ident, Span, kw, sym};
 use thin_vec::{ThinVec, thin_vec};
 
 use crate::deriving::generic::*;
 use crate::deriving::path_std;
 
-pub(crate) fn expand_derive_clone(
+pub(crate) fn expand_deriving_clone(
     cx: &ExtCtxt<'_>,
     span: Span,
     item: &ast::Item,
@@ -28,7 +28,7 @@ pub(crate) fn expand_derive_clone(
     //   enough. Whether Clone is implemented for fields is irrelevant so we
     //   don't assert it.)
     let bounds;
-    let body;
+    let substructure;
     let is_simple;
     match &item.kind {
         ItemKind::Struct(_, Generics { params, .. }, _)
@@ -42,22 +42,16 @@ pub(crate) fn expand_derive_clone(
                     .any(|param| matches!(param.kind, ast::GenericParamKind::Type { .. }))
             {
                 is_simple = true;
-                body = MethodBody::Directly(clone_simple_body(cx, span, item, false));
+                substructure = combine_substructure(|c, s, sub| cs_clone_simple(c, s, sub, false));
             } else {
                 is_simple = false;
-                body = MethodBody::SubstructureFunc {
-                    body_func: Box::new(|c, s, sub| {
-                        clone_body(c, s, sub, item.kind.ident().unwrap())
-                    }),
-                    strategy: FieldlessVariantsStrategy::Default,
-                    has_other_selflike_arg: false,
-                };
+                substructure = combine_substructure(cs_clone);
             }
         }
         ItemKind::Union(..) => {
             bounds = smallvec![path_std!(cx, span, marker::Copy)];
             is_simple = true;
-            body = MethodBody::Directly(clone_simple_body(cx, span, item, true));
+            substructure = combine_substructure(|c, s, sub| cs_clone_simple(c, s, sub, true));
         }
         _ => cx.dcx().span_bug(span, "`derive(Clone)` on wrong item kind"),
     }
@@ -68,6 +62,7 @@ pub(crate) fn expand_derive_clone(
         let trivial_def = TraitDef {
             span,
             path: path_std!(cx, span, clone::TrivialClone),
+            skip_path_as_bound: false,
             needs_copy_as_bound_if_packed: true,
             additional_bounds: bounds.clone(),
             supports_unions: true,
@@ -77,7 +72,6 @@ pub(crate) fn expand_derive_clone(
             // `TrivialClone` is not part of an API guarantee, so it shouldn't
             // appear in rustdoc output.
             document: false,
-            ..
         };
 
         trivial_def.expand(cx, item, push);
@@ -86,31 +80,33 @@ pub(crate) fn expand_derive_clone(
     let trait_def = TraitDef {
         span,
         path: path_std!(cx, span, clone::Clone),
+        skip_path_as_bound: false,
         needs_copy_as_bound_if_packed: true,
         additional_bounds: bounds,
         supports_unions: true,
         methods: smallvec![MethodDef {
             name: sym::clone,
             generics: cx.empty_generics(span),
-            args: thin_vec![cx.param_self_ref(span)],
+            explicit_self: true,
+            nonself_args: SmallVec::new(),
+            has_other_selflike_arg: false,
             ret_ty: cx.ty_self(span),
-            attributes: thin_vec![
-                cx.generated_attr(span, ast::GeneratedAttr::Inline),
-                cx.generated_attr(span, ast::GeneratedAttr::RustcTrivialFieldReads)
-            ],
-            body,
+            attributes: thin_vec![cx.attr_word(sym::inline, span)],
+            fieldless_variants_strategy: FieldlessVariantsStrategy::Default,
+            combine_substructure: substructure,
         }],
         is_const,
-        ..
+        safety: Safety::Default,
+        document: true,
     };
 
-    trait_def.expand(cx, item, push);
+    trait_def.expand_ext(cx, item, push, is_simple)
 }
 
-fn clone_simple_body(
+fn cs_clone_simple(
     cx: &ExtCtxt<'_>,
     trait_span: Span,
-    item: &ast::Item,
+    substr: Substructure<'_>,
     is_union: bool,
 ) -> BlockOrExpr {
     let mut stmts = ThinVec::new();
@@ -142,7 +138,7 @@ fn clone_simple_body(
     if is_union {
         // Just a single assertion for unions, that the union impls `Copy`.
         // let _: AssertParamIsCopy<Self>;
-        let self_ty = cx.ty_self(DUMMY_SP);
+        let self_ty = cx.ty_path(cx.path_ident(trait_span, Ident::with_dummy_span(kw::SelfUpper)));
         super::assert_ty_bounds(
             cx,
             &mut stmts,
@@ -151,49 +147,39 @@ fn clone_simple_body(
             &[sym::clone, sym::AssertParamIsCopy],
         );
     } else {
-        match &item.kind {
-            ast::ItemKind::Struct(.., vdata) => {
+        match substr.fields {
+            StaticStruct(vdata, ..) => {
                 process_variant(vdata);
             }
-            ast::ItemKind::Enum(.., enum_def) => {
+            StaticEnum(enum_def, ..) => {
                 for variant in &enum_def.variants {
                     process_variant(&variant.data);
                 }
             }
-            _ => unreachable!(),
+            _ => cx.dcx().span_bug(trait_span, "unexpected substructure in simple `derive(Clone)`"),
         }
     }
     BlockOrExpr::new_mixed(stmts, Some(cx.expr_deref(trait_span, cx.expr_self(trait_span))))
 }
 
-fn clone_body(
-    cx: &ExtCtxt<'_>,
-    trait_span: Span,
-    substr: Substructure<'_>,
-    type_ident: Ident,
-) -> BlockOrExpr {
-    let subcall = |field: FieldInfo<'_>| {
+fn cs_clone(cx: &ExtCtxt<'_>, trait_span: Span, substr: Substructure<'_>) -> BlockOrExpr {
+    let fn_path = cx.std_path(&[sym::clone, sym::Clone, sym::clone]);
+    let subcall = |field: FieldInfo| {
         let args = thin_vec![field.self_expr];
-        cx.expr_call_global(
-            field.span,
-            cx.std_path(field.span, &[sym::clone, sym::Clone, sym::clone]),
-            args,
-        )
+        cx.expr_call_global(field.span, fn_path.clone(), args)
     };
 
     let ctor_path;
     let all_fields;
     let vdata;
-    // We need to use `type_ident` instead of `Self` here,
-    // see https://github.com/rust-lang/rust/issues/163800
-    match substr {
+    match substr.fields {
         Struct(vdata_, af) => {
-            ctor_path = cx.path(trait_span, &[type_ident]);
+            ctor_path = cx.path(trait_span, vec![substr.type_ident]);
             all_fields = af;
             vdata = vdata_;
         }
         EnumMatching(.., variant, af) => {
-            ctor_path = cx.path(trait_span, &[type_ident, variant.ident]);
+            ctor_path = cx.path(trait_span, vec![substr.type_ident, variant.ident]);
             all_fields = af;
             vdata = &variant.data;
         }
@@ -204,7 +190,7 @@ fn clone_body(
         VariantData::Struct { .. } => {
             let fields = all_fields
                 .into_iter()
-                .map(|field| cx.field_imm(field.span, field.def.ident.unwrap(), subcall(field)))
+                .map(|field| cx.field_imm(field.span, field.name.unwrap(), subcall(field)))
                 .collect::<ThinVec<_>>();
 
             cx.expr_struct(trait_span, ctor_path, fields)

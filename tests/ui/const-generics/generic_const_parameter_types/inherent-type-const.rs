@@ -3,12 +3,11 @@
 //@[next] compile-flags: -Znext-solver
 //@ ignore-compare-mode-next-solver (explicit revisions)
 #![feature(
-    const_param_ty_trait,
-    gca_adts,
     gca_min_const_items,
     generic_const_parameter_types,
     inherent_associated_types,
-    min_adt_const_params
+    min_adt_const_params,
+    const_param_ty_trait
 )]
 
 use std::gca;

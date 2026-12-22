@@ -12,7 +12,7 @@ use rustc_ast::{
 };
 use rustc_ast_pretty::pprust;
 use rustc_errors::{Applicability, Diag, DiagArgValue, PResult, StashKey};
-use rustc_span::{BytePos, ErrorGuaranteed, Ident, ParentlessSpan, Span, Spanned, kw, respan, sym};
+use rustc_span::{BytePos, ErrorGuaranteed, Ident, Span, Spanned, kw, respan, sym};
 use thin_vec::{ThinVec, thin_vec};
 
 use super::{ForceCollect, Parser, PathStyle, Restrictions, Trailing, UsePreAttrPos};
@@ -119,7 +119,8 @@ impl<'a> Parser<'a> {
                 Box::new(Guard { cond: *cond, span_with_leading_if: leading_if_span.to(cond_span) })
             };
 
-            self.psess.gated_spans.gate(sym::guard_patterns, guard.span_with_leading_if);
+            // Feature-gate guard patterns
+            self.psess.gated_spans.gate(sym::guard_patterns, guard.span());
             let span = pat.span.to(guard.span());
             Ok(self.mk_pat(span, PatKind::Guard(Box::new(pat), guard)))
         } else {
@@ -352,7 +353,7 @@ impl<'a> Parser<'a> {
             matches!(
                 &token.uninterpolate().kind,
                 token::FatArrow // e.g. `a | => 0,`.
-                | token::Ident(kw::If, token::IdentKind::Normal | token::IdentKind::ForcedKeyword) // e.g. `a | if expr`.
+                | token::Ident(kw::If, token::IdentKind::Normal) // e.g. `a | if expr`.
                 | token::Eq // e.g. `let a | = 0`.
                 | token::Semi // e.g. `let a |;`.
                 | token::Colon // e.g. `let a | :`.
@@ -800,17 +801,8 @@ impl<'a> Parser<'a> {
             } else {
                 PatKind::Expr(const_expr)
             }
-        } else if self.eat_forced_keyword_noexpect(kw::Deref) {
-            self.expect(exp!(OpenParen))?;
-            let pat = ast::PatKind::Deref(Box::new(self.parse_pat_allow_top_guard(
-                None,
-                RecoverComma::Yes,
-                RecoverColon::Yes,
-                CommaRecoveryMode::LikelyTuple,
-            )?));
-            self.expect(exp!(CloseParen))?;
-            self.psess.gated_spans.gate(sym::internal_syntax, lo.to(self.token.span));
-            pat
+        } else if self.is_builtin() {
+            self.parse_pat_builtin()?
         }
         // Don't eagerly error on semantically invalid tokens when matching
         // declarative macros, as the input to those doesn't have to be
@@ -1269,7 +1261,7 @@ impl<'a> Parser<'a> {
         }
 
         if matches!(pat.kind, PatKind::Ident(BindingMode(ByRef::Yes(..), Mutability::Mut), ..)) {
-            self.psess.gated_spans.gate(sym::mut_ref, mut_span.to(pat.span));
+            self.psess.gated_spans.gate(sym::mut_ref, pat.span);
         }
         Ok(pat.kind)
     }
@@ -1341,11 +1333,9 @@ impl<'a> Parser<'a> {
         let mut err = self.dcx().struct_span_err(self.token.span, msg);
         err.span_label(self.token.span, format!("expected {expected}"));
 
-        let sp = ParentlessSpan::new(self.psess.source_map().start_point(self.token.span));
-        if let Some((sp, op)) =
-            self.psess.complete_stmt_exprs_before_bin_op_lookalike.borrow().get(&sp)
-        {
-            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp, op.article(), op.name()));
+        let sp = self.psess.source_map().start_point(self.token.span);
+        if let Some(sp) = self.psess.ambiguous_block_expr_parse.borrow().get(&sp) {
+            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp));
         }
 
         Err(err)
@@ -1616,6 +1606,23 @@ impl<'a> Parser<'a> {
             token::CloseParen,
         ]
         .contains(&self.token.kind)
+    }
+
+    fn parse_pat_builtin(&mut self) -> PResult<'a, PatKind> {
+        self.parse_builtin(|self_, _lo, ident| {
+            Ok(match ident.name {
+                // builtin#deref(PAT)
+                sym::deref => {
+                    Some(ast::PatKind::Deref(Box::new(self_.parse_pat_allow_top_guard(
+                        None,
+                        RecoverComma::Yes,
+                        RecoverColon::Yes,
+                        CommaRecoveryMode::LikelyTuple,
+                    )?)))
+                }
+                _ => None,
+            })
+        })
     }
 
     // FIXME: remove this entirely eventually

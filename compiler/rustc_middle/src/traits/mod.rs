@@ -21,7 +21,7 @@ use rustc_macros::{
     Decodable, Encodable, StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisitable,
 };
 use rustc_span::def_id::{CRATE_DEF_ID, LocalDefId};
-use rustc_span::{DUMMY_SP, OrdSpan, Span, Symbol, sym};
+use rustc_span::{DUMMY_SP, Span, Symbol, sym};
 use smallvec::{SmallVec, smallvec};
 use thin_vec::ThinVec;
 
@@ -29,7 +29,7 @@ pub use self::select::{EvaluationCache, EvaluationResult, OverflowError, Selecti
 use crate::mir::ConstraintCategory;
 pub use crate::traits::solve::BuiltinImplSource;
 use crate::ty::abstract_const::NotConstEvaluatable;
-use crate::ty::{self, AdtKind, GenericArgs, Ty};
+use crate::ty::{self, AdtKind, GenericArgsRef, Ty};
 
 /// The reason why we incurred this obligation; used for error reporting.
 ///
@@ -137,8 +137,8 @@ impl<'tcx> ObligationCause<'tcx> {
     pub fn to_constraint_category(&self) -> ConstraintCategory<'tcx> {
         match self.code() {
             ObligationCauseCode::MatchImpl(cause, _) => cause.to_constraint_category(),
-            ObligationCauseCode::AscribeUserTypeProvePredicate(predicate_span, def_id) => {
-                ConstraintCategory::Predicate(*predicate_span, *def_id)
+            ObligationCauseCode::AscribeUserTypeProvePredicate(predicate_span) => {
+                ConstraintCategory::Predicate(*predicate_span)
             }
             _ => ConstraintCategory::BoringNoLocation,
         }
@@ -188,7 +188,7 @@ pub enum ObligationCauseCode<'tcx> {
     SliceOrArrayElem,
 
     /// An array `[T; N]` can only be indexed (and is only well-formed if) `N` has type usize.
-    ArrayLen(Ty<'tcx>, Span),
+    ArrayLen(Ty<'tcx>),
 
     /// A tuple is WF only if its middle elements are `Sized`.
     TupleElem,
@@ -238,7 +238,7 @@ pub enum ObligationCauseCode<'tcx> {
     /// Return type must be `Sized`.
     SizedReturnType,
     /// Return type of a call expression must be `Sized`.
-    SizedCallReturnType(HirId),
+    SizedCallReturnType,
     /// Yield type must be `Sized`.
     SizedYieldType,
     /// Inline asm operand type must be `Sized`.
@@ -366,8 +366,6 @@ pub enum ObligationCauseCode<'tcx> {
     /// Opaque return type of this function
     OpaqueReturnType(Option<(Ty<'tcx>, HirId)>),
 
-    ReturnType,
-
     /// Block implicit return
     BlockTailExpression(HirId, hir::MatchSource),
 
@@ -386,7 +384,7 @@ pub enum ObligationCauseCode<'tcx> {
     /// This is purely for diagnostic purposes - it is always
     /// correct to use `Misc` instead, or to specify
     /// `WellFormed(None)`.
-    WellFormed(WellFormedLoc),
+    WellFormed(Option<WellFormedLoc>),
 
     /// From `match_impl`. The cause for us having to match an impl, and the DefId we are matching
     /// against.
@@ -404,7 +402,7 @@ pub enum ObligationCauseCode<'tcx> {
         output_ty: Option<Ty<'tcx>>,
     },
 
-    AscribeUserTypeProvePredicate(Span, DefId),
+    AscribeUserTypeProvePredicate(Span),
 
     RustCall,
 
@@ -416,10 +414,6 @@ pub enum ObligationCauseCode<'tcx> {
 
     /// Requirement for a `const N: Ty` to implement `Ty: ConstParamTy`
     ConstParam(Ty<'tcx>),
-
-    /// Requirement for the type of a const item used in the type system to implement
-    /// `ConstParamTy`.
-    ConstItemTy(Ty<'tcx>),
 
     /// Obligations emitted during the normalization of a free type alias.
     TypeAlias(ObligationCauseCodeHandle<'tcx>, Span, DefId),
@@ -467,8 +461,6 @@ pub enum WellFormedLoc {
         /// being the last 'parameter'
         param_idx: usize,
     },
-    HirId(HirId),
-    None,
 }
 
 impl<'tcx> ObligationCauseCode<'tcx> {
@@ -760,7 +752,7 @@ impl<'tcx, N> ImplSource<'tcx, N> {
 #[derive(TypeFoldable, TypeVisitable)]
 pub struct ImplSourceUserDefinedData<'tcx, N> {
     pub impl_def_id: DefId,
-    pub args: GenericArgs<'tcx>,
+    pub args: GenericArgsRef<'tcx>,
     pub nested: ThinVec<N>,
 }
 
@@ -871,15 +863,15 @@ impl DynCompatibilityViolation {
             | Self::SupertraitConst(_) => DynCompatibilityViolationSolution::None,
             Self::Method(
                 name,
-                MethodViolation::StaticMethod(Some(((add_s, add_sp), (make_s, make_sp)))),
+                MethodViolation::StaticMethod(Some((add_self_sugg, make_sized_sugg))),
                 _,
             ) => DynCompatibilityViolationSolution::AddSelfOrMakeSized {
                 name: *name,
-                add_self_sugg: (add_s.clone(), OrdSpan(*add_sp)),
-                make_sized_sugg: (make_s.clone(), OrdSpan(*make_sp)),
+                add_self_sugg: add_self_sugg.clone(),
+                make_sized_sugg: make_sized_sugg.clone(),
             },
             Self::Method(name, MethodViolation::UndispatchableReceiver(Some((span, lt))), _) => {
-                DynCompatibilityViolationSolution::ChangeToRefSelf(*name, OrdSpan(*span), *lt)
+                DynCompatibilityViolationSolution::ChangeToRefSelf(*name, *span, *lt)
             }
             Self::Method(name, ..) | Self::AssocConst(name, ..) | Self::GenericAssocTy(name, _) => {
                 DynCompatibilityViolationSolution::MoveToAnotherTrait(*name)
@@ -909,15 +901,15 @@ impl DynCompatibilityViolation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DynCompatibilityViolationSolution {
     None,
     AddSelfOrMakeSized {
         name: Symbol,
-        add_self_sugg: (String, OrdSpan),
-        make_sized_sugg: (String, OrdSpan),
+        add_self_sugg: (String, Span),
+        make_sized_sugg: (String, Span),
     },
-    ChangeToRefSelf(Symbol, OrdSpan, Symbol),
+    ChangeToRefSelf(Symbol, Span, Symbol),
     MoveToAnotherTrait(Symbol),
 }
 
@@ -931,7 +923,7 @@ impl DynCompatibilityViolationSolution {
                 make_sized_sugg,
             } => {
                 err.span_suggestion_verbose(
-                    add_self_sugg.1.0,
+                    add_self_sugg.1,
                     format!(
                         "consider turning `{name}` into a method by giving it a `&self` argument, \
                          so that it is accessible through the trait object's vtable",
@@ -940,7 +932,7 @@ impl DynCompatibilityViolationSolution {
                     Applicability::MaybeIncorrect,
                 );
                 err.span_suggestion_verbose(
-                    make_sized_sugg.1.0,
+                    make_sized_sugg.1,
                     format!(
                         "alternatively, consider constraining `{name}` so it is explicitly marked \
                          as not applying to trait objects",
@@ -951,7 +943,7 @@ impl DynCompatibilityViolationSolution {
             }
             DynCompatibilityViolationSolution::ChangeToRefSelf(name, span, lt) => {
                 err.span_suggestion_verbose(
-                    span.0,
+                    span,
                     format!("consider changing method `{name}`'s `self` parameter to be `&self`"),
                     format!("&{lt}{}self", if lt != sym::empty { " " } else { "" }),
                     Applicability::MachineApplicable,

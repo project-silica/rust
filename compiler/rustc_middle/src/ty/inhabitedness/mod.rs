@@ -5,6 +5,7 @@
 //!
 //! # Example
 //! ```rust
+#![cfg_attr(bootstrap, doc = "#![feature(never_type)]")]
 //! mod a {
 //!     pub mod b {
 //!         pub struct SecretlyUninhabited {
@@ -42,6 +43,8 @@
 //! This code should only compile in modules where the uninhabitedness of `Foo`
 //! is visible.
 
+use std::assert_matches;
+
 use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::def::DefKind;
 use rustc_span::bug;
@@ -50,6 +53,7 @@ use rustc_type_ir::TyKind::*;
 use tracing::instrument;
 
 use crate::query::Providers;
+use crate::ty::consts::ConstExt;
 use crate::ty::{
     self, AdtDef, DefId, Ty, TyCtxt, TypeVisitableExt, TypingEnv, VariantDef, Visibility,
 };
@@ -62,7 +66,7 @@ pub(crate) fn provide(providers: &mut Providers) {
     *providers = Providers {
         inhabited_predicate_for_def,
         inhabited_predicate_type,
-        is_opsem_inhabited_adt_cached,
+        is_opsem_inhabited_raw,
         ..*providers
     };
 }
@@ -148,7 +152,7 @@ impl<'tcx> Ty<'tcx> {
                     ..
                 },
             ) => InhabitedPredicate::GenericType(self),
-            Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) => {
+            &Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) => {
                 match def_id.as_local() {
                     // Foreign opaque is considered inhabited.
                     None => InhabitedPredicate::True,
@@ -171,6 +175,7 @@ impl<'tcx> Ty<'tcx> {
     ///
     /// # Example
     /// ```
+    #[cfg_attr(bootstrap, doc = "#![feature(never_type)]")]
     /// # fn main() {}
     /// enum Void {}
     /// mod a {
@@ -243,7 +248,7 @@ impl<'tcx> Ty<'tcx> {
 
 /// N.B. this query should only be called through `Ty::inhabited_predicate`
 fn inhabited_predicate_type<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> InhabitedPredicate<'tcx> {
-    match ty.kind() {
+    match *ty.kind() {
         Adt(adt, args) => tcx.inhabited_predicate_for_def(adt.did()).instantiate(tcx, args),
 
         Tuple(tys) => {
@@ -268,7 +273,7 @@ struct OpsemInhabitedCtx<'tcx> {
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     /// IDs of ADTs that have been encountered in the current stack.
-    /// It's `None` unless we are inside the `is_opsem_inhabited_adt_cached` query,
+    /// It's `None` unless we are inside the `is_opsem_inhabited_raw` query,
     /// which is only invoked for more complex types.
     seen: Option<FxHashSet<DefId>>,
     /// If an ADT is encountered recursively within itself, then `stop_at_ref`
@@ -280,7 +285,7 @@ impl<'tcx> OpsemInhabitedCtx<'tcx> {
     /// See `is_opsem_inhabited` above for the spec of what we compute.
     fn is_inhabited_ty(&mut self, ty: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
-        match ty.kind() {
+        match *ty.kind() {
             // Trivially (un)inhabited types
             ty::Int(_)
             | ty::Uint(_)
@@ -324,10 +329,10 @@ impl<'tcx> OpsemInhabitedCtx<'tcx> {
                 args.upvar_tys().iter().all(|ty| self.is_inhabited_ty(ty))
             }
             ty::UnsafeBinder(base) => {
-                let base = tcx.instantiate_bound_regions_with_erased(*base);
+                let base = tcx.instantiate_bound_regions_with_erased((*base).into());
                 self.is_inhabited_ty(base)
             }
-            ty::Adt(def, args) => self.is_inhabited_adt_ty(def, args),
+            ty::Adt(..) => self.is_inhabited_adt_ty(ty),
 
             ty::Error(_error_guaranteed) => {
                 // We have a token proving there was an error, so we can return a dummy value.
@@ -342,17 +347,13 @@ impl<'tcx> OpsemInhabitedCtx<'tcx> {
             | ty::CoroutineWitness(..) => {
                 bug!("non-normalized type in `is_opsem_uninhabited`: `{ty}`")
             }
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
-    fn is_inhabited_adt_ty(
-        &mut self,
-        adt_def: ty::AdtDef<'tcx>,
-        adt_args: ty::GenericArgs<'tcx>,
-    ) -> bool {
+    fn is_inhabited_adt_ty(&mut self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(adt_def, adt_args) = *ty.kind() else {
+            unreachable! {}
+        };
         let Self { tcx, typing_env, .. } = *self;
 
         if adt_def.is_union() {
@@ -362,8 +363,7 @@ impl<'tcx> OpsemInhabitedCtx<'tcx> {
 
         let Some(seen) = self.seen.as_mut() else {
             // stop recursing, invoke the query.
-            return tcx
-                .is_opsem_inhabited_adt_cached(typing_env.as_query_input((adt_def, adt_args)));
+            return tcx.is_opsem_inhabited_raw(typing_env.as_query_input(ty));
         };
 
         let new_adt = seen.insert(adt_def.did());
@@ -378,12 +378,7 @@ impl<'tcx> OpsemInhabitedCtx<'tcx> {
         let inhabited = adt_def.variants().iter().any(|variant| {
             variant.fields.iter().all(|field| {
                 let ty = field.ty(tcx, adt_args);
-                let Ok(ty) = tcx.try_normalize_erasing_regions(typing_env, ty) else {
-                    tcx.dcx().delayed_bug(format!(
-                        "failed to normalize field type in `is_opsem_inhabited`: {field:?}"
-                    ));
-                    return true;
-                };
+                let ty = tcx.normalize_erasing_regions(typing_env, ty);
                 self.is_inhabited_ty(ty)
             })
         });
@@ -398,11 +393,17 @@ impl<'tcx> OpsemInhabitedCtx<'tcx> {
     }
 }
 
-fn is_opsem_inhabited_adt_cached<'tcx>(
+fn is_opsem_inhabited_raw<'tcx>(
     tcx: TyCtxt<'tcx>,
-    env: ty::PseudoCanonicalInput<'tcx, (ty::AdtDef<'tcx>, ty::GenericArgs<'tcx>)>,
+    env: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>,
 ) -> bool {
-    let ((def, args), typing_env) = (env.value, env.typing_env);
+    let (ty, typing_env) = (env.value, env.typing_env);
+    assert_matches!(
+        ty.kind(),
+        ty::Adt(..),
+        "the query should only be invoked by `Ty::is_opsem_inhabited`"
+    );
+
     OpsemInhabitedCtx { tcx, typing_env, seen: Some(FxHashSet::default()), stop_at_ref: false }
-        .is_inhabited_adt_ty(def, args)
+        .is_inhabited_adt_ty(ty)
 }

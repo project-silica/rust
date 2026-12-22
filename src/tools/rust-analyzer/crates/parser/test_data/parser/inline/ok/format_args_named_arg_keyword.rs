@@ -1,3 +1,3 @@
 fn main() {
-    k#format_args("{type}", type=1);
+    builtin#format_args("{type}", type=1);
 }

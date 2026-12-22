@@ -13,7 +13,6 @@ fn f_u64() -> () {
     }
 
     bb1: {
-        _0 = const ();
         return;
     }
 }

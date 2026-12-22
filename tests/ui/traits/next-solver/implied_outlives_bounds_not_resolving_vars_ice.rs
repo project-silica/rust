@@ -11,6 +11,8 @@ impl<'a> Foo<fn(&'a ())> {
 }
 
 fn bar(_: fn(Foo<for<'b> fn(Foo<fn(&'b ())>::Assoc)>::Assoc)) {}
-//~^ ERROR type mismatch resolving
+//~^ ERROR: higher-ranked subtype error
+//~| ERROR: lifetime bound not satisfied [E0478]
+//~| ERROR: lifetime bound not satisfied [E0478]
 
 fn main() {}

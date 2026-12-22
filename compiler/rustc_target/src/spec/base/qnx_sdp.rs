@@ -1,6 +1,5 @@
 use crate::spec::{
-    Cc, LinkArgs, LinkerFlavor, Lld, Os, RelroLevel, StdCrate, StdSupport, Target, TargetMetadata,
-    TargetOptions, cvs,
+    Cc, LinkArgs, LinkerFlavor, Lld, Os, RelroLevel, Target, TargetMetadata, TargetOptions, cvs,
 };
 
 pub(crate) fn opts() -> TargetOptions {
@@ -19,18 +18,12 @@ pub(crate) fn opts() -> TargetOptions {
         position_independent_executables: true,
         static_position_independent_executables: true,
         relro_level: RelroLevel::Full,
-        ..
+        ..Default::default()
     }
 }
 
 pub(crate) fn meta() -> TargetMetadata {
-    TargetMetadata {
-        description: None,
-        tier: Some(3),
-        host_tools: Some(false),
-        std: Some(true),
-        standard_library_support: StdSupport::from_crate(StdCrate::Std),
-    }
+    TargetMetadata { description: None, tier: Some(3), host_tools: Some(false), std: Some(true) }
 }
 
 pub(crate) fn aarch64() -> Target {

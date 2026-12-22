@@ -72,12 +72,10 @@ impl GitHubContext {
     /// The first is a set of patterns of CI jobs that should be executed.
     ///
     /// They can be specified in the form of
-    /// ```
-    /// try-job[s]: <job-pattern>
+    /// try-job: <job-pattern>
     /// or
-    /// try-job[s]: `<job-pattern>`
+    /// try-job: `<job-pattern>`
     /// (to avoid GitHub rendering the glob patterns as Markdown)
-    /// ```
     ///
     /// # No limit
     /// The second is a marker that specifies that the limit on the maximum number of allowed try
@@ -98,9 +96,7 @@ impl GitHubContext {
                 nolimit = true;
                 continue;
             }
-            let Some(pattern) =
-                line.strip_prefix("try-job: ").or_else(|| line.strip_prefix("try-jobs: "))
-            else {
+            let Some(pattern) = line.strip_prefix("try-job: ") else {
                 continue;
             };
             // Strip backticks if present

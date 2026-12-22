@@ -2,7 +2,7 @@
 #![feature(diagnostic_on_unknown)]
 
 #[diagnostic::on_unknown(
-    message = "it works `{this}` `{unresolved}`",
+    message = "it works `{This}` `{Unresolved}`",
     label = "label it works",
     note = "note it works"
 )]

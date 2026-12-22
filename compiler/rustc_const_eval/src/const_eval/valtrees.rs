@@ -3,6 +3,7 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_middle::mir;
 use rustc_middle::mir::interpret::{EvalToValTreeResult, GlobalId, ValTreeCreationError};
 use rustc_middle::traits::ObligationCause;
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::{DUMMY_SP, bug};
@@ -46,7 +47,7 @@ fn branches<'tcx>(
     }
 
     for i in 0..field_count {
-        let field = ecx.project_field(&place, FieldIdx::from_usize(i)).report_err()?;
+        let field = ecx.project_field(&place, FieldIdx::from_usize(i)).unwrap();
         let valtree = const_to_valtree_inner(ecx, &field, num_nodes, visited, settled)?;
         branches.push(ty::Const::new_value(*ecx.tcx, valtree, field.layout.ty));
     }
@@ -123,7 +124,7 @@ fn const_to_valtree_inner<'tcx>(
             // The valtree of the base type is the same as the valtree of the pattern type.
             // Since the returned valtree does not contain the type or layout, we can just
             // switch to the base type.
-            place.layout = ecx.layout_of(base).unwrap();
+            place.layout = ecx.layout_of(*base).unwrap();
             const_to_valtree_inner(ecx, &place, num_nodes, visited, settled)
         }
 
@@ -208,9 +209,6 @@ fn const_to_valtree_inner<'tcx>(
         | ty::Coroutine(..)
         | ty::CoroutineWitness(..)
         | ty::UnsafeBinder(_) => Err(ValTreeCreationError::NonSupportedType(ty)),
-
-        // FIXME(scrabsha)
-        ty::View(..) => unimplemented!(),
     };
 
     visited.remove(place);
@@ -306,7 +304,7 @@ pub fn valtree_to_const_value<'tcx>(
     // the `ValTree` and using `place_projection` and `place_field` to
     // create inner `MPlace`s which are filled recursively.
     // FIXME: Does this need an example?
-    match cv.ty.kind() {
+    match *cv.ty.kind() {
         ty::FnDef(..) => {
             assert!(cv.valtree.is_zst());
             mir::ConstValue::ZeroSized
@@ -385,9 +383,6 @@ pub fn valtree_to_const_value<'tcx>(
         | ty::UnsafeBinder(_) => {
             bug!("no ValTree should have been created for type {:?}", cv.ty.kind())
         }
-
-        // FIXME(scrabsha)
-        ty::View(..) => unimplemented!(),
     }
 }
 
@@ -428,7 +423,7 @@ fn valtree_into_mplace<'tcx>(
             ecx.write_immediate(Immediate::Scalar(scalar_int.into()), place).unwrap();
         }
         ty::Ref(_, inner_ty, _) => {
-            let imm = valtree_to_ref(ecx, valtree, inner_ty);
+            let imm = valtree_to_ref(ecx, valtree, *inner_ty);
             debug!(?imm);
             ecx.write_immediate(imm, place).unwrap();
         }

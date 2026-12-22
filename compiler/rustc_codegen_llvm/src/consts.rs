@@ -1,10 +1,10 @@
 use std::ops::Range;
 
 use rustc_abi::{Align, ExternAbi, HasDataLayout, Primitive, Scalar, Size, WrappingRange};
-use rustc_attr_ir::Linkage;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_codegen_ssa::common;
 use rustc_codegen_ssa::traits::*;
+use rustc_hir::attrs::Linkage;
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
@@ -22,6 +22,7 @@ use tracing::{debug, instrument, trace};
 use crate::common::CodegenCx;
 use crate::diagnostics::SymbolAlreadyDefined;
 use crate::llvm::{self, Type, Value, const_ptr_auth};
+use crate::type_of::LayoutLlvmExt;
 use crate::{base, debuginfo};
 
 /// Indicates whether a value originates from a `static`.
@@ -40,7 +41,7 @@ pub(crate) fn const_alloc_to_llvm<'ll>(
     alloc: &Allocation,
     is_static: IsStatic,
     is_init_fini: IsInitOrFini,
-) -> Value<'ll> {
+) -> &'ll Value {
     // We expect that callers of const_alloc_to_llvm will instead directly codegen a pointer or
     // integer for any &ZST where the ZST is a constant (i.e. not a static). We should never be
     // producing empty LLVM allocations as they're just adding noise to binaries and forcing less
@@ -59,7 +60,7 @@ pub(crate) fn const_alloc_to_llvm<'ll>(
     // Note: this function may call `inspect_with_uninit_and_ptr_outside_interpreter`, so `range`
     // must be within the bounds of `alloc` and not contain or overlap a pointer provenance.
     fn append_chunks_of_init_and_uninit_bytes<'ll, 'a, 'b>(
-        llvals: &mut Vec<Value<'ll>>,
+        llvals: &mut Vec<&'ll Value>,
         cx: &'a CodegenCx<'ll, 'b>,
         alloc: &'a Allocation,
         range: Range<usize>,
@@ -73,8 +74,8 @@ pub(crate) fn const_alloc_to_llvm<'ll>(
                 cx.const_bytes(bytes)
             }
             InitChunk::Uninit(range) => {
-                let len = range.end - range.start;
-                cx.const_undef(cx.type_byte_array(len))
+                let len = range.end.bytes() - range.start.bytes();
+                cx.const_undef(cx.type_array(cx.type_i8(), len))
             }
         };
 
@@ -151,13 +152,13 @@ pub(crate) fn const_alloc_to_llvm<'ll>(
     // is a valid C string. LLVM only considers bare arrays for this optimization,
     // not arrays wrapped in a struct. LLVM handles this at:
     // https://github.com/rust-lang/llvm-project/blob/acaea3d2bb8f351b740db7ebce7d7a40b9e21488/llvm/lib/Target/TargetLoweringObjectFile.cpp#L249-L280
-    if let &[data] = &*llvals { data } else { cx.const_packed_struct(&llvals) }
+    if let &[data] = &*llvals { data } else { cx.const_struct(&llvals, true) }
 }
 
 fn codegen_static_initializer<'ll, 'tcx>(
     cx: &CodegenCx<'ll, 'tcx>,
     def_id: DefId,
-) -> Result<(Value<'ll>, ConstAllocation<'tcx>), ErrorHandled> {
+) -> Result<(&'ll Value, ConstAllocation<'tcx>), ErrorHandled> {
     let alloc = cx.tcx.eval_static_initializer(def_id)?;
     let attrs = cx.tcx.codegen_fn_attrs(def_id);
     // FIXME(jchlanda) Decide if this could be better served by `ctor` crate. See the discussion
@@ -176,7 +177,7 @@ fn codegen_static_initializer<'ll, 'tcx>(
     Ok((const_alloc_to_llvm(cx, alloc.inner(), IsStatic::Yes, is_in_init_fini), alloc))
 }
 
-fn set_global_alignment<'ll>(cx: &CodegenCx<'ll, '_>, gv: Value<'ll>, mut align: Align) {
+fn set_global_alignment<'ll>(cx: &CodegenCx<'ll, '_>, gv: &'ll Value, mut align: Align) {
     // The target may require greater alignment for globals than the type does.
     // Note: GCC and Clang also allow `__attribute__((aligned))` on variables,
     // which can force it to be smaller. Rust doesn't support this yet.
@@ -189,17 +190,17 @@ fn set_global_alignment<'ll>(cx: &CodegenCx<'ll, '_>, gv: Value<'ll>, mut align:
 fn check_and_apply_linkage<'ll, 'tcx>(
     cx: &CodegenCx<'ll, 'tcx>,
     attrs: &CodegenFnAttrs,
-    llty: Type<'ll>,
+    llty: &'ll Type,
     sym: &str,
     def_id: DefId,
-) -> Value<'ll> {
+) -> &'ll Value {
     if let Some(linkage) = attrs.import_linkage {
         debug!("get_static: sym={} linkage={:?}", sym, linkage);
 
         let mut should_sign = false;
         // Declare a symbol `foo`. If `foo` is an extern_weak symbol, we declare
         // an extern_weak function, otherwise a global with the desired linkage.
-        let actual_global = if matches!(attrs.import_linkage, Some(Linkage::ExternalWeak)) {
+        let g1 = if matches!(attrs.import_linkage, Some(Linkage::ExternalWeak)) {
             // An `extern_weak` function is represented as an `Option<unsafe extern ...>`,
             // we extract the function signature and declare it as an extern_weak function
             // instead of an extern_weak i8.
@@ -208,44 +209,26 @@ fn check_and_apply_linkage<'ll, 'tcx>(
                 && cx.tcx.is_lang_item(struct_def.did(), LangItem::Option)
                 && let ty::FnPtr(sig, header) = args.type_at(0).kind()
             {
-                let fn_sig = sig.with(header);
+                let fn_sig = sig.with(*header);
                 let fn_abi = cx.fn_abi_of_fn_ptr(fn_sig, ty::List::empty());
                 // Decide if the initializer needs to be signed
-                if cx.sess().pointer_authentication_functions().is_some()
+                if cx.sess().pointer_authentication()
                     && matches!(fn_sig.abi(), ExternAbi::C { .. } | ExternAbi::System { .. })
                 {
                     should_sign = true;
                 }
-                cx.declare_fn(sym, fn_abi, None)
+                cx.declare_fn(sym, &fn_abi, None)
             } else {
                 cx.declare_global(sym, cx.type_i8())
             }
         } else {
             cx.declare_global(sym, cx.type_i8())
         };
-        llvm::set_linkage(actual_global, base::linkage_to_llvm(linkage));
+        llvm::set_linkage(g1, base::linkage_to_llvm(linkage));
 
         // Normally this is done in `get_static_inner`, but when as we generate an internal global,
         // it will apply the dso_local to the internal global instead, so do it here, too.
-        cx.assume_dso_local(actual_global, true);
-
-        // Sign the function pointer that is used to initialize the global
-        let initializer = if should_sign {
-            let schema = cx
-                .tcx
-                .sess
-                .pointer_authentication_functions()
-                .expect("pointer authentication functions must be available when signing");
-
-            const_ptr_auth(
-                actual_global,
-                schema.key as u32,
-                schema.constant_discriminator as u64,
-                None, /* address_diversity */
-            )
-        } else {
-            actual_global
-        };
+        cx.assume_dso_local(g1, true);
 
         // Declare an internal global `extern_with_linkage_foo` which
         // is initialized with the address of `foo`. If `foo` is
@@ -255,19 +238,33 @@ fn check_and_apply_linkage<'ll, 'tcx>(
         // zero.
         let real_name =
             format!("_rust_extern_with_linkage_{:016x}_{sym}", cx.tcx.stable_crate_id(LOCAL_CRATE));
-        let pointer_global =
-            cx.define_global(&real_name, cx.val_ty(initializer)).unwrap_or_else(|| {
-                cx.sess().dcx().emit_fatal(SymbolAlreadyDefined {
-                    span: cx.tcx.def_span(def_id),
-                    symbol_name: sym,
-                })
-            });
-        llvm::set_linkage(pointer_global, llvm::Linkage::InternalLinkage);
-        llvm::set_unnamed_address(pointer_global, llvm::UnnamedAddr::Global);
+        let g2 = cx.define_global(&real_name, llty).unwrap_or_else(|| {
+            cx.sess().dcx().emit_fatal(SymbolAlreadyDefined {
+                span: cx.tcx.def_span(def_id),
+                symbol_name: sym,
+            })
+        });
+        llvm::set_linkage(g2, llvm::Linkage::InternalLinkage);
+        llvm::set_unnamed_address(g2, llvm::UnnamedAddr::Global);
 
-        llvm::set_initializer(pointer_global, initializer);
+        // Sign the function pointer that is used to initialize the global
+        let initializer = if should_sign {
+            let key: u32 = 0;
+            let discriminator: u64 = 0;
 
-        pointer_global
+            const_ptr_auth(
+                cx.const_bitcast(g1, llty),
+                key,
+                discriminator,
+                None, /* address_diversity */
+            )
+        } else {
+            g1
+        };
+
+        llvm::set_initializer(g2, initializer);
+
+        g2
     } else if cx.tcx.sess.target.arch == Arch::X86
         && common::is_using_dlltool(&cx.tcx.sess.target)
         && let Some(dllimport) = crate::common::get_dllimport(cx.tcx, def_id, sym)
@@ -281,11 +278,11 @@ fn check_and_apply_linkage<'ll, 'tcx>(
 }
 
 impl<'ll> CodegenCx<'ll, '_> {
-    pub(crate) fn const_bitcast(&self, val: Value<'ll>, ty: Type<'ll>) -> Value<'ll> {
+    pub(crate) fn const_bitcast(&self, val: &'ll Value, ty: &'ll Type) -> &'ll Value {
         unsafe { llvm::LLVMConstBitCast(val, ty) }
     }
 
-    pub(crate) fn const_pointercast(&self, val: Value<'ll>, ty: Type<'ll>) -> Value<'ll> {
+    pub(crate) fn const_pointercast(&self, val: &'ll Value, ty: &'ll Type) -> &'ll Value {
         unsafe { llvm::LLVMConstPointerCast(val, ty) }
     }
 
@@ -295,16 +292,17 @@ impl<'ll> CodegenCx<'ll, '_> {
     /// Fails if a symbol with the given name already exists.
     pub(crate) fn static_addr_of_mut(
         &self,
-        cv: Value<'ll>,
+        cv: &'ll Value,
         align: Align,
         kind: Option<&str>,
-    ) -> Value<'ll> {
+    ) -> &'ll Value {
         let gv = match kind {
             Some(kind) if !self.tcx.sess.fewer_names() => {
                 let name = self.generate_local_symbol_name(kind);
-                self.define_global(&name, self.val_ty(cv)).unwrap_or_else(|| {
+                let gv = self.define_global(&name, self.val_ty(cv)).unwrap_or_else(|| {
                     bug!("symbol `{}` is already defined", name);
-                })
+                });
+                gv
             }
             _ => self.define_global("", self.val_ty(cv)).unwrap_or_else(|| {
                 bug!("anonymous global symbol is already defined");
@@ -322,10 +320,10 @@ impl<'ll> CodegenCx<'ll, '_> {
     /// The returned global variable is a pointer in the default address space for globals.
     pub(crate) fn static_addr_of_impl(
         &self,
-        cv: Value<'ll>,
+        cv: &'ll Value,
         align: Align,
         kind: Option<&str>,
-    ) -> Value<'ll> {
+    ) -> &'ll Value {
         if let Some(&gv) = self.const_globals.borrow().get(&cv) {
             unsafe {
                 // Upgrade the alignment in cases where the same constant is used with different
@@ -345,7 +343,7 @@ impl<'ll> CodegenCx<'ll, '_> {
     }
 
     #[instrument(level = "debug", skip(self))]
-    pub(crate) fn get_static(&self, def_id: DefId) -> Value<'ll> {
+    pub(crate) fn get_static(&self, def_id: DefId) -> &'ll Value {
         let instance = Instance::mono(self.tcx, def_id);
         trace!(?instance);
 
@@ -357,13 +355,13 @@ impl<'ll> CodegenCx<'ll, '_> {
         } else {
             let ty = instance.ty(self.tcx, self.typing_env());
             trace!(?ty);
-            self.type_byte_array(self.layout_of(ty).size)
+            self.layout_of(ty).llvm_type(self)
         };
         self.get_static_inner(def_id, llty)
     }
 
     #[instrument(level = "debug", skip(self, llty))]
-    fn get_static_inner(&self, def_id: DefId, llty: Type<'ll>) -> Value<'ll> {
+    fn get_static_inner(&self, def_id: DefId, llty: &'ll Type) -> &'ll Value {
         let instance = Instance::mono(self.tcx, def_id);
         if let Some(&g) = self.instances.borrow().get(&instance) {
             trace!("used cached value");
@@ -473,7 +471,7 @@ impl<'ll> CodegenCx<'ll, '_> {
     fn codegen_static_item(&mut self, def_id: DefId) {
         assert!(
             llvm::LLVMGetInitializer(
-                self.instances.borrow().get(&Instance::mono(self.tcx, def_id)).copied().unwrap()
+                self.instances.borrow().get(&Instance::mono(self.tcx, def_id)).unwrap()
             )
             .is_none()
         );
@@ -677,20 +675,20 @@ impl<'ll> CodegenCx<'ll, '_> {
     }
 
     /// Add a global value to a list to be stored in the `llvm.used` variable, an array of ptr.
-    pub(crate) fn add_used_global(&mut self, global: Value<'ll>) {
+    pub(crate) fn add_used_global(&mut self, global: &'ll Value) {
         self.used_statics.push(global);
     }
 
     /// Add a global value to a list to be stored in the `llvm.compiler.used` variable,
     /// an array of ptr.
-    pub(crate) fn add_compiler_used_global(&self, global: Value<'ll>) {
+    pub(crate) fn add_compiler_used_global(&self, global: &'ll Value) {
         self.compiler_used_statics.borrow_mut().push(global);
     }
 
     // We do our best here to match what Clang does when compiling Objective-C natively.
     // See Clang's `CGObjCCommonMac::CreateCStringLiteral`:
     // https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/clang/lib/CodeGen/CGObjCMac.cpp#L4134
-    fn define_objc_classname(&self, classname: &str) -> Value<'ll> {
+    fn define_objc_classname(&self, classname: &str) -> &'ll Value {
         assert_eq!(self.objc_abi_version(), 1);
 
         let llval = self.null_terminate_const_bytes(classname.as_bytes());
@@ -699,7 +697,7 @@ impl<'ll> CodegenCx<'ll, '_> {
         let g = self.define_global(&sym, llty).unwrap_or_else(|| {
             bug!("symbol `{}` is already defined", sym);
         });
-        set_global_alignment(self, g, Align::ONE);
+        set_global_alignment(self, g, self.tcx.data_layout.i8_align);
         llvm::set_initializer(g, llval);
         llvm::set_linkage(g, llvm::Linkage::PrivateLinkage);
         llvm::set_section(g, c"__TEXT,__cstring,cstring_literals");
@@ -713,7 +711,7 @@ impl<'ll> CodegenCx<'ll, '_> {
     // We do our best here to match what Clang does when compiling Objective-C natively.
     // See Clang's `ObjCNonFragileABITypesHelper`:
     // https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/clang/lib/CodeGen/CGObjCMac.cpp#L6052
-    fn get_objc_class_t(&self) -> Type<'ll> {
+    fn get_objc_class_t(&self) -> &'ll Type {
         if let Some(class_t) = self.objc_class_t.get() {
             return class_t;
         }
@@ -728,7 +726,10 @@ impl<'ll> CodegenCx<'ll, '_> {
         //     struct class_ro_t* ro;
         // }
 
-        let class_t = self.type_named_struct("struct._class_t", &[self.type_ptr(); 5]);
+        let class_t = self.type_named_struct("struct._class_t");
+        let els = [self.type_ptr(); 5];
+        let packed = false;
+        self.set_struct_body(class_t, &els, packed);
 
         self.objc_class_t.set(Some(class_t));
         class_t
@@ -738,7 +739,7 @@ impl<'ll> CodegenCx<'ll, '_> {
     // deduplicate references within a CGU, but we need a reference definition in each referencing
     // CGU. All attempts at using external references to a single reference definition result in
     // linker errors.
-    fn get_objc_classref(&self, classname: Symbol) -> Value<'ll> {
+    fn get_objc_classref(&self, classname: Symbol) -> &'ll Value {
         let mut classrefs = self.objc_classrefs.borrow_mut();
         if let Some(classref) = classrefs.get(&classname).copied() {
             return classref;
@@ -754,7 +755,7 @@ impl<'ll> CodegenCx<'ll, '_> {
                 let g = self.define_global(&sym, llty).unwrap_or_else(|| {
                     bug!("symbol `{}` is already defined", sym);
                 });
-                set_global_alignment(self, g, self.tcx.data_layout.pointer_align());
+                set_global_alignment(self, g, self.tcx.data_layout.pointer_align().abi);
                 llvm::set_initializer(g, llval);
                 llvm::set_linkage(g, llvm::Linkage::PrivateLinkage);
                 llvm::set_section(g, c"__OBJC,__cls_refs,literal_pointers,no_dead_strip");
@@ -774,7 +775,7 @@ impl<'ll> CodegenCx<'ll, '_> {
                 let g = self.define_global(&sym, llty).unwrap_or_else(|| {
                     bug!("symbol `{}` is already defined", sym);
                 });
-                set_global_alignment(self, g, self.tcx.data_layout.pointer_align());
+                set_global_alignment(self, g, self.tcx.data_layout.pointer_align().abi);
                 llvm::set_initializer(g, llval);
                 llvm::set_linkage(g, llvm::Linkage::InternalLinkage);
                 llvm::set_section(g, c"__DATA,__objc_classrefs,regular,no_dead_strip");
@@ -796,7 +797,7 @@ impl<'ll> CodegenCx<'ll, '_> {
     // Newer versions of Apple Clang generate calls to `@"objc_msgSend$methname"` selector stub
     // functions. We don't currently do that. The code we generate is closer to what Apple Clang
     // generates with the `-fno-objc-msgsend-selector-stubs` option.
-    fn get_objc_selref(&self, methname: Symbol) -> Value<'ll> {
+    fn get_objc_selref(&self, methname: Symbol) -> &'ll Value {
         let mut selrefs = self.objc_selrefs.borrow_mut();
         if let Some(selref) = selrefs.get(&methname).copied() {
             return selref;
@@ -812,7 +813,7 @@ impl<'ll> CodegenCx<'ll, '_> {
         let methname_g = self.define_global(&methname_sym, methname_llty).unwrap_or_else(|| {
             bug!("symbol `{}` is already defined", methname_sym);
         });
-        set_global_alignment(self, methname_g, Align::ONE);
+        set_global_alignment(self, methname_g, self.tcx.data_layout.i8_align);
         llvm::set_initializer(methname_g, methname_llval);
         llvm::set_linkage(methname_g, llvm::Linkage::PrivateLinkage);
         llvm::set_section(
@@ -837,7 +838,7 @@ impl<'ll> CodegenCx<'ll, '_> {
         let selref_g = self.define_global(&selref_sym, selref_llty).unwrap_or_else(|| {
             bug!("symbol `{}` is already defined", selref_sym);
         });
-        set_global_alignment(self, selref_g, self.tcx.data_layout.pointer_align());
+        set_global_alignment(self, selref_g, self.tcx.data_layout.pointer_align().abi);
         llvm::set_initializer(selref_g, selref_llval);
         llvm::set_externally_initialized(selref_g, true);
         llvm::set_linkage(
@@ -877,22 +878,23 @@ impl<'ll> CodegenCx<'ll, '_> {
         //     struct _objc_symtab* symtab; // Null without class or category definitions.
         //  }
 
+        let llty = self.type_named_struct("struct._objc_module");
         let i32_llty = self.type_i32();
         let ptr_llty = self.type_ptr();
-        let llty = self
-            .type_named_struct("struct._objc_module", &[i32_llty, i32_llty, ptr_llty, ptr_llty]);
+        let packed = false;
+        self.set_struct_body(llty, &[i32_llty, i32_llty, ptr_llty, ptr_llty], packed);
 
-        let version = self.const_u32(7);
-        let size = self.const_u32(16);
+        let version = self.const_uint(i32_llty, 7);
+        let size = self.const_uint(i32_llty, 16);
         let name = self.define_objc_classname("");
         let symtab = self.const_null(ptr_llty);
         let llval = crate::common::named_struct(llty, &[version, size, name, symtab]);
 
         let sym = "OBJC_MODULES";
-        let g = self.define_global(sym, llty).unwrap_or_else(|| {
+        let g = self.define_global(&sym, llty).unwrap_or_else(|| {
             bug!("symbol `{}` is already defined", sym);
         });
-        set_global_alignment(self, g, self.tcx.data_layout.pointer_align());
+        set_global_alignment(self, g, self.tcx.data_layout.pointer_align().abi);
         llvm::set_initializer(g, llval);
         llvm::set_linkage(g, llvm::Linkage::PrivateLinkage);
         llvm::set_section(g, c"__OBJC,__module_info,regular,no_dead_strip");
@@ -906,7 +908,7 @@ impl<'ll> StaticCodegenMethods for CodegenCx<'ll, '_> {
     ///
     /// The pointer will always be in the default address space. If global variables default to a
     /// different address space, an addrspacecast is inserted.
-    fn static_addr_of(&self, alloc: ConstAllocation<'_>, kind: Option<&str>) -> Value<'ll> {
+    fn static_addr_of(&self, alloc: ConstAllocation<'_>, kind: Option<&str>) -> &'ll Value {
         // FIXME: should we cache `const_alloc_to_llvm` to avoid repeating this for the
         // same `ConstAllocation`?
         let cv = const_alloc_to_llvm(self, alloc.inner(), IsStatic::No, IsInitOrFini::No);

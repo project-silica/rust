@@ -3,8 +3,7 @@
     clippy::let_unit_value,
     clippy::match_single_binding,
     clippy::needless_return,
-    clippy::uninlined_format_args,
-    clippy::unnecessary_as_slice
+    clippy::uninlined_format_args
 )]
 
 use std::collections::HashMap;

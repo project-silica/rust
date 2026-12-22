@@ -1,6 +1,6 @@
 #![warn(clippy::slow_vector_initialization)]
 #![allow(clippy::useless_vec)]
-#![expect(clippy::manual_repeat_n, clippy::new_instead_of_clear)]
+#![expect(clippy::manual_repeat_n)]
 
 use std::iter::repeat;
 

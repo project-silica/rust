@@ -1,7 +1,6 @@
 //@only-target: windows # Uses win32 api functions
 // We are making scheduler assumptions here.
-//@compile-flags: -Zmiri-fixed-schedule
-//@run-native
+//@compile-flags: -Zmiri-deterministic-concurrency
 
 use std::os::windows::io::IntoRawHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,16 +12,6 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 #[derive(Copy, Clone)]
 struct UnsafeSendWrapper<T>(T);
 unsafe impl<T> Send for UnsafeSendWrapper<T> {}
-
-fn yield_now() {
-    if cfg!(miri) {
-        // We control the scheduler so we know this is enough.
-        thread::yield_now();
-    } else {
-        // Without scheduler control, we hope that sleeping a bit is enough.
-        thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
 
 fn main() {
     static FLAG: AtomicBool = AtomicBool::new(false);
@@ -44,7 +33,7 @@ fn main() {
     let waiter2 = thread::spawn(waiter);
 
     // this yield ensures `waiter1` & `waiter2` are blocked on `blocker` by this point
-    yield_now();
+    thread::yield_now();
 
     FLAG.store(true, Ordering::Relaxed);
 

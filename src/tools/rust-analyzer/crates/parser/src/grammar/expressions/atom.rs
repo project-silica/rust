@@ -29,16 +29,6 @@ pub(crate) const LITERAL_FIRST: TokenSet = TokenSet::new(&[
     C_STRING,
 ]);
 
-pub(crate) const BUILTINS: TokenSet = TokenSet::new(&[
-    T![offset_of],
-    T![format_args],
-    T![asm],
-    T![global_asm],
-    T![naked_asm],
-    T![include_bytes],
-    T![cfg],
-]);
-
 pub(crate) fn literal(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     if !p.at_ts(LITERAL_FIRST) {
         return None;
@@ -50,7 +40,7 @@ pub(crate) fn literal(p: &mut Parser<'_>) -> Option<CompletedMarker> {
 
 // E.g. for after the break in `if break {}`, this should not match
 pub(super) const ATOM_EXPR_FIRST: TokenSet =
-    LITERAL_FIRST.union(paths::PATH_FIRST).union(BUILTINS).union(TokenSet::new(&[
+    LITERAL_FIRST.union(paths::PATH_FIRST).union(TokenSet::new(&[
         T!['('],
         T!['{'],
         T!['['],
@@ -78,7 +68,7 @@ pub(super) const ATOM_EXPR_FIRST: TokenSet =
     ]));
 
 pub(in crate::grammar) const EXPR_RECOVERY_SET: TokenSet =
-    TokenSet::new(&[T!['('], T!['}'], T![')'], T![']'], T![,]]);
+    TokenSet::new(&[T!['}'], T![')'], T![']'], T![,]]);
 
 pub(super) fn atom_expr(
     p: &mut Parser<'_>,
@@ -87,7 +77,7 @@ pub(super) fn atom_expr(
     if let Some(m) = literal(p) {
         return Some((m, BlockLike::NotBlock));
     }
-    if p.at_builtin_ts(BUILTINS) {
+    if p.at_contextual_kw(T![builtin]) && p.nth_at(1, T![#]) {
         return Some((builtin_expr(p)?, BlockLike::NotBlock));
     }
     if paths::is_path_start(p) {
@@ -258,14 +248,15 @@ fn tuple_expr(p: &mut Parser<'_>) -> CompletedMarker {
 
 // test builtin_expr
 // fn foo() {
-//     k#asm("");
-//     k#format_args("", 0, 1, a = 2 + 3, a + b);
-//     k#offset_of(Foo, bar.baz.0);
-//     k#cfg(any(true, x = "y"));
+//     builtin#asm("");
+//     builtin#format_args("", 0, 1, a = 2 + 3, a + b);
+//     builtin#offset_of(Foo, bar.baz.0);
 // }
 fn builtin_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     let m = p.start();
-    if p.eat_builtin_kw(T![offset_of]) {
+    p.bump_remap(T![builtin]);
+    p.bump(T![#]);
+    if p.eat_contextual_kw(T![offset_of]) {
         p.expect(T!['(']);
         type_(p);
         p.expect(T![,]);
@@ -276,7 +267,7 @@ fn builtin_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
         let wrapped_in_parens = p.eat(T!['(']);
         // test offset_of_parens
         // fn foo() {
-        //     k#offset_of(Foo, (bar.baz.0));
+        //     builtin#offset_of(Foo, (bar.baz.0));
         // }
         while !p.at(EOF) && !p.at(T![')']) {
             name_ref_mod_path_or_index(p);
@@ -289,10 +280,10 @@ fn builtin_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
             p.expect(T![')']);
         }
         Some(m.complete(p, OFFSET_OF_EXPR))
-    } else if p.eat_builtin_kw(T![format_args]) {
+    } else if p.eat_contextual_kw(T![format_args]) {
         // test format_args_named_arg_keyword
         // fn main() {
-        //     k#format_args("{type}", type=1);
+        //     builtin#format_args("{type}", type=1);
         // }
         p.expect(T!['(']);
         expr(p);
@@ -316,27 +307,21 @@ fn builtin_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
         }
         p.expect(T![')']);
         Some(m.complete(p, FORMAT_ARGS_EXPR))
-    } else if p.eat_builtin_kw(T![asm])
-        || p.eat_builtin_kw(T![global_asm])
-        || p.eat_builtin_kw(T![naked_asm])
+    } else if p.eat_contextual_kw(T![asm])
+        || p.eat_contextual_kw(T![global_asm])
+        || p.eat_contextual_kw(T![naked_asm])
     {
         // test asm_kinds
         // fn foo() {
-        //     k#asm("");
-        //     k#global_asm("");
-        //     k#naked_asm("");
+        //     builtin#asm("");
+        //     builtin#global_asm("");
+        //     builtin#naked_asm("");
         // }
         parse_asm_expr(p, m)
-    } else if p.eat_builtin_kw(T![include_bytes]) {
+    } else if p.eat_contextual_kw(T![include_bytes]) {
         // test include_bytes
-        // fn foo() { k#include_bytes }
+        // fn foo() { builtin # include_bytes }
         Some(m.complete(p, INCLUDE_BYTES_EXPR))
-    } else if p.eat_builtin_kw(T![cfg]) {
-        p.expect(T!['(']);
-        attributes::cfg_predicate(p);
-        p.eat(T![,]);
-        p.expect(T![')']);
-        Some(m.complete(p, CFG_PRED_EXPR))
     } else {
         m.abandon(p);
         None
@@ -345,7 +330,7 @@ fn builtin_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
 
 // test asm_expr
 // fn foo() {
-//     k#asm(
+//     builtin#asm(
 //         "mov {tmp}, {x}",
 //         "shl {tmp}, 1",
 //         "shl {x}, 2",
@@ -369,7 +354,7 @@ pub(crate) fn parse_asm_expr(p: &mut Parser<'_>, m: Marker) -> Option<CompletedM
 
         let op_n = p.start();
         // test asm_piece_attr
-        // k#global_asm("", #[cfg(false)] options())
+        // builtin # global_asm("", #[cfg(false)] options())
         attributes::outer_attrs(p);
 
         // Parse clobber_abi
@@ -392,7 +377,7 @@ pub(crate) fn parse_asm_expr(p: &mut Parser<'_>, m: Marker) -> Option<CompletedM
         if p.current().is_any_identifier() && p.nth_at(1, T![=]) {
             // test asm_keyword_name
             // fn foo() {
-            //     k#asm("", fn = const 0);
+            //     builtin # asm("", fn = const 0);
             // }
             name_any_identifier(p);
             p.bump(T![=]);
@@ -423,7 +408,7 @@ pub(crate) fn parse_asm_expr(p: &mut Parser<'_>, m: Marker) -> Option<CompletedM
         } else if p.eat_contextual_kw(T![label]) {
             // test asm_label
             // fn foo() {
-            //     k#asm("", label {});
+            //     builtin#asm("", label {});
             // }
             dir_spec.abandon(p);
             block_expr(p);
@@ -437,7 +422,7 @@ pub(crate) fn parse_asm_expr(p: &mut Parser<'_>, m: Marker) -> Option<CompletedM
         } else if p.eat_contextual_kw(T![sym]) {
             // test asm_sym_paren
             // fn foo() {
-            //     k#asm("", f = sym (foo::bar));
+            //     builtin#asm("", f = sym (foo::bar));
             // }
             dir_spec.abandon(p);
             if p.at(T!['(']) {
@@ -467,7 +452,7 @@ pub(crate) fn parse_asm_expr(p: &mut Parser<'_>, m: Marker) -> Option<CompletedM
                 p.error("expected asm operand");
                 // test_err bad_asm_expr
                 // fn foo() {
-                //     k#asm(
+                //     builtin#asm(
                 //         label crashy = { return; }
                 //     );
                 // }

@@ -16,7 +16,7 @@ declare_clippy_lint! {
     /// and suggest calling `count_bytes()` instead.
     ///
     /// ### Why is this bad?
-    /// `libc::strlen` is an unsafe function, which we don't need to call
+    /// libc::strlen is an unsafe function, which we don't need to call
     /// if all we want to know is the length of the c-string.
     ///
     /// ### Example
@@ -63,12 +63,12 @@ impl<'tcx> LateLintPass<'tcx> for StrlenOnCStrings {
             && typeck
                 .expr_ty_adjusted(self_arg)
                 .peel_refs()
-                .is_lang_item(cx.tcx, LangItem::CStr)
+                .is_lang_item(cx, LangItem::CStr)
         {
             let ty = typeck.expr_ty(self_arg).peel_refs();
             let ty_kind = if ty.is_diag_item(cx, sym::cstring_type) {
                 "`CString` value"
-            } else if ty.is_lang_item(cx.tcx, LangItem::CStr) {
+            } else if ty.is_lang_item(cx, LangItem::CStr) {
                 "`CStr` value"
             } else {
                 "type that dereferences to `CStr`"

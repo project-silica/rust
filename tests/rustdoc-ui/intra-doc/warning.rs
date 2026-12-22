@@ -71,10 +71,9 @@ pub struct C;
 #[doc = "single line with \"escaping\" [error]"] //~ WARNING `error`
 pub struct D;
 
-/// Item docs.
+/// Item docs. //~ WARNING `error`
 #[doc="Hello there!"]
 /// [error]
-//~^ WARNING `error`
 pub struct E;
 
 ///

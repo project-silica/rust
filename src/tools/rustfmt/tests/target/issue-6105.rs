@@ -1,3 +1,1 @@
-//@ rustfmt-edition: 2021
-
-const _: () = k#offset_of(x, x);
+const _: () = builtin # offset_of(x, x);

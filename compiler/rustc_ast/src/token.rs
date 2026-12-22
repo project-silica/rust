@@ -231,7 +231,7 @@ impl Lit {
     /// `Parser::eat_token_lit` (excluding unary negation).
     pub fn from_token(token: &Token) -> Option<Lit> {
         match token.uninterpolate().kind {
-            Ident(name, IdentKind::Normal | IdentKind::ForcedKeyword) if name.is_bool_lit() => {
+            Ident(name, IdentKind::Normal) if name.is_bool_lit() => {
                 Some(Lit::new(Bool, name, None))
             }
             Literal(token_lit) => Some(token_lit),
@@ -313,12 +313,10 @@ pub fn ident_can_begin_expr(name: Symbol, span: Span, kind: IdentKind) -> bool {
     // WARNING: Take care when modifying this function! It will change the stable(!) set of
     //          tokens that are allowed to match an `expr` nonterminal which is user observable.
 
-    // NOTE: We don't care about forced keywords that are gated behind `internal_syntax`.
-
     let ident_token = Token::new(Ident(name, kind), span);
 
-    // NOTE: We officially no longer support box expressions (#108471),
-    // but `box` is still reserved for future use.
+    // FIXME: Remove `box` from this list given we officially no longer support box expressions
+    //        (#108471) (needs lang FCP as it affects stable macro matching behavior).
     !ident_token.is_reserved_ident()
         || ident_token.is_path_segment_keyword()
         || [
@@ -352,8 +350,6 @@ fn ident_can_begin_type(name: Symbol, span: Span, kind: IdentKind) -> bool {
     // WARNING: Take care when modifying this function! It will change the stable(!) set of
     //          tokens that are allowed to match an `ty` nonterminal which is user observable.
 
-    // NOTE: We don't care about forced keywords that are gated behind `internal_syntax`.
-
     let ident_token = Token::new(Ident(name, kind), span);
 
     !ident_token.is_reserved_ident()
@@ -366,7 +362,6 @@ fn ident_can_begin_type(name: Symbol, span: Span, kind: IdentKind) -> bool {
 pub enum IdentKind {
     Normal,
     Raw,
-    ForcedKeyword,
 }
 
 impl IdentKind {
@@ -374,15 +369,12 @@ impl IdentKind {
         match self {
             IdentKind::Normal => IdentPrintMode::Normal,
             IdentKind::Raw => IdentPrintMode::RawIdent,
-            IdentKind::ForcedKeyword => IdentPrintMode::ForcedKeywordIdent,
         }
     }
-
     pub fn to_print_mode_lifetime(self) -> IdentPrintMode {
         match self {
             IdentKind::Normal => IdentPrintMode::Normal,
             IdentKind::Raw => IdentPrintMode::RawLifetime,
-            IdentKind::ForcedKeyword => unreachable!(),
         }
     }
 }
@@ -645,10 +637,7 @@ impl Token {
         Token::new(TokenKind::Question, DUMMY_SP)
     }
 
-    /// Recovers a `Token` from an `Ident`.
-    ///
-    /// This creates a raw identifier if necessary.
-    /// It will never create a forced keyword.
+    /// Recovers a `Token` from an `Ident`. This creates a raw identifier if necessary.
     pub fn from_ast_ident(ident: sp::Ident) -> Self {
         let kind = if ident.is_raw_guess() { IdentKind::Raw } else { IdentKind::Normal };
         Token::new(Ident(ident.name, kind), ident.span)
@@ -774,7 +763,7 @@ impl Token {
     pub fn can_begin_const_arg(&self) -> bool {
         match self.kind {
             OpenBrace | Literal(..) | Minus => true,
-            Ident(name, IdentKind::Normal | IdentKind::ForcedKeyword) if name.is_bool_lit() => true,
+            Ident(name, IdentKind::Normal) if name.is_bool_lit() => true,
             OpenInvisible(InvisibleOrigin::MetaVar(
                 MetaVarKind::Expr { .. } | MetaVarKind::Block | MetaVarKind::Literal,
             )) => true,
@@ -823,7 +812,7 @@ impl Token {
     pub fn can_begin_literal_maybe_minus(&self) -> bool {
         match self.uninterpolate().kind {
             Literal(..) | Minus => true,
-            Ident(name, IdentKind::Normal | IdentKind::ForcedKeyword) if name.is_bool_lit() => true,
+            Ident(name, IdentKind::Normal) if name.is_bool_lit() => true,
             OpenInvisible(InvisibleOrigin::MetaVar(mv_kind)) => match mv_kind {
                 MetaVarKind::Literal => true,
                 MetaVarKind::Expr { can_begin_literal_maybe_minus, .. } => {
@@ -940,10 +929,6 @@ impl Token {
         self.non_raw_ident().is_some_and(|id| id.name == kw)
     }
 
-    pub fn is_forced_keyword(&self, kw: Symbol) -> bool {
-        self.ident().is_some_and(|(id, kind)| kind == IdentKind::ForcedKeyword && id.name == kw)
-    }
-
     /// Returns `true` if the token is a given keyword, `kw` or if `case` is `Insensitive` and this
     /// token is an identifier equal to `kw` ignoring the case.
     pub fn is_keyword_case(&self, kw: Symbol, case: Case) -> bool {
@@ -977,7 +962,7 @@ impl Token {
 
     /// Returns `true` if the token is either a special identifier or a keyword.
     pub fn is_reserved_ident(&self) -> bool {
-        self.ident().is_some_and(|(id, kind)| ident_of_kind_is_reserved(id, kind))
+        self.non_raw_ident().is_some_and(sp::Ident::is_reserved)
     }
 
     pub fn is_non_reserved_ident(&self) -> bool {
@@ -985,13 +970,15 @@ impl Token {
     }
 
     pub fn non_reserved_ident(&self) -> Option<sp::Ident> {
-        self.ident().filter(|&(id, kind)| !ident_of_kind_is_reserved(id, kind)).map(|(id, _)| id)
+        self.ident()
+            .filter(|&(id, kind)| kind == IdentKind::Raw || !id.is_reserved())
+            .map(|(id, _)| id)
     }
 
     /// If this token is a non-raw identifier, return the identifier in question.
     pub fn non_raw_ident(&self) -> Option<sp::Ident> {
         match self.ident() {
-            Some((id, IdentKind::Normal | IdentKind::ForcedKeyword)) => Some(id),
+            Some((id, IdentKind::Normal)) => Some(id),
             _ => None,
         }
     }
@@ -1112,14 +1099,6 @@ impl PartialEq<TokenKind> for Token {
     #[inline]
     fn eq(&self, rhs: &TokenKind) -> bool {
         self.kind == *rhs
-    }
-}
-
-pub fn ident_of_kind_is_reserved(id: sp::Ident, kind: IdentKind) -> bool {
-    match kind {
-        IdentKind::Normal => id.is_reserved(),
-        IdentKind::Raw => false,
-        IdentKind::ForcedKeyword => true,
     }
 }
 

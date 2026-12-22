@@ -39,7 +39,7 @@ use rustc_lint_defs::builtin::{TRIVIAL_CASTS, TRIVIAL_NUMERIC_CASTS};
 use rustc_macros::{TypeFoldable, TypeVisitable};
 use rustc_middle::mir::Mutability;
 use rustc_middle::ty::adjustment::AllowTwoPhase;
-use rustc_middle::ty::cast::CastTy;
+use rustc_middle::ty::cast::{CastKind, CastTy};
 use rustc_middle::ty::error::TypeError;
 use rustc_middle::ty::{
     self, Ty, TyCtxt, TypeAndMut, TypeVisitableExt, Unnormalized, VariantDef, elaborate,
@@ -51,22 +51,6 @@ use tracing::{debug, instrument};
 
 use super::FnCtxt;
 use crate::{diagnostics, type_error_struct};
-
-/// Cast Kind. See [RFC 401](https://rust-lang.github.io/rfcs/0401-coercions.html)
-/// (or rustc_hir_typeck/src/cast.rs).
-#[derive(Copy, Clone, Debug)]
-pub enum CastKind {
-    PtrPtrCast,
-    PtrAddrCast,
-    AddrPtrCast,
-    NumericCast,
-    EnumCast,
-    PrimIntCast,
-    U8CharCast,
-    ArrayPtrCast,
-    FnPtrPtrCast,
-    FnPtrAddrCast,
-}
 
 /// Reifies a cast check to be checked once we have full type information for
 /// a function context.
@@ -120,7 +104,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         let t = self.deeply_resolve_ignoring_regions_with_obligations(t);
 
-        Ok(match t.kind() {
+        Ok(match *t.kind() {
             ty::Slice(_) | ty::Str => Some(PointerKind::Length),
             ty::Dynamic(tty, _) => Some(PointerKind::VTable(tty)),
             ty::Adt(def, args) if def.is_struct() => match def.non_enum_variant().tail_opt() {
@@ -168,9 +152,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     .span_delayed_bug(span, format!("`{t:?}` should be sized but is not?"));
                 return Err(guar);
             }
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         })
     }
 }
@@ -245,7 +226,6 @@ pub fn check_cast<'tcx>(
 
     let root_ctxt = crate::TypeckRootCtxt::new(tcx, local_def_id);
     let fn_ctxt = FnCtxt::new(&root_ctxt, param_env, local_def_id);
-    fn_ctxt.write_ty(hir_id, from_ty);
 
     if let Ok(check) = CastCheck::new(
         &fn_ctxt, e, from_ty, to_ty,
@@ -322,8 +302,8 @@ impl<'a, 'tcx> CastCheck<'tcx> {
 
                 if self.cast_ty.is_integral() {
                     if !matches!(self.expr.kind, ExprKind::AddrOf(..))
-                        && let ty::Ref(_, inner_ty, _) = self.expr_ty.kind()
-                        && let ty::Adt(adt_def, _) = inner_ty.kind()
+                        && let ty::Ref(_, inner_ty, _) = *self.expr_ty.kind()
+                        && let ty::Adt(adt_def, _) = *inner_ty.kind()
                         && adt_def.is_enum()
                         && adt_def.is_payloadfree()
                     {
@@ -482,15 +462,15 @@ impl<'a, 'tcx> CastCheck<'tcx> {
 
                 let mut sugg = None;
                 let mut sugg_mutref = false;
-                if let ty::Ref(reg, cast_ty, mutbl) = self.cast_ty.kind() {
-                    if let ty::RawPtr(expr_ty, _) = self.expr_ty.kind()
+                if let ty::Ref(reg, cast_ty, mutbl) = *self.cast_ty.kind() {
+                    if let ty::RawPtr(expr_ty, _) = *self.expr_ty.kind()
                         && fcx.may_coerce(
                             Ty::new_ref(fcx.tcx, fcx.tcx.lifetimes.re_erased, expr_ty, mutbl),
                             self.cast_ty,
                         )
                     {
                         sugg = Some((format!("&{}*", mutbl.prefix_str()), cast_ty == expr_ty));
-                    } else if let ty::Ref(expr_reg, expr_ty, expr_mutbl) = self.expr_ty.kind()
+                    } else if let ty::Ref(expr_reg, expr_ty, expr_mutbl) = *self.expr_ty.kind()
                         && expr_mutbl == Mutability::Not
                         && mutbl == Mutability::Mut
                         && fcx.may_coerce(Ty::new_mut_ref(fcx.tcx, expr_reg, expr_ty), self.cast_ty)
@@ -507,7 +487,7 @@ impl<'a, 'tcx> CastCheck<'tcx> {
                     {
                         sugg = Some((format!("&{}", mutbl.prefix_str()), false));
                     }
-                } else if let ty::RawPtr(_, mutbl) = self.cast_ty.kind()
+                } else if let ty::RawPtr(_, mutbl) = *self.cast_ty.kind()
                     && fcx.may_coerce(
                         Ty::new_ref(fcx.tcx, fcx.tcx.lifetimes.re_erased, self.expr_ty, mutbl),
                         self.cast_ty,
@@ -932,13 +912,14 @@ impl<'a, 'tcx> CastCheck<'tcx> {
     /// directly. coercion-cast is handled in check instead of here.
     fn do_check(&self, fcx: &FnCtxt<'a, 'tcx>) -> Result<CastKind, CastError<'tcx>> {
         use rustc_middle::ty::cast::CastTy::*;
+        use rustc_middle::ty::cast::IntTy::*;
 
         let (t_from, t_cast) = match (CastTy::from_ty(self.expr_ty), CastTy::from_ty(self.cast_ty))
         {
             (Some(t_from), Some(t_cast)) => (t_from, t_cast),
             // Function item types may need to be reified before casts.
             (None, Some(t_cast)) => {
-                match self.expr_ty.kind() {
+                match *self.expr_ty.kind() {
                     ty::FnDef(..) => {
                         // Attempt a coercion to a fn pointer type.
                         let f = fcx.normalize(
@@ -966,7 +947,7 @@ impl<'a, 'tcx> CastCheck<'tcx> {
                     // a cast.
                     ty::Ref(_, inner_ty, mutbl) => {
                         return match t_cast {
-                            Int | CEnum | Bool | Char | Float => match inner_ty.kind() {
+                            Int(_) | Float => match *inner_ty.kind() {
                                 ty::Int(_)
                                 | ty::Uint(_)
                                 | ty::Float(_)
@@ -990,7 +971,7 @@ impl<'a, 'tcx> CastCheck<'tcx> {
             }
             _ => return Err(CastError::NonScalar),
         };
-        if let ty::Adt(adt_def, _) = self.expr_ty.kind()
+        if let ty::Adt(adt_def, _) = *self.expr_ty.kind()
             && !adt_def.did().is_local()
             && adt_def.variants().iter().any(VariantDef::is_field_list_non_exhaustive)
         {
@@ -998,21 +979,19 @@ impl<'a, 'tcx> CastCheck<'tcx> {
         }
         match (t_from, t_cast) {
             // These types have invariants! can't cast into them.
-            (_, CEnum | FnPtr) => Err(CastError::NonScalar),
+            (_, Int(CEnum) | FnPtr) => Err(CastError::NonScalar),
 
             // * -> Bool
-            (_, Bool) => Err(CastError::CastToBool),
+            (_, Int(Bool)) => Err(CastError::CastToBool),
 
             // * -> Char
-            (Int, Char) if self.expr_ty == fcx.tcx.types.u8 => {
-                Ok(CastKind::U8CharCast) // u8-char-cast
-            }
-            (_, Char) => Err(CastError::CastToChar),
+            (Int(U(ty::UintTy::U8)), Int(Char)) => Ok(CastKind::U8CharCast), // u8-char-cast
+            (_, Int(Char)) => Err(CastError::CastToChar),
 
             // prim -> float,ptr
-            (Bool | CEnum | Char, Float) => Err(CastError::NeedViaInt),
+            (Int(Bool) | Int(CEnum) | Int(Char), Float) => Err(CastError::NeedViaInt),
 
-            (Bool | CEnum | Char | Float, Ptr(_)) | (Ptr(_) | FnPtr, Float) => {
+            (Int(Bool) | Int(CEnum) | Int(Char) | Float, Ptr(_)) | (Ptr(_) | FnPtr, Float) => {
                 Err(CastError::IllegalCast)
             }
 
@@ -1020,24 +999,24 @@ impl<'a, 'tcx> CastCheck<'tcx> {
             (Ptr(m_e), Ptr(m_c)) => self.check_ptr_ptr_cast(fcx, m_e, m_c), // ptr-ptr-cast
 
             // ptr-addr-cast
-            (Ptr(m_expr), Int) => self.check_ptr_addr_cast(fcx, m_expr),
+            (Ptr(m_expr), Int(_)) => self.check_ptr_addr_cast(fcx, m_expr),
 
-            (FnPtr, Int) => {
+            (FnPtr, Int(_)) => {
                 // FIXME(#95489): there should eventually be a lint for these casts
                 Ok(CastKind::FnPtrAddrCast)
             }
             // addr-ptr-cast
-            (Int, Ptr(mt)) => self.check_addr_ptr_cast(fcx, mt),
+            (Int(_), Ptr(mt)) => self.check_addr_ptr_cast(fcx, mt),
             // fn-ptr-cast
             (FnPtr, Ptr(mt)) => self.check_fptr_ptr_cast(fcx, mt),
 
             // enum -> int
-            (CEnum, Int) => self.check_enum_cast(fcx),
+            (Int(CEnum), Int(_)) => self.check_enum_cast(fcx),
 
             // prim -> prim
-            (Char | Bool, Int) => Ok(CastKind::PrimIntCast),
+            (Int(Char) | Int(Bool), Int(_)) => Ok(CastKind::PrimIntCast),
 
-            (Int | Float, Int | Float) => Ok(CastKind::NumericCast),
+            (Int(_) | Float, Int(_) | Float) => Ok(CastKind::NumericCast),
         }
     }
 
@@ -1112,7 +1091,8 @@ impl<'a, 'tcx> CastCheck<'tcx> {
                         // This is `fcx.demand_eqtype`, but inlined to give a better error.
                         let cause = fcx.misc(self.span);
                         if fcx
-                            .eq_raw(&cause, fcx.param_env, DefineOpaqueTypes::Yes, src_obj, dst_obj)
+                            .at(&cause, fcx.param_env)
+                            .eq(DefineOpaqueTypes::Yes, src_obj, dst_obj)
                             .map(|infer_ok| fcx.register_infer_ok_obligations(infer_ok))
                             .is_err()
                         {
@@ -1227,7 +1207,7 @@ impl<'a, 'tcx> CastCheck<'tcx> {
 
         if m_expr.mutbl >= m_cast.mutbl
             && let ty::Array(ety, _) = m_expr.ty.kind()
-            && fcx.can_eq(fcx.param_env, ety, m_cast.ty)
+            && fcx.can_eq(fcx.param_env, *ety, m_cast.ty)
         {
             // Due to historical reasons we allow directly casting references of
             // arrays into raw pointers of their element type.
@@ -1244,7 +1224,7 @@ impl<'a, 'tcx> CastCheck<'tcx> {
                 });
 
             // this will report a type mismatch if needed
-            fcx.demand_eqtype(self.span, ety, m_cast.ty);
+            fcx.demand_eqtype(self.span, *ety, m_cast.ty);
             return Ok(CastKind::ArrayPtrCast);
         }
 

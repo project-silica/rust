@@ -13,7 +13,7 @@ use rustc_ast::{
     PatKind, StmtKind, SyntheticAttr, TyKind, token,
 };
 use rustc_ast_pretty::pprust;
-use rustc_attr_ir::target::{AstTarget, Target};
+use rustc_attr_ir::target::Target;
 use rustc_attr_parsing::parser::AllowExprMetavar;
 use rustc_attr_parsing::{
     AttributeParser, AttributeSafety, CFG_TEMPLATE, EvalConfigResult, ShouldEmit,
@@ -23,6 +23,7 @@ use rustc_data_structures::flat_map_in_place::FlatMapInPlace;
 use rustc_errors::PResult;
 use rustc_feature::Features;
 use rustc_hir::def::MacroKinds;
+use rustc_lint_defs::builtin::{UNUSED_ATTRIBUTES, UNUSED_DOC_COMMENTS};
 use rustc_parse::parser::{
     AllowConstBlockItems, AttemptLocalParseRecovery, CommaRecoveryMode, ForceCollect, Parser,
     RecoverColon, RecoverComma, Recovery, token_descr,
@@ -36,10 +37,11 @@ use smallvec::SmallVec;
 use crate::base::*;
 use crate::config::StripUnconfigured;
 use crate::diagnostics::{
-    CfgNotSupportedInPosition, EmptyDelegationMac, GlobDelegationOutsideImpls,
-    GlobDelegationTraitlessQpath, IncompleteParse, RecursionLimitReached, RemoveExprNotSupported,
-    UnsupportedKeyValue, WrongFragmentKind,
+    EmptyDelegationMac, GlobDelegationOutsideImpls, GlobDelegationTraitlessQpath, IncompleteParse,
+    RecursionLimitReached, RemoveExprNotSupported, RemoveNodeNotSupported, UnsupportedKeyValue,
+    WrongFragmentKind,
 };
+use crate::mbe::diagnostics::annotate_err_with_kind;
 use crate::module::{
     DirOwnership, ParsedExternalMod, mod_dir_path, mod_file_path_from_attr, parse_external_mod,
 };
@@ -740,7 +742,7 @@ impl<'a, 'b> MacroExpander<'a, 'b> {
                         }
                         Err(guar) => return ExpandResult::Ready(fragment_kind.dummy(span, guar)),
                     }
-                } else if let Some(expander) = ext.as_ast_bang() {
+                } else if let Some(expander) = ext.as_legacy_bang() {
                     let tok_result = match expander.expand(self.cx, span, mac.args.tokens.clone()) {
                         ExpandResult::Ready(tok_result) => tok_result,
                         ExpandResult::Retry(_) => {
@@ -854,7 +856,7 @@ impl<'a, 'b> MacroExpander<'a, 'b> {
                         }
                         Err(guar) => return ExpandResult::Ready(fragment_kind.dummy(span, guar)),
                     }
-                } else if let SyntaxExtensionKind::AstAttr(expander) = ext {
+                } else if let SyntaxExtensionKind::LegacyAttr(expander) = ext {
                     self.gate_proc_macro_attr_item(span, &item);
                     // `LegacyAttr` is only used for builtin attribute macros, which have their
                     // safety checked by `check_builtin_meta_item`, so we don't need to check
@@ -911,7 +913,7 @@ impl<'a, 'b> MacroExpander<'a, 'b> {
             }
             InvocationKind::Derive { path, item, is_const } => match ext {
                 SyntaxExtensionKind::Derive(expander)
-                | SyntaxExtensionKind::AstDerive(expander) => {
+                | SyntaxExtensionKind::LegacyDerive(expander) => {
                     // The `MetaItem` representing the trait to derive can't
                     // have an unsafe around it (as of now).
                     let meta = ast::MetaItem {
@@ -1065,6 +1067,7 @@ impl<'a, 'b> MacroExpander<'a, 'b> {
                 if err.span.is_dummy() {
                     err.span(span);
                 }
+                annotate_err_with_kind(&mut err, kind, span);
                 let guar = err.emit_err();
                 self.cx.macro_error_and_trace_macros_diag();
                 kind.dummy(span, guar)
@@ -1232,6 +1235,9 @@ trait InvocationCollectorNode: HasAttrs + HasNodeId + Sized + DeclaredIdents {
     const KIND: AstFragmentKind;
     fn to_annotatable(self) -> Annotatable;
     fn fragment_to_output(fragment: AstFragment) -> Self::OutputTy;
+    fn descr() -> &'static str {
+        unreachable!()
+    }
     fn walk_flat_map(self, _collector: &mut InvocationCollector<'_, '_>) -> Self::OutputTy {
         unreachable!()
     }
@@ -1256,12 +1262,7 @@ trait InvocationCollectorNode: HasAttrs + HasNodeId + Sized + DeclaredIdents {
     fn flatten_outputs(_outputs: impl Iterator<Item = Self::OutputTy>) -> Self::OutputTy {
         unreachable!()
     }
-    fn pre_flat_map_node_collect_attr(
-        _cfg: &StripUnconfigured<'_>,
-        _attr: &ast::Attribute,
-        _span: Span,
-    ) {
-    }
+    fn pre_flat_map_node_collect_attr(_cfg: &StripUnconfigured<'_>, _attr: &ast::Attribute) {}
     fn post_flat_map_node_collect_bang(_output: &mut Self::OutputTy, _add_semicolon: AddSemicolon) {
     }
     fn wrap_flat_map_node_walk_flat_map(
@@ -1273,11 +1274,11 @@ trait InvocationCollectorNode: HasAttrs + HasNodeId + Sized + DeclaredIdents {
     }
     fn expand_cfg_false(
         &mut self,
-        _collector: &mut InvocationCollector<'_, '_>,
+        collector: &mut InvocationCollector<'_, '_>,
         _pos: usize,
-        _span: Span,
+        span: Span,
     ) {
-        unreachable!("only crate nodes support this operation");
+        collector.cx.dcx().emit_err(RemoveNodeNotSupported { span, descr: Self::descr() });
     }
 
     fn as_target(&self) -> Target;
@@ -1774,7 +1775,7 @@ impl InvocationCollectorNode for ast::Arm {
 impl InvocationCollectorNode for ast::Stmt {
     const KIND: AstFragmentKind = AstFragmentKind::Stmts;
     fn to_annotatable(self) -> Annotatable {
-        Annotatable::Stmt(self)
+        Annotatable::Stmt(Box::new(self))
     }
     fn fragment_to_output(fragment: AstFragment) -> Self::OutputTy {
         fragment.make_stmts()
@@ -1948,6 +1949,9 @@ impl InvocationCollectorNode for ast::Expr {
     fn fragment_to_output(fragment: AstFragment) -> Self::OutputTy {
         fragment.make_expr()
     }
+    fn descr() -> &'static str {
+        "an expression"
+    }
     fn walk(&mut self, collector: &mut InvocationCollector<'_, '_>) {
         walk_expr(collector, self)
     }
@@ -1989,12 +1993,8 @@ impl InvocationCollectorNode for AstNodeWrapper<Box<ast::Expr>, OptExprTag> {
             _ => unreachable!(),
         }
     }
-    fn pre_flat_map_node_collect_attr(
-        cfg: &StripUnconfigured<'_>,
-        attr: &ast::Attribute,
-        span: Span,
-    ) {
-        cfg.maybe_emit_expr_attr_err(attr, span);
+    fn pre_flat_map_node_collect_attr(cfg: &StripUnconfigured<'_>, attr: &ast::Attribute) {
+        cfg.maybe_emit_expr_attr_err(attr);
     }
     fn as_target(&self) -> Target {
         Target::Expression
@@ -2008,6 +2008,9 @@ struct MethodReceiverTag;
 impl InvocationCollectorNode for AstNodeWrapper<ast::Expr, MethodReceiverTag> {
     type OutputTy = AstNodeWrapper<Box<ast::Expr>, MethodReceiverTag>;
     const KIND: AstFragmentKind = AstFragmentKind::MethodReceiverExpr;
+    fn descr() -> &'static str {
+        "an expression"
+    }
     fn to_annotatable(self) -> Annotatable {
         Annotatable::Expr(Box::new(self.wrapped))
     }
@@ -2237,34 +2240,66 @@ impl<'a, 'b> InvocationCollector<'a, 'b> {
     // Run attributes through the attribute parser
     // since they will not be detected after macro expansion.
     fn check_attributes(&self, attrs: &[ast::Attribute], call: &ast::MacCall) {
-        let parse = |group| {
+        use SyntheticAttr::*;
+        let mut attrs = attrs.iter().peekable();
+        let mut span: Option<Span> = None;
+        while let Some(attr) = attrs.next() {
+            validate_attr::check_attr(&self.cx.sess.psess, attr);
             AttributeParser::parse_limited_all(
                 self.cx.sess,
-                group,
+                slice::from_ref(attr),
                 None,
-                AstTarget::MacroCall,
+                Target::MacroCall,
                 call.span(),
                 self.cx.current_expansion.lint_node_id,
                 Some(self.cx.ecfg.features),
                 ShouldEmit::ErrorsAndLints { recovery: Recovery::Allowed },
                 Some(self.cx.resolver.registered_attr_tools()),
-                Some(self.cx.resolver.registered_lint_tools()),
-            )
-        };
+            );
 
-        let mut doc_attrs = vec![];
-        for attr in attrs {
-            if matches!(attr.kind, AttrKind::DocComment(..)) {
-                doc_attrs.push(attr.clone());
+            let current_span = if let Some(sp) = span { sp.to(attr.span) } else { attr.span };
+            span = Some(current_span);
+
+            if attrs.peek().is_some_and(|next_attr| next_attr.doc_str().is_some()) {
                 continue;
             }
-            parse(slice::from_ref(attr));
-        }
 
-        // Parse all doc comments together in a group, to prevent a group of
-        // unused doc comments from emitting multiple lints
-        if !doc_attrs.is_empty() {
-            parse(doc_attrs.as_slice());
+            if match &attr.kind {
+                AttrKind::Normal(normal) => normal.item.name() == Some(sym::doc),
+                AttrKind::DocComment(..) => true,
+                _ => false,
+            } {
+                self.cx.sess.psess.buffer_lint(
+                    UNUSED_DOC_COMMENTS,
+                    current_span,
+                    self.cx.current_expansion.lint_node_id,
+                    crate::diagnostics::MacroCallUnusedDocComment { span: attr.span },
+                );
+                continue;
+            }
+
+            match &attr.kind {
+                AttrKind::Normal(normal)
+                    if rustc_attr_parsing::is_builtin_attr(&normal.item)
+                        && !AttributeParser::is_parsed_attribute(&attr.path()) =>
+                {
+                    let attr_name = attr.name().unwrap();
+                    self.cx.sess.psess.buffer_lint(
+                        UNUSED_ATTRIBUTES,
+                        attr.span,
+                        self.cx.current_expansion.lint_node_id,
+                        crate::diagnostics::UnusedBuiltinAttribute {
+                            attr_name,
+                            macro_name: pprust::path_to_string(&call.path),
+                            invoc_span: call.path.span,
+                            attr_span: attr.span,
+                        },
+                    );
+                }
+                AttrKind::Normal(_) => {}
+                AttrKind::Synthetic(CfgTrace(_) | CfgAttrTrace(_)) => {}
+                AttrKind::DocComment(..) => unreachable!(), // handled above
+            }
         }
     }
 
@@ -2279,7 +2314,7 @@ impl<'a, 'b> InvocationCollector<'a, 'b> {
             &attr,
             attr.span,
             self.cfg().lint_node_id,
-            AstTarget::None(node.as_target()),
+            node.as_target(),
             self.cfg().features,
             ShouldEmit::ErrorsAndLints { recovery: Recovery::Allowed },
             parse_cfg,
@@ -2342,13 +2377,8 @@ impl<'a, 'b> InvocationCollector<'a, 'b> {
                         continue;
                     }
                     _ => {
-                        let annotatable = node.to_annotatable();
-                        Node::pre_flat_map_node_collect_attr(
-                            &self.cfg(),
-                            &attr,
-                            annotatable.span(),
-                        );
-                        self.collect_attr((attr, pos, derives), annotatable, Node::KIND)
+                        Node::pre_flat_map_node_collect_attr(&self.cfg(), &attr);
+                        self.collect_attr((attr, pos, derives), node.to_annotatable(), Node::KIND)
                             .make_ast::<Node>()
                     }
                 },
@@ -2423,18 +2453,11 @@ impl<'a, 'b> InvocationCollector<'a, 'b> {
                 Some((attr, pos, derives)) => match attr.name() {
                     Some(sym::cfg) => {
                         let span = attr.span;
-
-                        match Node::KIND {
-                            AstFragmentKind::Expr | AstFragmentKind::MethodReceiverExpr => {
-                                self.cx.dcx().emit_err(CfgNotSupportedInPosition { span });
-                            }
-                            AstFragmentKind::Crate => {
-                                if !self.expand_cfg_true(node, attr, pos).as_bool() {
-                                    node.expand_cfg_false(self, pos, span);
-                                }
-                            }
-                            _ => unreachable!(),
+                        if self.expand_cfg_true(node, attr, pos).as_bool() {
+                            continue;
                         }
+
+                        node.expand_cfg_false(self, pos, span);
                         continue;
                     }
                     Some(sym::cfg_attr) => {
@@ -2575,7 +2598,7 @@ impl<'a, 'b> MutVisitor for InvocationCollector<'a, 'b> {
     fn visit_expr(&mut self, node: &mut ast::Expr) {
         // FIXME: Feature gating is performed inconsistently between `Expr` and `OptExpr`.
         if let Some(attr) = node.attrs.first() {
-            self.cfg().maybe_emit_expr_attr_err(attr, node.span);
+            self.cfg().maybe_emit_expr_attr_err(attr);
         }
         self.visit_node(node)
     }

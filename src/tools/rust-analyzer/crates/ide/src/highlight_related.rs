@@ -2283,7 +2283,7 @@ fn main() {
 //- minicore: asm
 #[inline]
 pub unsafe fn bootstrap() -> ! {
-    k#asm(
+    builtin#asm(
         "blabla",
         "mrs {tmp}, CONTROL",
            // ^^^ read

@@ -1,4 +1,4 @@
-error: duplicate `used` attributes
+error: unused attribute
   --> $DIR/used_with_arg.rs:16:1
    |
 LL | #[used(compiler)]
@@ -15,7 +15,7 @@ note: the lint level is defined here
 LL | #![deny(unused_attributes)]
    |         ^^^^^^^^^^^^^^^^^
 
-error: duplicate `used` attributes
+error: unused attribute
   --> $DIR/used_with_arg.rs:17:1
    |
 LL | #[used(linker)]
@@ -27,7 +27,7 @@ note: attribute also specified here
 LL | #[used(linker)]
    | ^^^^^^^^^^^^^^^
 
-error: duplicate `used` attributes
+error: unused attribute
   --> $DIR/used_with_arg.rs:25:1
    |
 LL | #[used]

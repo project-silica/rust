@@ -14,7 +14,9 @@ SOURCE_FILE
         WHITESPACE "\n    "
         EXPR_STMT
           FORMAT_ARGS_EXPR
-            FORMAT_ARGS_KW "k#format_args"
+            BUILTIN_KW "builtin"
+            POUND "#"
+            FORMAT_ARGS_KW "format_args"
             L_PAREN "("
             LITERAL
               STRING "\"{type}\""

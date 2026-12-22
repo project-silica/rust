@@ -133,13 +133,7 @@ error: a guard on a never pattern will never be run
   --> $DIR/feature-gate-never_patterns.rs:54:19
    |
 LL |         Err(!) if false,
-   |                   ^^^^^
-   |
-help: remove the guard, leaving only the pattern
-   |
-LL -         Err(!) if false,
-LL +         Err(!),
-   |
+   |                   ^^^^^ help: remove this guard
 
 error: aborting due to 13 previous errors
 

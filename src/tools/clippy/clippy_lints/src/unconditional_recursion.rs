@@ -75,8 +75,8 @@ impl_lint_pass!(UnconditionalRecursion => [UNCONDITIONAL_RECURSION]);
 #[derive(Default)]
 pub struct UnconditionalRecursion {
     /// The key is the `DefId` of the type implementing the `Default` trait and the value is the
-    /// `DefId` of the return call. `None` means not yet queried.
-    default_impl_for_type: Option<FxHashMap<DefId, DefId>>,
+    /// `DefId` of the return call.
+    default_impl_for_type: FxHashMap<DefId, DefId>,
 }
 
 fn span_error(cx: &LateContext<'_>, method_span: Span, expr: &Expr<'_>) {
@@ -164,7 +164,7 @@ fn matches_ty<'tcx>(
     expected_left: Ty<'tcx>,
     expected_right: Ty<'tcx>,
 ) -> bool {
-    while let (ty::Ref(_, lty, _), ty::Ref(_, rty, _)) = (left.kind(), right.kind()) {
+    while let (&ty::Ref(_, lty, _), &ty::Ref(_, rty, _)) = (left.kind(), right.kind()) {
         if lty == expected_left && rty == expected_right {
             return true;
         }
@@ -185,8 +185,8 @@ fn check_partial_eq(cx: &LateContext<'_>, method_span: Span, method_def_id: Loca
 
     // That has two arguments.
     if let [self_arg, other_arg] = sig.inputs()
-        && let ty::Ref(_, self_arg, _) = self_arg.kind()
-        && let ty::Ref(_, other_arg, _) = other_arg.kind()
+        && let &ty::Ref(_, self_arg, _) = self_arg.kind()
+        && let &ty::Ref(_, other_arg, _) = other_arg.kind()
         // The two arguments are of the same type.
         && let Some(trait_def_id) = get_impl_trait_def_id(cx, method_def_id)
         // The trait is `PartialEq`.
@@ -331,26 +331,23 @@ where
 }
 
 impl UnconditionalRecursion {
-    fn default_impl_for_type(&mut self, cx: &LateContext<'_>) -> &FxHashMap<DefId, DefId> {
-        self.default_impl_for_type.get_or_insert_with(|| {
-            let mut default_impl_for_type = FxHashMap::default();
-            let Some(default_trait_id) = cx.tcx.get_diagnostic_item(sym::Default) else {
-                return default_impl_for_type;
-            };
+    fn init_default_impl_for_type_if_needed(&mut self, cx: &LateContext<'_>) {
+        if self.default_impl_for_type.is_empty()
+            && let Some(default_trait_id) = cx.tcx.get_diagnostic_item(sym::Default)
+        {
             let impls = cx.tcx.trait_impls_of(default_trait_id);
             for (ty, impl_def_ids) in impls.non_blanket_impls() {
                 let Some(self_def_id) = ty.def() else { continue };
                 for &impl_def_id in impl_def_ids {
-                    // Only local impls have a `default()` body we can inspect.
-                    if !impl_def_id.is_local() {
-                        continue;
-                    }
                     if !cx.tcx.is_automatically_derived(impl_def_id) &&
                         let Some(assoc_item) = cx
                             .tcx
                             .associated_items(impl_def_id)
                             .in_definition_order()
-                            .find(|item| item.is_fn() && item.name() == kw::Default)
+                            // We're not interested in foreign implementations of the `Default` trait.
+                            .find(|item| {
+                                item.is_fn() && item.def_id.is_local() && item.name() == kw::Default
+                            })
                         && let Some(body_node) = cx.tcx.hir_get_if_local(assoc_item.def_id)
                         && let Some(body_id) = body_node.body_id()
                         && let body = cx.tcx.hir_body(body_id)
@@ -363,12 +360,11 @@ impl UnconditionalRecursion {
                         && let typeck = cx.tcx.typeck_body(body_owner.id())
                         && let Some(call_def_id) = typeck.type_dependent_def_id(call_expr.hir_id)
                     {
-                        default_impl_for_type.insert(self_def_id, call_def_id);
+                        self.default_impl_for_type.insert(self_def_id, call_def_id);
                     }
                 }
             }
-            default_impl_for_type
-        })
+        }
     }
 
     fn check_default_new<'tcx>(
@@ -397,7 +393,11 @@ impl UnconditionalRecursion {
             }),
         )) = cx.tcx.hir_parent_iter(hir_id).next()
             && let Some(implemented_ty_id) = get_hir_ty_def_id(cx.tcx, *impl_.self_ty)
-            && let Some(return_def_id) = self.default_impl_for_type(cx).get(&implemented_ty_id)
+            && {
+                self.init_default_impl_for_type_if_needed(cx);
+                true
+            }
+            && let Some(return_def_id) = self.default_impl_for_type.get(&implemented_ty_id)
             && method_def_id.to_def_id() == *return_def_id
         {
             let mut c = CheckCalls {
@@ -426,7 +426,7 @@ fn check_from(cx: &LateContext<'_>, method_span: Span, method_def_id: LocalDefId
     // which calls back into our `From::from` again (`Into` is not specializable).
     // rustc's unconditional_recursion already catches calling `From::from` directly
     if let Some((fn_def_id, node_args)) = fn_def_id_with_node_args(cx, expr)
-        && let [s1, s2] = *node_args.as_slice()
+        && let [s1, s2] = **node_args
         && let (Some(s1), Some(s2)) = (s1.as_type(), s2.as_type())
         && let Some(trait_def_id) = cx.tcx.trait_of_assoc(fn_def_id)
         && cx.tcx.is_diagnostic_item(sym::Into, trait_def_id)

@@ -1,9 +1,6 @@
 use rustc_ast::tokenstream::TokenStream;
-use rustc_ast::{
-    self as ast, AttrStyle, Attribute, GenericArg, GenericParam, GenericParamKind, MetaItem, attr,
-    token,
-};
-use rustc_attr_parsing::{AttributeTemplate, DuplicateAttribute, validate_attr};
+use rustc_ast::{self as ast, AttrStyle, Attribute, MetaItem, attr, token};
+use rustc_attr_parsing::{AttributeTemplate, validate_attr};
 use rustc_errors::{Applicability, Diag, ErrorGuaranteed};
 use rustc_expand::base::{Annotatable, ExpandResult, ExtCtxt};
 use rustc_expand::expand::AstFragment;
@@ -29,33 +26,30 @@ pub(crate) fn check_builtin_macro_attribute(ecx: &ExtCtxt<'_>, meta_item: &MetaI
 
 /// Emit a warning if the item is annotated with the given attribute. This is used to diagnose when
 /// an attribute may have been mistakenly duplicated.
-pub(crate) fn warn_on_duplicate_attribute(
-    ecx: &ExtCtxt<'_>,
-    item: &Annotatable,
-    span: Span,
-    name: Symbol,
-) {
-    let attrs: &[Attribute] = match item {
-        Annotatable::Item(item) => &item.attrs,
-        Annotatable::AssocItem(item, _) => &item.attrs,
-        Annotatable::ForeignItem(item) => &item.attrs,
-        Annotatable::Expr(expr) => &expr.attrs,
-        Annotatable::Arm(arm) => &arm.attrs,
-        Annotatable::ExprField(field) => &field.attrs,
-        Annotatable::PatField(field) => &field.attrs,
-        Annotatable::GenericParam(param) => &param.attrs,
-        Annotatable::Param(param) => &param.attrs,
-        Annotatable::FieldDef(def) => &def.attrs,
-        Annotatable::Variant(variant) => &variant.attrs,
-        _ => return,
+pub(crate) fn warn_on_duplicate_attribute(ecx: &ExtCtxt<'_>, item: &Annotatable, name: Symbol) {
+    let attrs: Option<&[Attribute]> = match item {
+        Annotatable::Item(item) => Some(&item.attrs),
+        Annotatable::AssocItem(item, _) => Some(&item.attrs),
+        Annotatable::ForeignItem(item) => Some(&item.attrs),
+        Annotatable::Expr(expr) => Some(&expr.attrs),
+        Annotatable::Arm(arm) => Some(&arm.attrs),
+        Annotatable::ExprField(field) => Some(&field.attrs),
+        Annotatable::PatField(field) => Some(&field.attrs),
+        Annotatable::GenericParam(param) => Some(&param.attrs),
+        Annotatable::Param(param) => Some(&param.attrs),
+        Annotatable::FieldDef(def) => Some(&def.attrs),
+        Annotatable::Variant(variant) => Some(&variant.attrs),
+        _ => None,
     };
-    if let Some(attr) = attr::find_by_name(attrs, name) {
-        ecx.psess().buffer_lint(
-            DUPLICATE_MACRO_ATTRIBUTES,
-            attr.span,
-            ecx.current_expansion.lint_node_id,
-            DuplicateAttribute { this: attr.span, other: span, name, warning: false },
-        );
+    if let Some(attrs) = attrs {
+        if let Some(attr) = attr::find_by_name(attrs, name) {
+            ecx.psess().buffer_lint(
+                DUPLICATE_MACRO_ATTRIBUTES,
+                attr.span,
+                ecx.current_expansion.lint_node_id,
+                diagnostics::DuplicateMacroAttribute,
+            );
+        }
     }
 }
 
@@ -160,16 +154,10 @@ pub(crate) fn check_zero_tts(cx: &ExtCtxt<'_>, span: Span, tts: TokenStream, nam
 }
 
 /// Parse an expression. On error, emit it, advancing to `Eof`, and return `Err`.
-pub(crate) fn parse_expr(
-    p: &mut parser::Parser<'_>,
-    span: Span,
-) -> Result<Box<ast::Expr>, ErrorGuaranteed> {
+pub(crate) fn parse_expr(p: &mut parser::Parser<'_>) -> Result<Box<ast::Expr>, ErrorGuaranteed> {
     let guar = match p.parse_expr() {
         Ok(expr) => return Ok(expr),
-        Err(mut err) => {
-            err.span_note(span, "in this macro");
-            err.emit_err()
-        }
+        Err(err) => err.emit_err(),
     };
     while p.token != token::Eof {
         p.bump();
@@ -223,7 +211,7 @@ pub(crate) fn get_single_expr_from_tts(
         let guar = cx.dcx().emit_err(diagnostics::OnlyOneArgument { span, name });
         return ExpandResult::Ready(Err(guar));
     }
-    let ret = match parse_expr(&mut p, span) {
+    let ret = match parse_expr(&mut p) {
         Ok(ret) => ret,
         Err(guar) => return ExpandResult::Ready(Err(guar)),
     };
@@ -244,7 +232,7 @@ pub(crate) fn get_exprs_from_tts(
     let mut p = cx.new_parser_from_tts(tts);
     let mut es = Vec::new();
     while p.token != token::Eof {
-        let expr = match parse_expr(&mut p, cx.call_site()) {
+        let expr = match parse_expr(&mut p) {
             Ok(expr) => expr,
             Err(guar) => return ExpandResult::Ready(Err(guar)),
         };
@@ -269,12 +257,4 @@ pub(crate) fn get_exprs_from_tts(
         }
     }
     ExpandResult::Ready(Ok(es))
-}
-
-pub(crate) fn generic_param_to_arg(cx: &ExtCtxt<'_>, p: &GenericParam, span: Span) -> GenericArg {
-    match p.kind {
-        GenericParamKind::Lifetime => GenericArg::Lifetime(cx.lifetime(span, p.ident)),
-        GenericParamKind::Type { .. } => GenericArg::Type(cx.ty_ident(span, p.ident)),
-        GenericParamKind::Const { .. } => GenericArg::Const(cx.const_ident(span, p.ident)),
-    }
 }

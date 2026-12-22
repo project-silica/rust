@@ -1,13 +1,12 @@
 use super::WHILE_LET_LOOP;
 use clippy_utils::diagnostics::span_lint_and_sugg;
-use clippy_utils::res::MaybeDef as _;
 use clippy_utils::source::{snippet, snippet_indent, snippet_opt};
 use clippy_utils::ty::needs_ordered_drop;
 use clippy_utils::visitors::any_temporaries_need_ordered_drop;
-use clippy_utils::{higher, is_refutable, peel_blocks, sym};
-use rustc_ast::{BindingMode, Label};
+use clippy_utils::{higher, peel_blocks};
+use rustc_ast::BindingMode;
 use rustc_errors::Applicability;
-use rustc_hir::{Block, Expr, ExprKind, HirId, LetStmt, MatchSource, Pat, PatKind, Path, QPath, StmtKind, Ty};
+use rustc_hir::{Block, Expr, ExprKind, LetStmt, MatchSource, Pat, PatKind, Path, QPath, StmtKind, Ty};
 use rustc_lint::LateContext;
 
 pub(super) fn check<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'_>, loop_block: &'tcx Block<'_>) {
@@ -27,14 +26,10 @@ pub(super) fn check<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'_>, loop_blo
         _ => return,
     };
     let has_trailing_exprs = loop_block.stmts.len() + usize::from(loop_block.expr.is_some()) > 1;
-    let loop_label = if let ExprKind::Loop(_, label, ..) = expr.kind {
-        label
-    } else {
-        None
-    };
+
     if let Some(if_let) = higher::IfLet::hir(cx, init)
         && let Some(else_expr) = if_let.if_else
-        && is_simple_break_expr(else_expr, loop_label, expr.hir_id)
+        && is_simple_break_expr(else_expr)
     {
         could_be_while_let(
             cx,
@@ -44,17 +39,15 @@ pub(super) fn check<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'_>, loop_blo
             has_trailing_exprs,
             let_info,
             Some(if_let.if_then),
-            loop_label,
         );
-    } else if els.is_some_and(|b| is_simple_break_block(b, loop_label, expr.hir_id))
+    } else if els.is_some_and(is_simple_break_block)
         && let Some((pat, _)) = let_info
     {
-        could_be_while_let(cx, expr, pat, init, has_trailing_exprs, let_info, None, loop_label);
+        could_be_while_let(cx, expr, pat, init, has_trailing_exprs, let_info, None);
     } else if let ExprKind::Match(scrutinee, [arm1, arm2], MatchSource::Normal) = init.kind
         && arm1.guard.is_none()
         && arm2.guard.is_none()
-        && is_simple_break_expr(arm2.body, loop_label, expr.hir_id)
-        && is_safe_to_convert(cx, arm2)
+        && is_simple_break_expr(arm2.body)
     {
         could_be_while_let(
             cx,
@@ -64,50 +57,30 @@ pub(super) fn check<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'_>, loop_blo
             has_trailing_exprs,
             let_info,
             Some(arm1.body),
-            loop_label,
         );
     }
 }
 
-fn is_safe_to_convert<'tcx>(cx: &LateContext<'tcx>, break_arm: &'tcx rustc_hir::Arm<'_>) -> bool {
-    // If the break arm pattern is refutable or does not belong to well-known types like `Option` or `Poll`,
-    // it may not be safe to convert to a while let loop.
-    if !is_refutable(cx, break_arm.pat) {
-        return true;
-    }
-    let pat_ty = cx.typeck_results().pat_ty(break_arm.pat);
-    matches!(pat_ty.opt_diag_name(&cx.tcx), Some(sym::Option | sym::Poll))
-        && match break_arm.pat.kind {
-            // If the break arm has any nested patterns, we need to ensure they are all irrefutale
-            PatKind::Expr(_) => true,
-            PatKind::TupleStruct(_, subpats, _) => subpats.iter().all(|subpat| !is_refutable(cx, subpat)),
-            _ => false,
-        }
-}
-
-/// Checks if `block` contains a single (labeled or unlabeled) `break`
-/// expression or statement, possibly embedded inside other blocks.
-fn is_simple_break_block(block: &Block<'_>, loop_label: Option<Label>, hir_id: HirId) -> bool {
+/// Checks if `block` contains a single unlabeled `break` expression or statement, possibly embedded
+/// inside other blocks.
+fn is_simple_break_block(block: &Block<'_>) -> bool {
     match (block.stmts, block.expr) {
-        ([s], None) => {
-            matches!(s.kind, StmtKind::Expr(e) | StmtKind::Semi(e) if is_simple_break_expr(e, loop_label, hir_id))
-        },
-        ([], Some(e)) => is_simple_break_expr(e, loop_label, hir_id),
+        ([s], None) => matches!(s.kind, StmtKind::Expr(e) | StmtKind::Semi(e) if is_simple_break_expr(e)),
+        ([], Some(e)) => is_simple_break_expr(e),
         _ => false,
     }
 }
 
-/// Checks if `expr` contains a single (labeled or unlabeled) `break`
-/// expression or statement, possibly embedded inside other blocks.
-fn is_simple_break_expr(expr: &Expr<'_>, loop_label: Option<Label>, hir_id: HirId) -> bool {
+/// Checks if `expr` contains a single unlabeled `break` expression or statement, possibly embedded
+/// inside other blocks.
+fn is_simple_break_expr(expr: &Expr<'_>) -> bool {
     match expr.kind {
-        ExprKind::Block(b, _) => is_simple_break_block(b, loop_label, hir_id),
-        ExprKind::Break(dest, None) => dest.target_id == Ok(hir_id),
+        ExprKind::Block(b, _) => is_simple_break_block(b),
+        ExprKind::Break(dest, None) => dest.label.is_none(),
         _ => false,
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn could_be_while_let<'tcx>(
     cx: &LateContext<'tcx>,
     expr: &'tcx Expr<'_>,
@@ -116,7 +89,6 @@ fn could_be_while_let<'tcx>(
     has_trailing_exprs: bool,
     let_info: Option<(&Pat<'_>, Option<&Ty<'_>>)>,
     inner_expr: Option<&Expr<'_>>,
-    label: Option<Label>,
 ) {
     if has_trailing_exprs
         && (needs_ordered_drop(cx, cx.typeck_results().expr_ty(let_expr))
@@ -146,8 +118,7 @@ fn could_be_while_let<'tcx>(
     } else {
         " .. ".into()
     };
-    let loop_label_str = label.map_or_default(|label| format!("{}: ", label.ident.name));
-    // Do not silently drop the label in the suggestion
+
     span_lint_and_sugg(
         cx,
         WHILE_LET_LOOP,
@@ -155,8 +126,7 @@ fn could_be_while_let<'tcx>(
         "this loop could be written as a `while let` loop",
         "try",
         format!(
-            "{}while let {} = {} {{{inner_content}}}",
-            loop_label_str,
+            "while let {} = {} {{{inner_content}}}",
             snippet(cx, let_pat.span, ".."),
             snippet(cx, let_expr.span, ".."),
         ),

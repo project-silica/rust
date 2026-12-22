@@ -1,7 +1,5 @@
 //@ only-x86_64
 
-#![feature(asm_nonnull_inputs)]
-
 use std::arch::asm;
 
 fn main() {
@@ -33,8 +31,8 @@ fn main() {
 
         // Register operands must be Copy
 
-        // Register operands must be integers, floats, SIMD vectors, pointers,
-        // function pointers, or `NonNull` pointers.
+        // Register operands must be integers, floats, SIMD vectors, pointers or
+        // function pointers.
 
         asm!("{}", in(reg) 0i64);
         asm!("{}", in(reg) 0f64);
@@ -42,18 +40,14 @@ fn main() {
         asm!("{}", in(reg) 0 as *const u8);
         asm!("{}", in(reg) 0 as *mut u8);
         asm!("{}", in(reg) main as fn());
-        asm!("{}", in(reg) std::ptr::NonNull::<u8>::dangling());
 
-        // Register inputs (but not outputs) allow references, function types,
-        // and `NonNull` pointers.
+        // Register inputs (but not outputs) allow references and function types
 
         let mut f = main;
         let mut r = &mut 0;
-        let mut p = std::ptr::NonNull::<u8>::dangling();
         asm!("{}", in(reg) f);
         asm!("{}", in(reg) r);
-        asm!("{}", in(reg) p);
-        let _ = (f, r, p);
+        let _ = (f, r);
 
         // Type checks ignore never type
 
@@ -61,9 +55,3 @@ fn main() {
         asm!("{}", in(reg) u);
     }
 }
-
-//@ reference: asm.operand-type.supported-operands-in
-//@ reference: asm.operand-type.supported-operands-inout
-//@ reference: asm.operand-type.supported-operands-out
-//@ reference: asm.operand-type.supported-operands-sym
-//@ reference: asm.register-operands.allowed-types

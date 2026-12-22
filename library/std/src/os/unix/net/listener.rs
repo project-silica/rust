@@ -1,8 +1,5 @@
 use super::{SocketAddr, UnixStream, sockaddr_un};
-use crate::macros::rustdoc_skip_body;
-use crate::os::unix::io::{
-    AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd, unsafe_impl_fd_asrefs,
-};
+use crate::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use crate::path::Path;
 use crate::sys::net::Socket;
 use crate::sys::{AsInner, FromInner, IntoInner, cvt};
@@ -122,12 +119,13 @@ impl UnixListener {
     ///
     #[cfg_attr(target_family = "unix", doc = "```no_run")]
     #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
-    /// use std::os::unix::net::{SocketAddr, UnixListener};
+    /// use std::os::unix::net::{UnixListener};
     ///
     /// fn main() -> std::io::Result<()> {
-    ///     let addr = SocketAddr::from_pathname("path/to/socket")?;
+    ///     let listener1 = UnixListener::bind("path/to/socket")?;
+    ///     let addr = listener1.local_addr()?;
     ///
-    ///     let listener = match UnixListener::bind_addr(&addr) {
+    ///     let listener2 = match UnixListener::bind_addr(&addr) {
     ///         Ok(sock) => sock,
     ///         Err(err) => {
     ///             println!("Couldn't bind: {err:?}");
@@ -202,7 +200,7 @@ impl UnixListener {
     ///
     /// fn main() -> std::io::Result<()> {
     ///     let listener = UnixListener::bind("/path/to/the/socket")?;
-    ///     let listener_copy = listener.try_clone().expect("`UnixListener::try_clone` should not fail");
+    ///     let listener_copy = listener.try_clone().expect("try_clone failed");
     ///     Ok(())
     /// }
     /// ```
@@ -221,12 +219,11 @@ impl UnixListener {
     ///
     /// fn main() -> std::io::Result<()> {
     ///     let listener = UnixListener::bind("/path/to/the/socket")?;
-    ///     let addr = listener.local_addr().expect("`UnixListener::local_addr` should not fail");
+    ///     let addr = listener.local_addr().expect("Couldn't get local address");
     ///     Ok(())
     /// }
     /// ```
     #[stable(feature = "unix_socket", since = "1.10.0")]
-    #[rustdoc_skip_body]
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         SocketAddr::new(|addr, len| unsafe { libc::getsockname(self.as_raw_fd(), addr, len) })
     }
@@ -247,7 +244,7 @@ impl UnixListener {
     ///
     /// fn main() -> std::io::Result<()> {
     ///     let listener = UnixListener::bind("/path/to/the/socket")?;
-    ///     listener.set_nonblocking(true).expect("`UnixListener::set_nonblocking` should not fail");
+    ///     listener.set_nonblocking(true).expect("Couldn't set non blocking");
     ///     Ok(())
     /// }
     /// ```
@@ -322,7 +319,6 @@ impl UnixListener {
 #[stable(feature = "unix_socket", since = "1.10.0")]
 impl AsRawFd for UnixListener {
     #[inline]
-    #[rustdoc_skip_body]
     fn as_raw_fd(&self) -> RawFd {
         self.0.as_inner().as_raw_fd()
     }
@@ -331,7 +327,6 @@ impl AsRawFd for UnixListener {
 #[stable(feature = "unix_socket", since = "1.10.0")]
 impl FromRawFd for UnixListener {
     #[inline]
-    #[rustdoc_skip_body]
     unsafe fn from_raw_fd(fd: RawFd) -> UnixListener {
         UnixListener(Socket::from_inner(FromInner::from_inner(OwnedFd::from_raw_fd(fd))))
     }
@@ -340,7 +335,6 @@ impl FromRawFd for UnixListener {
 #[stable(feature = "unix_socket", since = "1.10.0")]
 impl IntoRawFd for UnixListener {
     #[inline]
-    #[rustdoc_skip_body]
     fn into_raw_fd(self) -> RawFd {
         self.0.into_inner().into_inner().into_raw_fd()
     }
@@ -349,7 +343,6 @@ impl IntoRawFd for UnixListener {
 #[stable(feature = "io_safety", since = "1.63.0")]
 impl AsFd for UnixListener {
     #[inline]
-    #[rustdoc_skip_body]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_inner().as_fd()
     }
@@ -358,22 +351,15 @@ impl AsFd for UnixListener {
 #[stable(feature = "io_safety", since = "1.63.0")]
 impl From<OwnedFd> for UnixListener {
     #[inline]
-    #[rustdoc_skip_body]
     fn from(fd: OwnedFd) -> UnixListener {
         UnixListener(Socket::from_inner(FromInner::from_inner(fd)))
     }
 }
 
-// SAFETY: It's a tower of 1-field wrappers around OwnedFd.
-// No methods to close the socket, no methods with safety preconditions,
-// other than the fd being valid.
-unsafe_impl_fd_asrefs!(UnixListener);
-
 #[stable(feature = "io_safety", since = "1.63.0")]
 impl From<UnixListener> for OwnedFd {
     /// Takes ownership of a [`UnixListener`]'s socket file descriptor.
     #[inline]
-    #[rustdoc_skip_body]
     fn from(listener: UnixListener) -> OwnedFd {
         listener.0.into_inner().into_inner()
     }

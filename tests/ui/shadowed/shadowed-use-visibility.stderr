@@ -13,11 +13,8 @@ note: ...and refers to the module `foo` which is defined here
   --> $DIR/shadowed-use-visibility.rs:1:1
    |
 LL | mod foo {
-   | ^^^^^^^ you could import this directly
-help: consider importing one of these functions instead
-   |
-LL -     use crate::foo::bar::f as g;
-LL +     use foo::bar as g;
+   | ^^^^^^^
+help: consider importing this function instead
    |
 LL -     use crate::foo::bar::f as g;
 LL +     use foo::f as g;
@@ -38,14 +35,11 @@ note: ...and refers to the module `foo` which is defined here
   --> $DIR/shadowed-use-visibility.rs:1:1
    |
 LL | mod foo {
-   | ^^^^^^^ you could import this directly
-help: consider importing one of these functions instead
+   | ^^^^^^^
+help: consider importing this function through its public re-export instead
    |
 LL - use bar::f::f;
 LL + use bar::f;
-   |
-LL - use bar::f::f;
-LL + use foo::bar;
    |
 
 error: aborting due to 2 previous errors

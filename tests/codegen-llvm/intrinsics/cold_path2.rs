@@ -27,10 +27,10 @@ pub fn test(x: Option<bool>) {
 
     // CHECK-LABEL: void @test(i8{{.+}}%x)
     // CHECK: %[[IS_NONE:.+]] = icmp eq i8 %x, 2
-    // CHECK: br i1 %[[IS_NONE]], label %[[TRUE:bb[0-9]+]], label %[[FALSE:bb[0-9]+]], !prof ![[NUM:[0-9]+]]
-    // CHECK: [[FALSE]]:
+    // CHECK: br i1 %[[IS_NONE]], label %bb2, label %bb1, !prof ![[NUM:[0-9]+]]
+    // CHECK: bb1:
     // CHECK: path_a
-    // CHECK: [[TRUE]]:
+    // CHECK: bb2:
     // CHECK: path_b
 }
 

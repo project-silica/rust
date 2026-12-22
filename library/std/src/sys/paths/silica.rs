@@ -1,5 +1,5 @@
 use crate::ffi::{CStr, OsStr, OsString, c_char};
-use crate::path::{self, Path, PathBuf};
+use crate::path::{self, PathBuf};
 use crate::sys::helpers::run_path_with_cstr;
 use crate::sys::pal::{abi, cvt_errno, unsupported};
 use crate::{env, fmt, io, iter, slice};
@@ -47,29 +47,6 @@ pub fn split_paths(unparsed: &OsStr) -> SplitPaths<'_> {
     }
 
     unparsed.as_encoded_bytes().split(is_separator).map(into_pathbuf)
-}
-
-pub type SplitPathsRef<'a> = iter::Map<
-    slice::Split<'a, u8, impl FnMut(&u8) -> bool + 'static>,
-    impl FnMut(&[u8]) -> &'_ Path + 'static,
->;
-
-pub fn split_paths_ref(unparsed: &OsStr) -> Option<SplitPathsRef<'_>> {
-    #[define_opaque(SplitPathsRef)]
-    fn split_paths_ref(unparsed: &OsStr) -> SplitPathsRef<'_> {
-        fn is_separator(&b: &u8) -> bool {
-            b == PATH_SEPARATOR
-        }
-
-        fn into_path(part: &[u8]) -> &Path {
-            // SAFETY: Silica OsStr uses raw bytes encoding.
-            Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(part) })
-        }
-
-        unparsed.as_encoded_bytes().split(is_separator).map(into_path)
-    }
-
-    Some(split_paths_ref(unparsed))
 }
 
 #[derive(Debug)]

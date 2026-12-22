@@ -58,7 +58,7 @@ use crate::vec::Vec;
 /// Note: `str` in `Concat<str>` is not meaningful here.
 /// This type parameter of the trait only exists to enable another impl.
 #[cfg(not(no_global_oom_handling))]
-#[unstable(feature = "slice_concat_ext", issue = "none", reason = "implementation detail")]
+#[unstable(feature = "slice_concat_ext", issue = "27747")]
 impl<S: Borrow<str>> Concat<str> for [S] {
     type Output = String;
 
@@ -68,13 +68,12 @@ impl<S: Borrow<str>> Concat<str> for [S] {
 }
 
 #[cfg(not(no_global_oom_handling))]
-#[unstable(feature = "slice_concat_ext", issue = "none", reason = "implementation detail")]
+#[unstable(feature = "slice_concat_ext", issue = "27747")]
 impl<S: Borrow<str>> Join<&str> for [S] {
     type Output = String;
 
     fn join(slice: &Self, sep: &str) -> String {
-        // SAFETY: slice can be borrowed as `[&str]` and sep is `&str`, both are valid UTF-8,
-        // so the returned `Vec<u8>` of `join_generic_copy` is also valid UTF-8.
+        // ignore-tidy-undocumented-unsafe
         unsafe { String::from_utf8_unchecked(join_generic_copy(slice, sep.as_bytes())) }
     }
 }
@@ -184,37 +183,30 @@ where
 
     let pos = result.len();
     debug_assert!(reserved_len >= pos);
-
-    // SAFETY: The size of remaining spare is at least `reserved_len - pos`.
-    let target = unsafe { result.spare_capacity_mut().get_unchecked_mut(..reserved_len - pos) };
-
-    // Convert the separator and slices to slices of MaybeUninit
-    // to simplify implementation in specialize_for_lengths.
-    // SAFETY: `sep` is a slice of `T`, so `sep.as_ptr().cast()` is a valid pointer,
-    // and `sep.len()` is the number of elements in the slice, so `from_raw_parts` is safe.
-    let sep_uninit = unsafe { core::slice::from_raw_parts(sep.as_ptr().cast(), sep.len()) };
-    let iter_uninit = iter.map(|it| {
-        let it = it.borrow().as_ref();
-        // SAFETY: `it` is a slice of `T`, so `it.as_ptr().cast()` is a valid pointer,
-        // and `it.len()` is the number of elements in the slice, so `from_raw_parts` is safe.
-        unsafe { core::slice::from_raw_parts(it.as_ptr().cast(), it.len()) }
-    });
-
-    // copy separator and slices over without bounds checks.
-    // `specialize_for_lengths!` internally calls `s.borrow()`, but because it uses
-    // the bounds-checked `split_at_mut` any misbehaving implementation
-    // will not write out of bounds.
-    let remain = specialize_for_lengths!(sep_uninit, target, iter_uninit; 0, 1, 2, 3, 4);
-
-    // A weird borrow implementation may return different
-    // slices for the length calculation and the actual copy.
-    // Make sure we don't expose uninitialized bytes to the caller.
-    let result_len = reserved_len - remain.len();
-    // SAFETY: `result_len` is less than `reserved_len`, and all elements in `0..result_len` are initialized.
+    // ignore-tidy-undocumented-unsafe
     unsafe {
+        let target = result.spare_capacity_mut().get_unchecked_mut(..reserved_len - pos);
+
+        // Convert the separator and slices to slices of MaybeUninit
+        // to simplify implementation in specialize_for_lengths.
+        let sep_uninit = core::slice::from_raw_parts(sep.as_ptr().cast(), sep.len());
+        let iter_uninit = iter.map(|it| {
+            let it = it.borrow().as_ref();
+            core::slice::from_raw_parts(it.as_ptr().cast(), it.len())
+        });
+
+        // copy separator and slices over without bounds checks.
+        // `specialize_for_lengths!` internally calls `s.borrow()`, but because it uses
+        // the bounds-checked `split_at_mut` any misbehaving implementation
+        // will not write out of bounds.
+        let remain = specialize_for_lengths!(sep_uninit, target, iter_uninit; 0, 1, 2, 3, 4);
+
+        // A weird borrow implementation may return different
+        // slices for the length calculation and the actual copy.
+        // Make sure we don't expose uninitialized bytes to the caller.
+        let result_len = reserved_len - remain.len();
         result.set_len(result_len);
     }
-
     result
 }
 
@@ -258,7 +250,7 @@ impl ToOwned for str {
 
     #[inline]
     fn to_owned(&self) -> String {
-        // SAFETY: `self` is a valid UTF-8 str.
+        // ignore-tidy-undocumented-unsafe
         unsafe { String::from_utf8_unchecked(self.as_bytes().to_owned()) }
     }
 
@@ -327,7 +319,7 @@ impl str {
             _ => None,
         } {
             if let [to_byte] = to.as_bytes() {
-                // SAFETY: `self` is a valid UTF-8 str, `from_byte` and `to_byte` are ASCII bytes.
+                // ignore-tidy-undocumented-unsafe
                 return unsafe { replace_ascii(self.as_bytes(), from_byte, *to_byte) };
             }
         }
@@ -340,16 +332,12 @@ impl str {
         let mut result = String::with_capacity(default_capacity);
         let mut last_end = 0;
         for (start, part) in self.match_indices(from) {
-            // SAFETY: `last_end` does not exceed `start`, and `start` does not exceed `self.len()`.
-            // Therefore, `last_end..start` is within bounds of `self`.
-            // For each iteration, `last_end` and `start` lie on UTF-8 sequence boundaries.
+            // ignore-tidy-undocumented-unsafe
             result.push_str(unsafe { self.get_unchecked(last_end..start) });
             result.push_str(to);
             last_end = start + part.len();
         }
-        // SAFETY: `last_end` is the start of the remaining unmatched suffix of `self`.
-        // It is 0 or the end of a match returned by `match_indices`, so it is
-        // a UTF-8 boundary within `self`. `self.len()` is also a UTF-8 boundary.
+        // ignore-tidy-undocumented-unsafe
         result.push_str(unsafe { self.get_unchecked(last_end..self.len()) });
         result
     }
@@ -386,16 +374,12 @@ impl str {
         let mut result = String::with_capacity(32);
         let mut last_end = 0;
         for (start, part) in self.match_indices(pat).take(count) {
-            // SAFETY: `last_end` does not exceed `start`, and `start` does not exceed `self.len()`.
-            // Therefore, `last_end..start` is within bounds of `self`.
-            // For each iteration, `last_end` and `start` lie on UTF-8 sequence boundaries.
+            // ignore-tidy-undocumented-unsafe
             result.push_str(unsafe { self.get_unchecked(last_end..start) });
             result.push_str(to);
             last_end = start + part.len();
         }
-        // SAFETY: `last_end` is the start of the remaining suffix of `self`.
-        // It is 0 or the end of a match returned by `match_indices`, so it is
-        // a UTF-8 boundary within `self`. `self.len()` is also a UTF-8 boundary.
+        // ignore-tidy-undocumented-unsafe
         result.push_str(unsafe { self.get_unchecked(last_end..self.len()) });
         result
     }
@@ -515,7 +499,7 @@ impl str {
     /// Basic usage:
     ///
     /// ```
-    /// #![feature(word_to_titlecase)]
+    /// #![feature(titlecase)]
     /// let s = "HELLO WORLD";
     ///
     /// assert_eq!("Hello world", s.word_to_titlecase());
@@ -524,7 +508,7 @@ impl str {
     /// The first *cased* letter is uppercased:
     ///
     /// ```
-    /// #![feature(word_to_titlecase)]
+    /// #![feature(titlecase)]
     /// let the_night_before_christmas = "'twas";
     ///
     /// assert_eq!("'Twas", the_night_before_christmas.word_to_titlecase());
@@ -533,7 +517,7 @@ impl str {
     /// Languages without case are not changed:
     ///
     /// ```
-    /// #![feature(word_to_titlecase)]
+    /// #![feature(titlecase)]
     /// let new_year = "农历新年";
     ///
     /// assert_eq!(new_year, new_year.word_to_titlecase());
@@ -542,7 +526,7 @@ impl str {
     /// Georgian uppercase ("Mtavruli") letters are not used in titlecase:
     ///
     /// ```
-    /// #![feature(word_to_titlecase)]
+    /// #![feature(titlecase)]
     /// let georgian = "ერთობაშია";
     ///
     /// assert_eq!(georgian, georgian.word_to_titlecase());
@@ -552,7 +536,7 @@ impl str {
     /// so only the first cased letter in the whole string gets uppercased:
     ///
     /// ```
-    /// #![feature(word_to_titlecase)]
+    /// #![feature(titlecase)]
     /// let blazingly_fast = "ferris and I";
     ///
     /// assert_eq!("Ferris and i", blazingly_fast.word_to_titlecase());
@@ -561,7 +545,7 @@ impl str {
     /// Tricky examples, with sigma:
     ///
     /// ```
-    /// #![feature(word_to_titlecase)]
+    /// #![feature(titlecase)]
     /// let odysseus = "ὈΔΥΣΣΕΎΣ";
     ///
     /// assert_eq!("Ὀδυσσεύς", odysseus.word_to_titlecase());
@@ -574,7 +558,7 @@ impl str {
     #[rustc_allow_incoherent_impl]
     #[must_use = "this returns the titlecase word as a new String, \
                   without modifying the original"]
-    #[unstable(feature = "word_to_titlecase", issue = "166361")]
+    #[unstable(feature = "titlecase", issue = "153892")]
     pub fn word_to_titlecase(&self) -> String {
         let mut s = String::with_capacity(self.len());
         let mut chars = self.char_indices();
@@ -809,7 +793,7 @@ impl str {
     #[inline]
     pub fn into_string(self: Box<Self>) -> String {
         let slice = Box::<[u8]>::from(self);
-        // SAFETY: `slice` is a valid UTF-8 sequence because it is created from a `Box<str>`.
+        // ignore-tidy-undocumented-unsafe
         unsafe { String::from_utf8_unchecked(slice.into_vec()) }
     }
 
@@ -839,7 +823,7 @@ impl str {
     #[stable(feature = "repeat_str", since = "1.16.0")]
     #[inline]
     pub fn repeat(&self, n: usize) -> String {
-        // SAFETY: The created Vec<u8> is valid UTF-8 because `self` is str.
+        // ignore-tidy-undocumented-unsafe
         unsafe { String::from_utf8_unchecked(self.as_bytes().repeat(n)) }
     }
 
@@ -1000,9 +984,9 @@ pub unsafe fn convert_while_ascii(s: &str, convert: fn(&u8) -> u8) -> (String, &
         }
 
         ascii_prefix_len += N;
-        // SAFETY: checked in loop condition.
+        // ignore-tidy-undocumented-unsafe
         slice = unsafe { slice.get_unchecked(N..) };
-        // SAFETY: out_slice has at least same length as input slice.
+        // ignore-tidy-undocumented-unsafe
         out_slice = unsafe { out_slice.get_unchecked_mut(N..) };
     }
 
@@ -1017,9 +1001,9 @@ pub unsafe fn convert_while_ascii(s: &str, convert: fn(&u8) -> u8) -> (String, &
             *out_slice.get_unchecked_mut(0) = MaybeUninit::new(convert(&byte));
         }
         ascii_prefix_len += 1;
-        // SAFETY: slice has at least one byte, so slicing from 1.. is safe
+        // ignore-tidy-undocumented-unsafe
         slice = unsafe { slice.get_unchecked(1..) };
-        // SAFETY: out_slice has at least same length as input slice
+        // ignore-tidy-undocumented-unsafe
         out_slice = unsafe { out_slice.get_unchecked_mut(1..) };
     }
 
@@ -1040,11 +1024,6 @@ pub unsafe fn convert_while_ascii(s: &str, convert: fn(&u8) -> u8) -> (String, &
 #[allow(dead_code)]
 /// Faster implementation of string replacement for ASCII to ASCII cases.
 /// Should produce fast vectorized code.
-///
-/// # Safety
-///
-/// * `utf8_bytes` must contain valid UTF-8.
-/// * Both `from` and `to` must be ASCII bytes (at most `0x7F`).
 unsafe fn replace_ascii(utf8_bytes: &[u8], from: u8, to: u8) -> String {
     let result: Vec<u8> = utf8_bytes.iter().map(|b| if *b == from { to } else { *b }).collect();
     // SAFETY: We replaced ascii with ascii on valid utf8 strings.

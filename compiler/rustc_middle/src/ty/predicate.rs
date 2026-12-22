@@ -19,7 +19,7 @@ pub type TraitClause<'tcx> = ir::TraitClause<TyCtxt<'tcx>>;
 pub type HostEffectClause<'tcx> = ir::HostEffectClause<TyCtxt<'tcx>>;
 pub type ClauseKind<'tcx> = ir::ClauseKind<TyCtxt<'tcx>>;
 pub type PredicateKind<'tcx> = ir::PredicateKind<TyCtxt<'tcx>>;
-pub type SelectAssocCandidate<'tcx> = ir::SelectAssocCandidate<TyCtxt<'tcx>>;
+pub type NormalizesTo<'tcx> = ir::NormalizesTo<TyCtxt<'tcx>>;
 pub type CoercePredicate<'tcx> = ir::CoercePredicate<TyCtxt<'tcx>>;
 pub type SubtypePredicate<'tcx> = ir::SubtypePredicate<TyCtxt<'tcx>>;
 pub type OutlivesClause<'tcx, T> = ir::OutlivesClause<TyCtxt<'tcx>, T>;
@@ -42,8 +42,7 @@ pub type PolyProjectionClause<'tcx> = ty::Binder<'tcx, ProjectionClause<'tcx>>;
 ///
 /// Use this rather than `PredicateKind`, whenever possible.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, StableHash)]
-#[cfg_attr(bootstrap, rustc_pass_by_value)]
-#[cfg_attr(not(bootstrap), lint::pass_by_value)]
+#[rustc_pass_by_value]
 pub struct Predicate<'tcx>(
     pub(super) Interned<'tcx, WithCachedTypeInfo<ty::Binder<'tcx, PredicateKind<'tcx>>>>,
 );
@@ -133,8 +132,7 @@ impl<'tcx> rustc_errors::IntoDiagArg for Clause<'tcx> {
 /// an item's where clauses, hence the name `Clause`, and may either be user-written
 /// (such as traits) or may be inserted during lowering.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, StableHash)]
-#[cfg_attr(bootstrap, rustc_pass_by_value)]
-#[cfg_attr(not(bootstrap), lint::pass_by_value)]
+#[rustc_pass_by_value]
 pub struct Clause<'tcx>(
     pub(super) Interned<'tcx, WithCachedTypeInfo<ty::Binder<'tcx, PredicateKind<'tcx>>>>,
 );
@@ -173,17 +171,9 @@ impl<'tcx> Clause<'tcx> {
     }
 
     pub fn kind(self) -> ty::Binder<'tcx, ClauseKind<'tcx>> {
-        // Outline the unreachable! call to make the happy path faster.
-        // see: https://github.com/rust-lang/rust/pull/163657#issuecomment-5956974964
-        #[cold]
-        #[inline(never)]
-        fn unreachable_inner() -> ! {
-            unreachable!()
-        }
-
-        self.0.internee.map_bound_no_validate_bound_vars(|kind| match kind {
+        self.0.internee.map_bound(|kind| match kind {
             PredicateKind::Clause(clause) => clause,
-            _ => unreachable_inner(),
+            _ => unreachable!(),
         })
     }
 
@@ -530,8 +520,7 @@ impl<'tcx> UpcastFrom<TyCtxt<'tcx>, TraitClause<'tcx>> for Predicate<'tcx> {
 
 impl<'tcx> UpcastFrom<TyCtxt<'tcx>, PolyTraitClause<'tcx>> for Predicate<'tcx> {
     fn upcast_from(from: PolyTraitClause<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
-        from.map_bound_no_validate_bound_vars(|p| PredicateKind::Clause(ClauseKind::Trait(p)))
-            .upcast(tcx)
+        from.map_bound(|p| PredicateKind::Clause(ClauseKind::Trait(p))).upcast(tcx)
     }
 }
 
@@ -607,9 +596,9 @@ impl<'tcx> UpcastFrom<TyCtxt<'tcx>, ty::Binder<'tcx, ty::HostEffectClause<'tcx>>
     }
 }
 
-impl<'tcx> UpcastFrom<TyCtxt<'tcx>, SelectAssocCandidate<'tcx>> for Predicate<'tcx> {
-    fn upcast_from(from: SelectAssocCandidate<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
-        PredicateKind::SelectAssocCandidate(from).upcast(tcx)
+impl<'tcx> UpcastFrom<TyCtxt<'tcx>, NormalizesTo<'tcx>> for Predicate<'tcx> {
+    fn upcast_from(from: NormalizesTo<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
+        PredicateKind::NormalizesTo(from).upcast(tcx)
     }
 }
 

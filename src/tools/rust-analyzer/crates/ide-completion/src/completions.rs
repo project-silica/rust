@@ -273,7 +273,7 @@ impl Completions {
     ) {
         e.variants(ctx.db)
             .into_iter()
-            .for_each(|variant| self.add_enum_variant(ctx, path_ctx, variant));
+            .for_each(|variant| self.add_enum_variant(ctx, path_ctx, variant, None));
     }
 
     pub(crate) fn add_module(
@@ -435,7 +435,8 @@ impl Completions {
         if !ctx.check_stability_and_hidden(variant) {
             return;
         }
-        if let Some(builder) = render_variant_lit(RenderContext::new(ctx), path_ctx, variant, path)
+        if let Some(builder) =
+            render_variant_lit(RenderContext::new(ctx), path_ctx, None, variant, Some(path))
         {
             self.add(builder.build(ctx.db));
         }
@@ -446,19 +447,19 @@ impl Completions {
         ctx: &CompletionContext<'_, '_>,
         path_ctx: &PathCompletionCtx<'_>,
         variant: hir::EnumVariant,
+        local_name: Option<hir::Name>,
     ) {
         if !ctx.check_stability_and_hidden(variant) {
             return;
         }
-        let local_name = variant.name(ctx.db);
         if let PathCompletionCtx { kind: PathKind::Pat { pat_ctx }, .. } = path_ctx {
             cov_mark::hit!(enum_variant_pattern_path);
             self.add_variant_pat(ctx, pat_ctx, Some(path_ctx), variant, local_name);
             return;
         }
 
-        let path = local_name.into();
-        if let Some(builder) = render_variant_lit(RenderContext::new(ctx), path_ctx, variant, path)
+        if let Some(builder) =
+            render_variant_lit(RenderContext::new(ctx), path_ctx, local_name, variant, None)
         {
             self.add(builder.build(ctx.db));
         }
@@ -493,7 +494,8 @@ impl Completions {
         ctx: &CompletionContext<'_, '_>,
         path_ctx: &PathCompletionCtx<'_>,
         strukt: hir::Struct,
-        path: hir::ModPath,
+        path: Option<hir::ModPath>,
+        local_name: Option<hir::Name>,
     ) {
         let is_private_editable = match ctx.is_visible(&strukt) {
             Visible::Yes => false,
@@ -505,6 +507,7 @@ impl Completions {
             path_ctx,
             strukt,
             path,
+            local_name,
         ) {
             self.add(builder.build(ctx.db));
         }
@@ -570,18 +573,18 @@ impl Completions {
         pattern_ctx: &PatternContext,
         path_ctx: Option<&PathCompletionCtx<'_>>,
         variant: hir::EnumVariant,
-        local_name: hir::Name,
+        local_name: Option<hir::Name>,
     ) {
         if !ctx.check_stability_and_hidden(variant) {
             return;
         }
-        let path = local_name.into();
         self.add_opt(render_variant_pat(
             RenderContext::new(ctx),
             pattern_ctx,
             path_ctx,
             variant,
-            &path,
+            local_name,
+            None,
         ));
     }
 
@@ -595,12 +598,14 @@ impl Completions {
         if !ctx.check_stability_and_hidden(variant) {
             return;
         }
+        let path = Some(&path);
         self.add_opt(render_variant_pat(
             RenderContext::new(ctx),
             pattern_ctx,
             None,
             variant,
-            &path,
+            None,
+            path,
         ));
     }
 
@@ -684,7 +689,6 @@ pub(super) fn complete_name(
     match kind {
         NameKind::Const => {
             item_list::trait_impl::complete_trait_impl_const(acc, ctx, name);
-            item_list::complete_keywords_after_const(acc, ctx);
         }
         NameKind::Function => {
             item_list::trait_impl::complete_trait_impl_fn(acc, ctx, name);
@@ -761,7 +765,6 @@ pub(super) fn complete_name_ref<'db>(
                         | TypeLocation::TypeBound
                         | TypeLocation::ImplTarget
                         | TypeLocation::ImplTrait
-                        | TypeLocation::AnchorTrait
                         | TypeLocation::Other => (),
                     }
                 }

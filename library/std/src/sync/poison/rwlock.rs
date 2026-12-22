@@ -91,7 +91,7 @@ use crate::sys::sync as sys;
 /// [`Mutex`]: super::Mutex
 #[stable(feature = "rust1", since = "1.0.0")]
 #[cfg_attr(not(test), rustc_diagnostic_item = "RwLock")]
-pub struct RwLock<#[rustc_assert_variance(invariant)] T: ?Sized> {
+pub struct RwLock<T: ?Sized> {
     /// The inner [`sys::RwLock`] that synchronizes thread access to the protected data.
     inner: sys::RwLock,
     /// A flag denoting if this `RwLock` has been poisoned.
@@ -125,10 +125,7 @@ unsafe impl<T: ?Sized + Send + Sync> Sync for RwLock<T> {}
 #[stable(feature = "rust1", since = "1.0.0")]
 #[clippy::has_significant_drop]
 #[cfg_attr(not(test), rustc_diagnostic_item = "RwLockReadGuard")]
-pub struct RwLockReadGuard<
-    #[rustc_assert_variance(covariant)] 'rwlock,
-    #[rustc_assert_variance(covariant)] T: ?Sized + 'rwlock,
-> {
+pub struct RwLockReadGuard<'rwlock, T: ?Sized + 'rwlock> {
     /// A pointer to the data protected by the `RwLock`. Note that we use a pointer here instead of
     /// `&'rwlock T` to avoid `noalias` violations, because a `RwLockReadGuard` instance only holds
     /// immutability until it drops, not for its whole scope.
@@ -160,10 +157,7 @@ unsafe impl<T: ?Sized + Sync> Sync for RwLockReadGuard<'_, T> {}
 #[stable(feature = "rust1", since = "1.0.0")]
 #[clippy::has_significant_drop]
 #[cfg_attr(not(test), rustc_diagnostic_item = "RwLockWriteGuard")]
-pub struct RwLockWriteGuard<
-    #[rustc_assert_variance(covariant)] 'rwlock,
-    #[rustc_assert_variance(invariant)] T: ?Sized + 'rwlock,
-> {
+pub struct RwLockWriteGuard<'rwlock, T: ?Sized + 'rwlock> {
     /// A reference to the [`RwLock`] that we have write-locked.
     lock: &'rwlock RwLock<T>,
     /// The poison guard. See the [`poison`] module for more information.
@@ -190,10 +184,7 @@ unsafe impl<T: ?Sized + Sync> Sync for RwLockWriteGuard<'_, T> {}
                       and cause Futures to not implement `Send`"]
 #[unstable(feature = "mapped_lock_guards", issue = "117108")]
 #[clippy::has_significant_drop]
-pub struct MappedRwLockReadGuard<
-    #[rustc_assert_variance(covariant)] 'rwlock,
-    #[rustc_assert_variance(covariant)] T: ?Sized + 'rwlock,
-> {
+pub struct MappedRwLockReadGuard<'rwlock, T: ?Sized + 'rwlock> {
     /// A pointer to the data protected by the `RwLock`. Note that we use a pointer here instead of
     /// `&'rwlock T` to avoid `noalias` violations, because a `MappedRwLockReadGuard` instance only
     /// holds immutability until it drops, not for its whole scope.
@@ -224,10 +215,7 @@ unsafe impl<T: ?Sized + Sync> Sync for MappedRwLockReadGuard<'_, T> {}
                       and cause Future's to not implement `Send`"]
 #[unstable(feature = "mapped_lock_guards", issue = "117108")]
 #[clippy::has_significant_drop]
-pub struct MappedRwLockWriteGuard<
-    #[rustc_assert_variance(covariant)] 'rwlock,
-    #[rustc_assert_variance(invariant)] T: ?Sized + 'rwlock,
-> {
+pub struct MappedRwLockWriteGuard<'rwlock, T: ?Sized + 'rwlock> {
     /// A pointer to the data protected by the `RwLock`. Note that we use a pointer here instead of
     /// `&'rwlock T` to avoid `noalias` violations, because a `MappedRwLockWriteGuard` instance only
     /// holds uniquneness until it drops, not for its whole scope.
@@ -323,7 +311,7 @@ impl<T> RwLock<T> {
     /// assert_eq!(lock.get_cloned().unwrap(), 11);
     /// ```
     #[unstable(feature = "lock_value_accessors", issue = "133407")]
-    #[lint::should_not_be_called_on_const_items]
+    #[rustc_should_not_be_called_on_const_items]
     pub fn set(&self, value: T) -> Result<(), PoisonError<T>> {
         if mem::needs_drop::<T>() {
             // If the contained value has non-trivial destructor, we
@@ -362,7 +350,7 @@ impl<T> RwLock<T> {
     /// assert_eq!(lock.get_cloned().unwrap(), 11);
     /// ```
     #[unstable(feature = "lock_value_accessors", issue = "133407")]
-    #[lint::should_not_be_called_on_const_items]
+    #[rustc_should_not_be_called_on_const_items]
     pub fn replace(&self, value: T) -> LockResult<T> {
         match self.write() {
             Ok(mut guard) => Ok(mem::replace(&mut *guard, value)),
@@ -416,7 +404,7 @@ impl<T: ?Sized> RwLock<T> {
     /// ```
     #[inline]
     #[stable(feature = "rust1", since = "1.0.0")]
-    #[lint::should_not_be_called_on_const_items]
+    #[rustc_should_not_be_called_on_const_items]
     pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
         unsafe {
             self.inner.read();
@@ -463,7 +451,7 @@ impl<T: ?Sized> RwLock<T> {
     /// ```
     #[inline]
     #[stable(feature = "rust1", since = "1.0.0")]
-    #[lint::should_not_be_called_on_const_items]
+    #[rustc_should_not_be_called_on_const_items]
     pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
         unsafe {
             if self.inner.try_read() {
@@ -509,7 +497,7 @@ impl<T: ?Sized> RwLock<T> {
     /// ```
     #[inline]
     #[stable(feature = "rust1", since = "1.0.0")]
-    #[lint::should_not_be_called_on_const_items]
+    #[rustc_should_not_be_called_on_const_items]
     pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
         unsafe {
             self.inner.write();
@@ -557,7 +545,7 @@ impl<T: ?Sized> RwLock<T> {
     /// ```
     #[inline]
     #[stable(feature = "rust1", since = "1.0.0")]
-    #[lint::should_not_be_called_on_const_items]
+    #[rustc_should_not_be_called_on_const_items]
     pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> {
         unsafe {
             if self.inner.try_write() {

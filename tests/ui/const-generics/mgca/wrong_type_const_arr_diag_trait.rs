@@ -1,6 +1,7 @@
 // This test causes ERROR: mismatched types [E0308]
 // and makes rustc to print array from const arguments
-#![feature(gca_adts, gca_min_const_items, gca_macroless_args, adt_const_params, trivial_bounds)]
+#![feature(gca_min_const_items, gca_macroless_args, adt_const_params, trivial_bounds)]
+#![allow(incomplete_features)]
 
 trait Trait {
     #[rustc_always_gca]

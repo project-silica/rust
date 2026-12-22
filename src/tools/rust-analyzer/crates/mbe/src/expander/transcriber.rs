@@ -84,7 +84,7 @@ impl<'t> Bindings<'t> {
                         builder.push(tt::Leaf::Ident(tt::Ident {
                             sym: sym::missing,
                             span,
-                            kind: tt::IdentKind::Normal,
+                            is_raw: tt::IdentIsRaw::No,
                         }));
                     }
                     MetaVarKind::Lifetime => {
@@ -97,7 +97,7 @@ impl<'t> Bindings<'t> {
                             tt::Leaf::Ident(tt::Ident {
                                 sym: sym::missing,
                                 span,
-                                kind: tt::IdentKind::Normal,
+                                is_raw: tt::IdentIsRaw::No,
                             }),
                         ]);
                     }
@@ -105,7 +105,7 @@ impl<'t> Bindings<'t> {
                         builder.push(tt::Leaf::Ident(tt::Ident {
                             sym: sym::missing,
                             span,
-                            kind: tt::IdentKind::Normal,
+                            is_raw: tt::IdentIsRaw::No,
                         }));
                     }
                 }
@@ -365,9 +365,9 @@ fn expand_subtree(
 
                 let needs_raw =
                     parser::SyntaxKind::from_keyword(&concatenated, Edition::LATEST).is_some();
-                let kind = if needs_raw { tt::IdentKind::Raw } else { tt::IdentKind::Normal };
+                let is_raw = if needs_raw { tt::IdentIsRaw::Yes } else { tt::IdentIsRaw::No };
                 builder.push(tt::Leaf::Ident(tt::Ident {
-                    kind,
+                    is_raw,
                     span: result_span,
                     sym: Symbol::intern(&concatenated),
                 }));
@@ -452,7 +452,7 @@ fn expand_var(
             // We just treat it a normal tokens
             builder.extend([
                 tt::Leaf::from(tt::Punct { char: '$', spacing: tt::Spacing::Alone, span: id }),
-                tt::Leaf::from(tt::Ident { sym: v.clone(), span: id, kind: tt::IdentKind::Normal }),
+                tt::Leaf::from(tt::Ident { sym: v.clone(), span: id, is_raw: tt::IdentIsRaw::No }),
             ]);
             ExpandResult::ok(())
         }

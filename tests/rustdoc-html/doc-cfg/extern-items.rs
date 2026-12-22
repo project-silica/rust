@@ -2,7 +2,6 @@
 // their children.
 // Regression test for <https://github.com/rust-lang/rust/issues/150268>.
 
-//@ compile-flags: --check-cfg 'cfg(feature, values(any()))'
 #![feature(doc_cfg)]
 #![crate_name = "foo"]
 

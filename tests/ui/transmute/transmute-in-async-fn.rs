@@ -1,7 +1,4 @@
-//@ compile-flags: -Zmir-enable-passes=+DataflowConstProp --crate-type lib
-//@ revisions: current next
-//@ ignore-compare-mode-next-solver (explicit revisions)
-//@ [next] compile-flags: -Znext-solver
+//@compile-flags: -Zmir-enable-passes=+DataflowConstProp --crate-type lib
 //@ edition:2021
 pub async fn a() -> u32 {
     unsafe { std::mem::transmute(1u64) }

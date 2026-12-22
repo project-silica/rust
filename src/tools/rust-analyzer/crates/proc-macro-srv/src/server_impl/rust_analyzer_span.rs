@@ -9,27 +9,12 @@ use std::ops::{Bound, Range};
 use intern::Symbol;
 use rustc_proc_macro::bridge::server;
 use span::{ErasedFileAstId, Span, TextRange, TextSize};
-use tt::literal_from_str;
 
 use crate::{
     ProcMacroClientHandle, TrackedEnv,
-    server_impl::bridge::{literal_into_bridge, token_tree_from_bridge, token_tree_into_bridge},
+    bridge::{Diagnostic, ExpnGlobals, Literal, TokenTree},
+    server_impl::literal_from_str,
 };
-
-mod ours {
-    use span::Span;
-
-    pub(super) type TokenStream = crate::server_impl::bridge::ours::TokenStream<Span>;
-}
-
-mod bridge {
-    use span::Span;
-
-    pub(super) use crate::server_impl::bridge::bridge::*;
-
-    pub(super) type TokenTree = crate::server_impl::bridge::bridge::TokenTree<Span>;
-    pub(super) type Literal = crate::server_impl::bridge::bridge::Literal<Span>;
-}
 
 pub struct RaSpanServer<'a> {
     pub tracked_env: &'a mut TrackedEnv,
@@ -41,12 +26,12 @@ pub struct RaSpanServer<'a> {
 }
 
 impl server::Server for RaSpanServer<'_> {
-    type TokenStream = ours::TokenStream;
+    type TokenStream = crate::token_stream::TokenStream<Span>;
     type Span = Span;
     type Symbol = Symbol;
 
-    fn globals(&mut self) -> bridge::ExpnGlobals<Self::Span> {
-        bridge::ExpnGlobals {
+    fn globals(&mut self) -> ExpnGlobals<Self::Span> {
+        ExpnGlobals {
             def_site: self.def_site,
             call_site: self.call_site,
             mixed_site: self.mixed_site,
@@ -68,13 +53,12 @@ impl server::Server for RaSpanServer<'_> {
         self.tracked_env.paths.insert(path.into());
     }
 
-    fn literal_from_str(&mut self, s: &str) -> Result<bridge::Literal, String> {
+    fn literal_from_str(&mut self, s: &str) -> Result<Literal<Self::Span>, String> {
         literal_from_str(s, self.call_site)
-            .map(literal_into_bridge)
-            .map_err(|()| "cannot parse string into literal".to_owned())
+            .map_err(|()| "cannot parse string into literal".to_string())
     }
 
-    fn emit_diagnostic(&mut self, _: bridge::Diagnostic<Self::Span>) {
+    fn emit_diagnostic(&mut self, _: Diagnostic<Self::Span>) {
         // FIXME handle diagnostic
     }
 
@@ -97,8 +81,8 @@ impl server::Server for RaSpanServer<'_> {
         stream.to_string()
     }
 
-    fn ts_from_token_tree(&mut self, tree: bridge::TokenTree) -> Self::TokenStream {
-        ours::TokenStream::new(vec![token_tree_from_bridge(tree)])
+    fn ts_from_token_tree(&mut self, tree: TokenTree<Self::Span>) -> Self::TokenStream {
+        Self::TokenStream::new(vec![tree])
     }
 
     fn ts_expand_expr(&mut self, self_: &Self::TokenStream) -> Result<Self::TokenStream, ()> {
@@ -112,16 +96,17 @@ impl server::Server for RaSpanServer<'_> {
 
     fn ts_concat_trees(
         &mut self,
-        base: Option<ours::TokenStream>,
-        trees: Vec<bridge::TokenTree>,
+        base: Option<Self::TokenStream>,
+        trees: Vec<TokenTree<Self::Span>>,
     ) -> Self::TokenStream {
-        let trees = trees.into_iter().map(token_tree_from_bridge);
         match base {
             Some(mut base) => {
-                base.extend(trees);
+                for tt in trees {
+                    base.push_tree(tt);
+                }
                 base
             }
-            None => trees.collect(),
+            None => Self::TokenStream::new(trees),
         }
     }
 
@@ -130,14 +115,15 @@ impl server::Server for RaSpanServer<'_> {
         base: Option<Self::TokenStream>,
         streams: Vec<Self::TokenStream>,
     ) -> Self::TokenStream {
-        let mut streams = streams.into_iter();
-        let mut stream = base.or_else(|| streams.next()).unwrap_or_default();
-        stream.extend_with_streams(streams);
+        let mut stream = base.unwrap_or_default();
+        for s in streams {
+            stream.push_stream(s);
+        }
         stream
     }
 
-    fn ts_into_trees(&mut self, stream: ours::TokenStream) -> Vec<bridge::TokenTree> {
-        stream.iter().cloned().map(token_tree_into_bridge).collect()
+    fn ts_into_trees(&mut self, stream: Self::TokenStream) -> Vec<TokenTree<Self::Span>> {
+        (*stream.0).clone()
     }
 
     fn span_debug(&mut self, span: Self::Span) -> String {

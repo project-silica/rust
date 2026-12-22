@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use build_helper::ci::CiEnv;
@@ -87,10 +86,10 @@ impl TidyCtx {
         ctx.start_check(id.clone());
         RunningCheck {
             id,
-            bad: AtomicBool::new(false),
+            bad: false,
             ctx: self.diag_ctx.clone(),
             #[cfg(test)]
-            errors: Mutex::new(vec![]),
+            errors: vec![],
         }
     }
 
@@ -229,10 +228,10 @@ impl FinishedCheck {
 /// Represents a single tidy check, identified by its `name`, running.
 pub struct RunningCheck {
     id: CheckId,
-    bad: AtomicBool,
+    bad: bool,
     ctx: Arc<Mutex<DiagCtxInner>>,
     #[cfg(test)]
-    errors: Mutex<Vec<String>>,
+    errors: Vec<String>,
 }
 
 impl RunningCheck {
@@ -246,26 +245,26 @@ impl RunningCheck {
     }
 
     /// Immediately output an error and mark the check as failed.
-    pub fn error<T: Display>(&self, msg: T) {
+    pub fn error<T: Display>(&mut self, msg: T) {
         self.mark_as_bad();
         let msg = msg.to_string();
         output_message(&msg, Some(&self.id), Some(COLOR_ERROR));
         #[cfg(test)]
-        self.errors.lock().unwrap().push(msg);
+        self.errors.push(msg);
     }
 
     /// Immediately output a warning.
-    pub fn warning<T: Display>(&self, msg: T) {
+    pub fn warning<T: Display>(&mut self, msg: T) {
         output_message(&msg.to_string(), Some(&self.id), Some(COLOR_WARNING));
     }
 
     /// Output an informational message
-    pub fn message<T: Display>(&self, msg: T) {
+    pub fn message<T: Display>(&mut self, msg: T) {
         output_message(&msg.to_string(), Some(&self.id), None);
     }
 
     /// Output a message only if verbose output is enabled.
-    pub fn verbose_msg<T: Display>(&self, msg: T) {
+    pub fn verbose_msg<T: Display>(&mut self, msg: T) {
         if self.is_verbose_enabled() {
             self.message(msg);
         }
@@ -273,7 +272,7 @@ impl RunningCheck {
 
     /// Has an error already occurred for this check?
     pub fn is_bad(&self) -> bool {
-        self.bad.load(Ordering::Relaxed)
+        self.bad
     }
 
     /// Is verbose output enabled?
@@ -283,20 +282,17 @@ impl RunningCheck {
 
     #[cfg(test)]
     pub fn get_errors(&self) -> Vec<String> {
-        self.errors.lock().unwrap().clone()
+        self.errors.clone()
     }
 
-    fn mark_as_bad(&self) {
-        self.bad.store(true, Ordering::Relaxed);
+    fn mark_as_bad(&mut self) {
+        self.bad = true;
     }
 }
 
 impl Drop for RunningCheck {
     fn drop(&mut self) {
-        self.ctx.lock().unwrap().finish_check(FinishedCheck {
-            id: self.id.clone(),
-            bad: self.bad.load(Ordering::Relaxed),
-        })
+        self.ctx.lock().unwrap().finish_check(FinishedCheck { id: self.id.clone(), bad: self.bad })
     }
 }
 

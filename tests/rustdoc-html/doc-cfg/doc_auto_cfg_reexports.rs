@@ -1,6 +1,5 @@
 // Checks that `cfg` are correctly applied on inlined reexports.
 
-//@ compile-flags: --check-cfg 'cfg(feature, values(any()))'
 #![crate_name = "foo"]
 #![feature(doc_cfg)]
 

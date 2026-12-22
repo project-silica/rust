@@ -1,4 +1,4 @@
-//@ needs-typical-atomics
+//@ only-x86_64
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn main() {

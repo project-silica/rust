@@ -1,7 +1,6 @@
 error[E0308]: mismatched types
   --> $DIR/defaults-in-other-trait-items.rs:9:13
    |
-LL | trait Tr {
 LL |     type A = ();
    |     ------ associated type defaults can't be assumed inside the trait defining them
 ...
@@ -16,7 +15,6 @@ LL |         let () = p;
 error[E0308]: mismatched types
   --> $DIR/defaults-in-other-trait-items.rs:36:25
    |
-LL | trait AssocConst {
 LL |     type Ty = u8;
    |     ------- associated type defaults can't be assumed inside the trait defining them
 ...
@@ -31,7 +29,6 @@ LL |     const C: Self::Ty = 0u8;
 error[E0308]: mismatched types
   --> $DIR/defaults-in-other-trait-items.rs:55:9
    |
-LL | pub trait Trait {
 LL |     type Res = isize;
    |     -------- associated type defaults can't be assumed inside the trait defining them
 LL |

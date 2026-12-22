@@ -1,11 +1,12 @@
 use std::borrow::{Borrow, Cow};
 use std::cell::{Cell, RefCell};
-use std::ffi::{CStr, c_uint};
+use std::ffi::{CStr, c_char, c_uint};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::str;
 
 use rustc_abi::{HasDataLayout, Size, TargetDataLayout, VariantIdx};
+use rustc_codegen_ssa::back::versioned_llvm_target;
 use rustc_codegen_ssa::base::{wants_msvc_seh, wants_wasm_eh};
 use rustc_codegen_ssa::diagnostics as ssa_errors;
 use rustc_codegen_ssa::traits::*;
@@ -18,7 +19,7 @@ use rustc_middle::ty::layout::{
     FnAbiError, FnAbiOfHelpers, FnAbiRequest, HasTypingEnv, LayoutError, LayoutOfHelpers,
     codegen_handle_fn_abi_err,
 };
-use rustc_middle::ty::{self, Instance, Intrinsic, Ty, TyCtxt};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 use rustc_sanitizers::ignorelist::{SanitizerIgnoreList, typename_for_ignore_list};
 use rustc_session::config::{
     BranchProtection, CFGuard, CFProtection, DebugInfo, FunctionReturn, PAuthKey, PacRet,
@@ -33,12 +34,11 @@ use rustc_target::spec::{
 use smallvec::SmallVec;
 
 use crate::abi::to_llvm_calling_convention;
-use crate::back::llvm_backend::ModuleRefs;
 use crate::back::write::to_llvm_code_model;
 use crate::builder::gpu_offload::{OffloadGlobals, OffloadKernelGlobals};
 use crate::callee::get_fn;
 use crate::debuginfo::metadata::apply_vcall_visibility_metadata;
-use crate::llvm::{self, FunctionSignature, Metadata, MetadataKindId, Module, Type, Value};
+use crate::llvm::{self, Metadata, MetadataKindId, Module, Type, Value};
 use crate::{attributes, common, coverageinfo, debuginfo, llvm_util};
 
 /// `TyCtxt` (and related cache datastructures) can't be move between threads.
@@ -46,9 +46,9 @@ use crate::{attributes, common, coverageinfo, debuginfo, llvm_util};
 /// other compiler pieces. Here we define a small subset which has enough information and can be
 /// moved around more freely.
 pub(crate) struct SCx<'ll> {
-    pub llmod: llvm::Module<'ll>,
-    pub llcx: llvm::Context<'ll>,
-    pub isize_ty: Type<'ll>,
+    pub llmod: &'ll llvm::Module,
+    pub llcx: &'ll llvm::Context,
+    pub isize_ty: &'ll Type,
 }
 
 impl<'ll> Borrow<SCx<'ll>> for FullCx<'ll, '_> {
@@ -101,54 +101,47 @@ pub(crate) struct FullCx<'ll, 'tcx> {
     pub codegen_unit: &'tcx CodegenUnit<'tcx>,
 
     /// Cache instances of monomorphic and polymorphic items
-    pub instances: RefCell<FxHashMap<Instance<'tcx>, Value<'ll>>>,
+    pub instances: RefCell<FxHashMap<Instance<'tcx>, &'ll Value>>,
     /// Cache instances of intrinsics
-    pub intrinsic_instances: RefCell<FxHashMap<Instance<'tcx>, Value<'ll>>>,
+    pub intrinsic_instances: RefCell<FxHashMap<Instance<'tcx>, &'ll Value>>,
     /// Cache generated vtables
-    pub vtables: RefCell<FxHashMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), Value<'ll>>>,
+    pub vtables: RefCell<FxHashMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), &'ll Value>>,
     /// Cache of constant strings,
-    pub const_str_cache: RefCell<FxHashMap<String, Value<'ll>>>,
+    pub const_str_cache: RefCell<FxHashMap<String, &'ll Value>>,
 
     /// Cache of emitted const globals (value -> global)
-    pub const_globals: RefCell<FxHashMap<Value<'ll>, Value<'ll>>>,
-
-    /// Cache of globally unique names for const operands to global assembly (value -> name)
-    pub global_asm_symbols: RefCell<FxHashMap<Value<'ll>, String>>,
+    pub const_globals: RefCell<FxHashMap<&'ll Value, &'ll Value>>,
 
     /// List of globals for static variables which need to be passed to the
     /// LLVM function ReplaceAllUsesWith (RAUW) when codegen is complete.
     /// (We have to make sure we don't invalidate any Values referring
     /// to constants.)
-    pub statics_to_rauw: RefCell<Vec<(Value<'ll>, Value<'ll>)>>,
+    pub statics_to_rauw: RefCell<Vec<(&'ll Value, &'ll Value)>>,
 
     /// Statics that will be placed in the llvm.used variable
     /// See <https://llvm.org/docs/LangRef.html#the-llvm-used-global-variable> for details
-    pub used_statics: Vec<Value<'ll>>,
+    pub used_statics: Vec<&'ll Value>,
 
     /// Statics that will be placed in the llvm.compiler.used variable
     /// See <https://llvm.org/docs/LangRef.html#the-llvm-compiler-used-global-variable> for details
-    pub compiler_used_statics: RefCell<Vec<Value<'ll>>>,
+    pub compiler_used_statics: RefCell<Vec<&'ll Value>>,
 
     /// Mapping of non-scalar types to llvm types.
-    pub type_lowering: RefCell<FxHashMap<(Ty<'tcx>, Option<VariantIdx>), Type<'ll>>>,
+    pub type_lowering: RefCell<FxHashMap<(Ty<'tcx>, Option<VariantIdx>), &'ll Type>>,
 
     /// Mapping of scalar types to llvm types.
-    pub scalar_lltypes: RefCell<FxHashMap<Ty<'tcx>, Type<'ll>>>,
+    pub scalar_lltypes: RefCell<FxHashMap<Ty<'tcx>, &'ll Type>>,
 
     /// Extra per-CGU codegen state needed when coverage instrumentation is enabled.
     pub coverage_cx: Option<coverageinfo::CguCoverageContext<'ll, 'tcx>>,
     pub dbg_cx: Option<debuginfo::CodegenUnitDebugContext<'ll, 'tcx>>,
     pub sanitizer_ignorelist: Option<SanitizerIgnoreList>,
 
-    eh_personality: Cell<Option<Value<'ll>>>,
-    pub rust_try_fn: Cell<Option<(FunctionSignature<'ll>, Value<'ll>)>>,
+    eh_personality: Cell<Option<&'ll Value>>,
+    pub rust_try_fn: Cell<Option<(&'ll Type, &'ll Value)>>,
 
-    intrinsics: RefCell<
-        FxHashMap<
-            (Cow<'static, str>, SmallVec<[Type<'ll>; 2]>),
-            (FunctionSignature<'ll>, Value<'ll>),
-        >,
-    >,
+    intrinsics:
+        RefCell<FxHashMap<(Cow<'static, str>, SmallVec<[&'ll Type; 2]>), (&'ll Type, &'ll Value)>>,
 
     /// A counter that is used for generating local symbol names
     local_gen_sym_counter: Cell<usize>,
@@ -160,16 +153,16 @@ pub(crate) struct FullCx<'ll, 'tcx> {
     /// different type and clear the symbol name of the original global.
     /// `global_asm!` needs to be able to find this new global so that it can
     /// compute the correct mangled symbol name to insert into the asm.
-    pub renamed_statics: RefCell<FxHashMap<DefId, Value<'ll>>>,
+    pub renamed_statics: RefCell<FxHashMap<DefId, &'ll Value>>,
 
     /// Cached Objective-C class type
-    pub objc_class_t: Cell<Option<Type<'ll>>>,
+    pub objc_class_t: Cell<Option<&'ll Type>>,
 
     /// Cache of Objective-C class references
-    pub objc_classrefs: RefCell<FxHashMap<Symbol, Value<'ll>>>,
+    pub objc_classrefs: RefCell<FxHashMap<Symbol, &'ll Value>>,
 
     /// Cache of Objective-C selector references
-    pub objc_selrefs: RefCell<FxHashMap<Symbol, Value<'ll>>>,
+    pub objc_selrefs: RefCell<FxHashMap<Symbol, &'ll Value>>,
 
     /// Globals shared by the offloading runtime
     pub offload_globals: RefCell<Option<OffloadGlobals<'ll>>>,
@@ -190,44 +183,52 @@ fn to_llvm_tls_model(tls_model: TlsModel) -> llvm::ThreadLocalMode {
 
 pub(crate) unsafe fn create_module<'ll>(
     tcx: TyCtxt<'_>,
-    llcx: llvm::Context<'ll>,
+    llcx: &'ll llvm::Context,
     mod_name: &str,
-) -> llvm::Module<'ll> {
-    let mod_name_cstr = SmallCStr::new(mod_name);
-    let llmod = unsafe { llvm::LLVMModuleCreateWithNameInContext(mod_name_cstr.as_ptr(), llcx) };
-    init_module(tcx, llcx, llmod);
-    llmod
-}
-
-fn init_module<'ll, 'tcx>(tcx: TyCtxt<'tcx>, llcx: llvm::Context<'ll>, llmod: llvm::Module<'ll>) {
+) -> &'ll llvm::Module {
     let sess = tcx.sess;
+    let mod_name = SmallCStr::new(mod_name);
+    let llmod = unsafe { llvm::LLVMModuleCreateWithNameInContext(mod_name.as_ptr(), llcx) };
+
     let cx = SimpleCx::new(llmod, llcx, tcx.data_layout.pointer_size());
 
     let mut target_data_layout = sess.target.data_layout.to_string();
     let llvm_version = llvm_util::get_version();
 
+    if llvm_version < (22, 0, 0) {
+        if sess.target.arch == Arch::Avr {
+            // LLVM 22.0 updated the default layout on avr: https://github.com/llvm/llvm-project/pull/153010
+            target_data_layout = target_data_layout.replace("n8:16", "n8")
+        }
+        if sess.target.arch == Arch::Nvptx64 {
+            // LLVM 22 updated the NVPTX layout to indicate 256-bit vector load/store: https://github.com/llvm/llvm-project/pull/155198
+            target_data_layout = target_data_layout.replace("-i256:256", "");
+        }
+        if sess.target.arch == Arch::PowerPC64 {
+            // LLVM 22 updated the ABI alignment for double on AIX: https://github.com/llvm/llvm-project/pull/144673
+            target_data_layout = target_data_layout.replace("-f64:32:64", "");
+
+            // LLVM 22 fixed the data layout calculation for targets that default to ELFv1
+            // when the ABI is set to ELFv2. With LLVM 21, the ELFv1 datalayout must be used,
+            // which will overalign function entries.
+            // https://github.com/llvm/llvm-project/pull/149725
+            if sess.target.llvm_target == "powerpc64-unknown-linux-gnu" {
+                target_data_layout = target_data_layout.replace("-Fn32", "-Fi64");
+            }
+        }
+        if sess.target.arch == Arch::AmdGpu {
+            // LLVM 22 specified ELF mangling in the amdgpu data layout:
+            // https://github.com/llvm/llvm-project/pull/163011
+            target_data_layout = target_data_layout.replace("-m:e", "");
+        }
+    }
     if llvm_version < (23, 0, 0) {
         if sess.target.arch == Arch::S390x {
             // LLVM 23 updated the s390x layout to specify the stack alignment: https://github.com/llvm/llvm-project/pull/176041
             target_data_layout = target_data_layout.replace("-S64", "");
         }
     }
-    if llvm_version < (24, 0, 0) {
-        if sess.target.arch == Arch::AmdGpu {
-            // LLVM 24 updated the amdgpu layout: http://github.com/llvm/llvm-project/pull/209746 Add BARRIER address space
-            target_data_layout = target_data_layout
-                .replace("-p10:32:32-p11:32:32-p12:32:32-p13:32:32-p14:32:32-p15:32:32", "");
-        }
-        if sess.target.arch == Arch::PowerPC64
-            && matches!(sess.target.os, Os::FreeBsd | Os::OpenBsd)
-        {
-            // LLVM 24 updated the powerpc64 FreeBSD and OpenBSD layouts to use 16-byte stack and
-            // vector alignment:
-            // - https://github.com/llvm/llvm-project/pull/232336 (FreeBSD)
-            // - https://github.com/llvm/llvm-project/pull/245115 (OpenBSD)
-            target_data_layout = target_data_layout.replace("-S128-v256:256:256-v512:512:512", "");
-        }
-    }
+
     // Ensure the data-layout values hardcoded remain the defaults.
     {
         let tm = crate::back::write::create_informational_target_machine(sess);
@@ -255,7 +256,7 @@ fn init_module<'ll, 'tcx>(tcx: TyCtxt<'tcx>, llcx: llvm::Context<'ll>, llmod: ll
         llvm::LLVMSetDataLayout(llmod, data_layout.as_ptr());
     }
 
-    let llvm_target = SmallCStr::new(&llvm_util::llvm_target(sess));
+    let llvm_target = SmallCStr::new(&versioned_llvm_target(sess));
     unsafe {
         llvm::LLVMRustSetNormalizedTarget(llmod, llvm_target.as_ptr());
     }
@@ -532,19 +533,20 @@ fn init_module<'ll, 'tcx>(tcx: TyCtxt<'tcx>, llcx: llvm::Context<'ll>, llmod: ll
         );
     }
 
-    // Set up the small-data optimization limit for architectures that use
-    // an LLVM module flag to control this.
-    if let Some(threshold) = sess.opts.unstable_opts.small_data_threshold
-        && let SmallDataThresholdSupport::LlvmModuleFlag(flag) =
-            sess.target.small_data_threshold_support()
+    match (sess.opts.unstable_opts.small_data_threshold, sess.target.small_data_threshold_support())
     {
-        llvm::add_module_flag_u32(
-            llmod,
-            llvm::ModuleFlagMergeBehavior::Error,
-            &flag,
-            threshold as u32,
-        );
-    }
+        // Set up the small-data optimization limit for architectures that use
+        // an LLVM module flag to control this.
+        (Some(threshold), SmallDataThresholdSupport::LlvmModuleFlag(flag)) => {
+            llvm::add_module_flag_u32(
+                llmod,
+                llvm::ModuleFlagMergeBehavior::Error,
+                &flag,
+                threshold as u32,
+            );
+        }
+        _ => (),
+    };
 
     // Insert `llvm.ident` metadata.
     //
@@ -583,7 +585,7 @@ fn init_module<'ll, 'tcx>(tcx: TyCtxt<'tcx>, llcx: llvm::Context<'ll>, llmod: ll
     }
 
     if llvm_version >= (24, 0, 0) {
-        if sess.target.singlethread(&sess.rust_target_features) {
+        if sess.target.singlethread(&sess.internal_target_features) {
             llvm::add_module_flag_str(
                 llmod,
                 llvm::ModuleFlagMergeBehavior::Error,
@@ -617,13 +619,15 @@ fn init_module<'ll, 'tcx>(tcx: TyCtxt<'tcx>, llcx: llvm::Context<'ll>, llmod: ll
         };
         llvm::add_module_flag_u32(llmod, merge_behavior, key, *value);
     }
+
+    llmod
 }
 
 impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
     pub(crate) fn new(
         tcx: TyCtxt<'tcx>,
         codegen_unit: &'tcx CodegenUnit<'tcx>,
-        module_refs: ModuleRefs<'ll>,
+        llvm_module: &'ll crate::ModuleLlvm,
         bitcode_needed: bool,
     ) -> Self {
         // An interesting part of Windows which MSVC forces our hand on (and
@@ -682,7 +686,7 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
 
         let tls_model = to_llvm_tls_model(tcx.sess.tls_model());
 
-        let ModuleRefs { llcx, llmod, .. } = module_refs;
+        let (llcx, llmod) = (&*llvm_module.llcx, llvm_module.llmod());
 
         let coverage_cx =
             tcx.sess.instrument_coverage().then(coverageinfo::CguCoverageContext::new);
@@ -730,7 +734,6 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
                 vtables: Default::default(),
                 const_str_cache: Default::default(),
                 const_globals: Default::default(),
-                global_asm_symbols: Default::default(),
                 statics_to_rauw: RefCell::new(Vec::new()),
                 used_statics: Vec::new(),
                 compiler_used_statics: Default::default(),
@@ -755,7 +758,7 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
         )
     }
 
-    pub(crate) fn statics_to_rauw(&self) -> &RefCell<Vec<(Value<'ll>, Value<'ll>)>> {
+    pub(crate) fn statics_to_rauw(&self) -> &RefCell<Vec<(&'ll Value, &'ll Value)>> {
         &self.statics_to_rauw
     }
 
@@ -766,7 +769,7 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
         self.coverage_cx.as_ref().expect("only called when coverage instrumentation is enabled")
     }
 
-    pub(crate) fn create_used_variable_impl(&self, name: &'static CStr, values: &[Value<'ll>]) {
+    pub(crate) fn create_used_variable_impl(&self, name: &'static CStr, values: &[&'ll Value]) {
         let array = self.const_array(self.type_ptr(), values);
 
         let g = llvm::add_global(self.llmod, self.val_ty(array), name);
@@ -891,20 +894,17 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
     }
 }
 impl<'ll> SimpleCx<'ll> {
-    pub(crate) fn get_type_of_global(&self, val: Value<'ll>) -> Type<'ll> {
+    pub(crate) fn get_type_of_global(&self, val: &'ll Value) -> &'ll Type {
         unsafe { llvm::LLVMGlobalGetValueType(val) }
     }
-    pub(crate) fn get_type_of_function_global(&self, val: Value<'ll>) -> FunctionSignature<'ll> {
-        FunctionSignature::from_type(self.get_type_of_global(val)).unwrap()
-    }
-    pub(crate) fn val_ty(&self, v: Value<'ll>) -> Type<'ll> {
+    pub(crate) fn val_ty(&self, v: &'ll Value) -> &'ll Type {
         common::val_ty(v)
     }
 }
 impl<'ll> SimpleCx<'ll> {
     pub(crate) fn new(
-        llmod: llvm::Module<'ll>,
-        llcx: llvm::Context<'ll>,
+        llmod: &'ll llvm::Module,
+        llcx: &'ll llvm::Context,
         pointer_size: Size,
     ) -> Self {
         let isize_ty = llvm::LLVMIntTypeInContext(llcx, pointer_size.bits() as c_uint);
@@ -913,39 +913,47 @@ impl<'ll> SimpleCx<'ll> {
 }
 
 impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
-    pub(crate) fn get_metadata_value(&self, metadata: &'ll Metadata) -> Value<'ll> {
+    pub(crate) fn get_metadata_value(&self, metadata: &'ll Metadata) -> &'ll Value {
         llvm::LLVMMetadataAsValue(self.llcx(), metadata)
     }
 
-    pub(crate) fn get_const_int(&self, ty: Type<'ll>, val: u64) -> Value<'ll> {
+    pub(crate) fn get_const_int(&self, ty: &'ll Type, val: u64) -> &'ll Value {
         unsafe { llvm::LLVMConstInt(ty, val, llvm::FALSE) }
     }
 
-    pub(crate) fn get_const_i64(&self, n: u64) -> Value<'ll> {
+    pub(crate) fn get_const_i64(&self, n: u64) -> &'ll Value {
         self.get_const_int(self.type_i64(), n)
     }
 
-    pub(crate) fn get_const_i32(&self, n: u64) -> Value<'ll> {
+    pub(crate) fn get_const_i32(&self, n: u64) -> &'ll Value {
         self.get_const_int(self.type_i32(), n)
     }
 
-    pub(crate) fn get_const_i16(&self, n: u64) -> Value<'ll> {
+    pub(crate) fn get_const_i16(&self, n: u64) -> &'ll Value {
         self.get_const_int(self.type_i16(), n)
     }
 
-    pub(crate) fn get_const_i8(&self, n: u64) -> Value<'ll> {
+    pub(crate) fn get_const_i8(&self, n: u64) -> &'ll Value {
         self.get_const_int(self.type_i8(), n)
     }
 
     pub(crate) fn get_md_kind_id(&self, name: &str) -> llvm::MetadataKindId {
-        unsafe { llvm::LLVMGetMDKindIDInContext(self.llcx(), name.as_ptr(), name.len() as c_uint) }
+        unsafe {
+            llvm::LLVMGetMDKindIDInContext(
+                self.llcx(),
+                name.as_ptr() as *const c_char,
+                name.len() as c_uint,
+            )
+        }
     }
 
     pub(crate) fn create_metadata(&self, name: &[u8]) -> &'ll Metadata {
-        unsafe { llvm::LLVMMDStringInContext2(self.llcx(), name.as_ptr(), name.len()) }
+        unsafe {
+            llvm::LLVMMDStringInContext2(self.llcx(), name.as_ptr() as *const c_char, name.len())
+        }
     }
 
-    pub(crate) fn get_functions(&self) -> Vec<Value<'ll>> {
+    pub(crate) fn get_functions(&self) -> Vec<&'ll Value> {
         let mut functions = vec![];
         let mut func = unsafe { llvm::LLVMGetFirstFunction(self.llmod()) };
         while let Some(f) = func {
@@ -959,19 +967,20 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
 impl<'ll, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'ll, 'tcx> {
     fn vtables(
         &self,
-    ) -> &RefCell<FxHashMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), Value<'ll>>> {
+    ) -> &RefCell<FxHashMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), &'ll Value>> {
         &self.vtables
     }
 
     fn apply_vcall_visibility_metadata(
         &self,
-        trait_hierarchy: &[ty::ExistentialTraitRef<'tcx>],
-        vtable: Value<'ll>,
+        ty: Ty<'tcx>,
+        poly_trait_ref: Option<ty::ExistentialTraitRef<'tcx>>,
+        vtable: &'ll Value,
     ) {
-        apply_vcall_visibility_metadata(self, trait_hierarchy, vtable);
+        apply_vcall_visibility_metadata(self, ty, poly_trait_ref, vtable);
     }
 
-    fn get_fn(&self, instance: Instance<'tcx>) -> Value<'ll> {
+    fn get_fn(&self, instance: Instance<'tcx>) -> &'ll Value {
         get_fn(self, instance)
     }
 
@@ -979,7 +988,7 @@ impl<'ll, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'ll, 'tcx> {
         &self,
         instance: Instance<'tcx>,
         pointer_auth_schema: Option<&PointerAuthSchema>,
-    ) -> Value<'ll> {
+    ) -> &'ll Value {
         // When pointer authentication metadata is provided, `get_fn_addr` will
         // attempt to sign the pointer using LLVM's `ConstPtrAuth` constant
         // expression.
@@ -999,7 +1008,7 @@ impl<'ll, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'ll, 'tcx> {
         }
     }
 
-    fn eh_personality(&self) -> Value<'ll> {
+    fn eh_personality(&self) -> &'ll Value {
         // The exception handling personality function.
         //
         // If our compilation unit has the `eh_personality` lang item somewhere
@@ -1043,20 +1052,13 @@ impl<'ll, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'ll, 'tcx> {
                     tcx,
                     self.typing_env(),
                     def_id,
-                    ty::GenericArgs::empty(),
+                    ty::List::empty(),
                     DUMMY_SP,
                 ),
                 tcx.sess.pointer_authentication_functions(),
             ),
             _ => {
-                let mangled_symbol;
-                let name = match name {
-                    Some(name) => name,
-                    None => {
-                        mangled_symbol = rustc_symbol_mangling::eh_personality_symbol(tcx);
-                        mangled_symbol.as_str()
-                    }
-                };
+                let name = name.unwrap_or("rust_eh_personality");
                 if let Some(llfn) = self.get_declared_value(name) {
                     llfn
                 } else {
@@ -1076,25 +1078,20 @@ impl<'ll, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'ll, 'tcx> {
         self.tcx.sess
     }
 
-    fn set_frame_pointer_type(&self, llfn: Value<'ll>) {
+    fn set_frame_pointer_type(&self, llfn: &'ll Value) {
         if let Some(attr) = attributes::frame_pointer_type_attr(self, self.sess()) {
             attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &[attr]);
         }
     }
 
-    fn apply_target_cpu_attr(&self, llfn: Value<'ll>) {
+    fn apply_target_cpu_attr(&self, llfn: &'ll Value) {
         let mut attrs = SmallVec::<[_; 2]>::new();
         attrs.push(attributes::target_cpu_attr(self, self.sess()));
         attrs.extend(attributes::tune_cpu_attr(self, self.sess()));
         attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &attrs);
     }
 
-    fn apply_default_optimisation_attrs(&self, llfn: Value<'ll>) {
-        let attrs = attributes::default_optimisation_attrs(self, self.sess());
-        attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &attrs);
-    }
-
-    fn declare_c_main(&self, fn_type: Self::FunctionSignature) -> Option<Self::Function> {
+    fn declare_c_main(&self, fn_type: Self::Type) -> Option<Self::Function> {
         let entry_name = self.sess().target.entry_name.as_ref();
         if self.get_declared_value(entry_name).is_none() {
             let llfn = self.declare_entry_fn(
@@ -1116,8 +1113,8 @@ impl<'ll, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'ll, 'tcx> {
         }
     }
 
-    fn intrinsic_call_expects_place_always(&self, name: Intrinsic) -> bool {
-        matches!(name, Intrinsic::Rustc(sym::black_box))
+    fn intrinsic_call_expects_place_always(&self, name: Symbol) -> bool {
+        matches!(name, sym::black_box)
     }
 }
 
@@ -1125,8 +1122,8 @@ impl<'ll> CodegenCx<'ll, '_> {
     pub(crate) fn get_intrinsic(
         &self,
         base_name: Cow<'static, str>,
-        type_params: &[Type<'ll>],
-    ) -> (FunctionSignature<'ll>, Value<'ll>) {
+        type_params: &[&'ll Type],
+    ) -> (&'ll Type, &'ll Value) {
         *self
             .intrinsics
             .borrow_mut()
@@ -1139,8 +1136,8 @@ impl<'ll> CodegenCx<'ll, '_> {
     fn declare_intrinsic(
         &self,
         base_name: &str,
-        type_params: &[Type<'ll>],
-    ) -> (FunctionSignature<'ll>, Value<'ll>) {
+        type_params: &[&'ll Type],
+    ) -> (&'ll Type, &'ll Value) {
         match base_name {
             // This isn't an "LLVM intrinsic", but LLVM's optimization passes
             // recognize it like one (including turning it into `bcmp` sometimes)
@@ -1178,8 +1175,8 @@ impl<'ll> CodegenCx<'ll, '_> {
             _ => {
                 let intrinsic = llvm::Intrinsic::lookup(base_name.as_bytes())
                     .unwrap_or_else(|| bug!("Unknown intrinsic: `{base_name}`"));
-                let f = intrinsic.get_declaration(self.llmod, type_params);
-                (self.get_type_of_function_global(f), f)
+                let f = intrinsic.get_declaration(self.llmod, &type_params);
+                (self.get_type_of_global(f), f)
             }
         }
     }
@@ -1222,7 +1219,12 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
     }
 
     /// A wrapper for [`llvm::LLVMSetMetadata`], but it takes `Metadata` as a parameter instead of `Value`.
-    pub(crate) fn set_metadata(&self, val: Value<'ll>, kind_id: MetadataKindId, md: &'ll Metadata) {
+    pub(crate) fn set_metadata<'a>(
+        &self,
+        val: &'a Value,
+        kind_id: MetadataKindId,
+        md: &'ll Metadata,
+    ) {
         let node = self.get_metadata_value(md);
         llvm::LLVMSetMetadata(val, kind_id, node);
     }
@@ -1233,7 +1235,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
     /// - `LLVMSetMetadata` (to set that node as metadata of `kind_id` for `instruction`)
     pub(crate) fn set_metadata_node(
         &self,
-        instruction: Value<'ll>,
+        instruction: &'ll Value,
         kind_id: MetadataKindId,
         md_list: &[&'ll Metadata],
     ) -> &'ll Metadata {
@@ -1248,7 +1250,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
     /// - `LLVMAddNamedMetadataOperand` (to set that node as metadata of `kind_name` for `module`)
     pub(crate) fn module_add_named_metadata_node(
         &self,
-        module: Module<'ll>,
+        module: &'ll Module,
         kind_name: &CStr,
         md_list: &[&'ll Metadata],
     ) {
@@ -1259,15 +1261,15 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
 
     /// Helper method for the sequence of calls:
     /// - `LLVMMDNodeInContext2` (to create an `llvm::MDNode` from a list of metadata)
-    /// - `LLVMGlobalAddMetadata` (to set that node as metadata of `kind_id` for `global`)
+    /// - `LLVMRustGlobalAddMetadata` (to set that node as metadata of `kind_id` for `global`)
     pub(crate) fn global_add_metadata_node(
         &self,
-        global: Value<'ll>,
+        global: &'ll Value,
         kind_id: MetadataKindId,
         md_list: &[&'ll Metadata],
     ) {
         let md = self.md_node_in_context(md_list);
-        unsafe { llvm::LLVMGlobalAddMetadata(global, kind_id, md) };
+        unsafe { llvm::LLVMRustGlobalAddMetadata(global, kind_id, md) };
     }
 
     /// Helper method for the sequence of calls:
@@ -1275,7 +1277,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
     /// - `LLVMGlobalSetMetadata` (to set that node as metadata of `kind_id` for `global`)
     pub(crate) fn global_set_metadata_node(
         &self,
-        global: Value<'ll>,
+        global: &'ll Value,
         kind_id: MetadataKindId,
         md_list: &[&'ll Metadata],
     ) {

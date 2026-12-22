@@ -10,10 +10,10 @@ LL | fn foo<'a>(arg: Box<dyn X<Y('a + /* Trait */) = &'a ()>>) {}
    |                                +++++++++++++
 
 error: parenthesized generic arguments cannot be used in associated type constraints
-  --> $DIR/gat-trait-path-parenthesised-args.rs:6:28
+  --> $DIR/gat-trait-path-parenthesised-args.rs:6:27
    |
 LL | fn foo<'a>(arg: Box<dyn X<Y('a) = &'a ()>>) {}
-   |                            ^^^^
+   |                           ^^^^^
    |
 help: use angle brackets instead
    |
@@ -22,10 +22,12 @@ LL + fn foo<'a>(arg: Box<dyn X<Y<'a> = &'a ()>>) {}
    |
 
 error: parenthesized generic arguments cannot be used in associated type constraints
-  --> $DIR/gat-trait-path-parenthesised-args.rs:13:28
+  --> $DIR/gat-trait-path-parenthesised-args.rs:13:27
    |
 LL | fn bar<'a>(arg: Box<dyn X<Y() = ()>>) {}
-   |                            ^^ help: remove these parentheses
+   |                           ^--
+   |                            |
+   |                            help: remove these parentheses
 
 error[E0107]: associated type takes 1 lifetime argument but 0 lifetime arguments were supplied
   --> $DIR/gat-trait-path-parenthesised-args.rs:6:27
@@ -36,7 +38,6 @@ LL | fn foo<'a>(arg: Box<dyn X<Y('a) = &'a ()>>) {}
 note: associated type defined here, with 1 lifetime parameter: `'a`
   --> $DIR/gat-trait-path-parenthesised-args.rs:3:8
    |
-LL | trait X {
 LL |   type Y<'a>;
    |        ^ --
 help: add missing lifetime argument
@@ -55,7 +56,6 @@ LL | fn foo<'a>(arg: Box<dyn X<Y('a) = &'a ()>>) {}
 note: associated type defined here, with 0 generic parameters
   --> $DIR/gat-trait-path-parenthesised-args.rs:3:8
    |
-LL | trait X {
 LL |   type Y<'a>;
    |        ^
 
@@ -68,7 +68,6 @@ LL | fn bar<'a>(arg: Box<dyn X<Y() = ()>>) {}
 note: associated type defined here, with 1 lifetime parameter: `'a`
   --> $DIR/gat-trait-path-parenthesised-args.rs:3:8
    |
-LL | trait X {
 LL |   type Y<'a>;
    |        ^ --
 help: add missing lifetime argument

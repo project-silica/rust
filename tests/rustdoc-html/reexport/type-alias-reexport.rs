@@ -2,7 +2,6 @@
 // This test ensures that auto-generated and explicit `doc(cfg)` attributes are correctly
 // preserved for locally re-exported type aliases.
 
-//@ compile-flags: --check-cfg 'cfg(feature, values(any()))'
 //@ compile-flags: --cfg feature="foo"
 
 #![crate_name = "foo"]

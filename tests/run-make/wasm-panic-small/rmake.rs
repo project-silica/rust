@@ -1,7 +1,7 @@
-//@ only-wasm32
+//@ only-wasm32-wasip1
 #![deny(warnings)]
 
-use run_make_support::{rfs, rustc, wasm};
+use run_make_support::{rfs, rustc};
 
 fn main() {
     test("a");
@@ -15,15 +15,18 @@ fn test(cfg: &str) {
 
     rustc()
         .input("foo.rs")
+        .target("wasm32-wasip1")
         .arg("-Clto")
-        .arg("-Cpanic=abort")
         .arg("-Cstrip=debuginfo")
         .opt()
         .cfg(cfg)
         .run();
 
     let bytes = rfs::read("foo.wasm");
-    let size = wasm::wasm_binary_size(&bytes);
-    println!("{size}");
-    assert!(size < 60_000, "bytes len was: {size}");
+    println!("{}", bytes.len());
+    assert!(
+        bytes.len() < 50_000,
+        "wasm binary was larger than expected. size in bytes: {}",
+        bytes.len()
+    );
 }

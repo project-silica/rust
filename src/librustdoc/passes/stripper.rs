@@ -7,7 +7,7 @@ use rustc_middle::ty::{TyCtxt, Visibility};
 use tracing::debug;
 
 use crate::clean::utils::inherits_doc_hidden;
-use crate::clean::{self, Item, ItemId, ItemIdSet, ItemKind};
+use crate::clean::{self, Item, ItemId, ItemIdSet};
 use crate::fold::{DocFolder, strip_item};
 use crate::formats::cache::Cache;
 use crate::visit_lib::RustdocEffectiveVisibilities;
@@ -40,7 +40,7 @@ fn is_item_reachable(
 impl DocFolder for Stripper<'_, '_> {
     fn fold_item(&mut self, i: Item) -> Option<Item> {
         match i.kind {
-            ItemKind::Stripped(..) => {
+            clean::StrippedItem(..) => {
                 // We need to recurse into stripped modules to strip things
                 // like impl methods but when doing so we must not add any
                 // items to the `retained` set.
@@ -51,20 +51,20 @@ impl DocFolder for Stripper<'_, '_> {
                 return Some(ret);
             }
             // These items can all get re-exported
-            ItemKind::TypeAlias(..)
-            | ItemKind::Static(..)
-            | ItemKind::Struct(..)
-            | ItemKind::Enum(..)
-            | ItemKind::Trait(..)
-            | ItemKind::Function(..)
-            | ItemKind::Variant(..)
-            | ItemKind::ForeignFunction(..)
-            | ItemKind::ForeignStatic(..)
-            | ItemKind::Constant(..)
-            | ItemKind::Union(..)
-            | ItemKind::TraitAlias(..)
-            | ItemKind::DeclMacro(..)
-            | ItemKind::ForeignType => {
+            clean::TypeAliasItem(..)
+            | clean::StaticItem(..)
+            | clean::StructItem(..)
+            | clean::EnumItem(..)
+            | clean::TraitItem(..)
+            | clean::FunctionItem(..)
+            | clean::VariantItem(..)
+            | clean::ForeignFunctionItem(..)
+            | clean::ForeignStaticItem(..)
+            | clean::ConstantItem(..)
+            | clean::UnionItem(..)
+            | clean::TraitAliasItem(..)
+            | clean::MacroItem(..)
+            | clean::ForeignTypeItem => {
                 let item_id = i.item_id;
                 if item_id.is_local()
                     && !is_item_reachable(
@@ -79,9 +79,10 @@ impl DocFolder for Stripper<'_, '_> {
                 }
             }
 
-            ItemKind::AssocFunction(clean::AssocFunction { body: Some(_), .. })
-            | ItemKind::AssocConstant(clean::AssocConstant { body: Some(_), .. })
-            | ItemKind::AssocType(clean::AssocType { type_: Some(_), .. }) => {
+            clean::MethodItem(..)
+            | clean::ProvidedAssocConstItem(..)
+            | clean::ImplAssocConstItem(..)
+            | clean::AssocTypeItem(..) => {
                 let item_id = i.item_id;
                 if item_id.is_local()
                     && !self.effective_visibilities.is_reachable(self.tcx, item_id.expect_def_id())
@@ -91,13 +92,13 @@ impl DocFolder for Stripper<'_, '_> {
                 }
             }
 
-            ItemKind::StructField(..) => {
+            clean::StructFieldItem(..) => {
                 if i.visibility(self.tcx) != Some(Visibility::Public) {
                     return Some(strip_item(i));
                 }
             }
 
-            ItemKind::Module(..) => {
+            clean::ModuleItem(..) => {
                 if i.item_id.is_local()
                     && !is_item_reachable(
                         self.tcx,
@@ -115,40 +116,40 @@ impl DocFolder for Stripper<'_, '_> {
             }
 
             // handled in the `strip-priv-imports` pass
-            ItemKind::ExternCrate { .. } | ItemKind::Import(_) => {}
+            clean::ExternCrateItem { .. } | clean::ImportItem(_) => {}
 
-            ItemKind::Impl(..) => {}
+            clean::ImplItem(..) => {}
 
             // Since the `doc_cfg` propagation was handled before the current pass, we can (and
             // should) remove all placeholder impl items.
-            ItemKind::PlaceholderImpl => return None,
+            clean::PlaceholderImplItem => return None,
 
-            // They have no control over privacy
-            ItemKind::AssocFunction(clean::AssocFunction { body: None, .. })
-            | ItemKind::AssocConstant(clean::AssocConstant { body: None, .. })
-            | ItemKind::AssocType(clean::AssocType { type_: None, .. }) => {}
+            // tymethods etc. have no control over privacy
+            clean::RequiredMethodItem(..)
+            | clean::RequiredAssocConstItem(..)
+            | clean::RequiredAssocTypeItem(..) => {}
 
             // Proc-macros are always public
-            ItemKind::ProcMacro(..) => {}
+            clean::ProcMacroItem(..) => {}
 
             // Primitives are never stripped
-            ItemKind::PrimitiveType(..) => {}
+            clean::PrimitiveItem(..) => {}
 
             // Keywords are never stripped
-            ItemKind::Keyword => {}
+            clean::KeywordItem => {}
             // Attributes are never stripped
-            ItemKind::Attribute => {}
+            clean::AttributeItem => {}
         }
 
         let fastreturn = match i.kind {
             // nothing left to do for traits (don't want to filter their
             // methods out, visibility controlled by the trait)
-            ItemKind::Trait(..) => true,
+            clean::TraitItem(..) => true,
 
             // implementations of traits are always public.
-            ItemKind::Impl(ref imp) if imp.trait_.is_some() => true,
+            clean::ImplItem(ref imp) if imp.trait_.is_some() => true,
             // Variant fields have inherited visibility
-            ItemKind::Variant(clean::Variant {
+            clean::VariantItem(clean::Variant {
                 kind: clean::VariantKind::Struct(..) | clean::VariantKind::Tuple(..),
                 ..
             }) => true,
@@ -205,7 +206,7 @@ impl ImplStripper<'_, '_> {
 
 impl DocFolder for ImplStripper<'_, '_> {
     fn fold_item(&mut self, i: Item) -> Option<Item> {
-        if let ItemKind::Impl(ref imp) = i.kind {
+        if let clean::ImplItem(ref imp) = i.kind {
             // Impl blocks can be skipped if they are: empty; not a trait impl; and have no
             // documentation.
             //
@@ -267,7 +268,6 @@ pub(crate) struct ImportStripper<'tcx> {
     pub(crate) tcx: TyCtxt<'tcx>,
     pub(crate) is_json_output: bool,
     pub(crate) document_hidden: bool,
-    pub(crate) document_private: bool,
 }
 
 impl ImportStripper<'_> {
@@ -284,14 +284,14 @@ impl ImportStripper<'_> {
 impl DocFolder for ImportStripper<'_> {
     fn fold_item(&mut self, i: Item) -> Option<Item> {
         match &i.kind {
-            ItemKind::Import(imp)
+            clean::ImportItem(imp)
                 if !self.document_hidden && self.import_should_be_hidden(&i, imp) =>
             {
                 debug!("ImportStripper: stripping {:?}", i.name);
                 None
             }
-            ItemKind::Import(imp) if self.document_private => Some(self.fold_item_recur(i)),
-            ItemKind::ExternCrate { .. } | ItemKind::Import(..)
+            // clean::ImportItem(_) if !self.document_hidden && i.is_doc_hidden() => None,
+            clean::ExternCrateItem { .. } | clean::ImportItem(..)
                 if i.visibility(self.tcx) != Some(Visibility::Public) =>
             {
                 debug!("ImportStripper: stripping {:?}", i.name);

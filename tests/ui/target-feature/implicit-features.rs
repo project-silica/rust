@@ -1,4 +1,4 @@
-//@ only-wasm32
+//@ only-wasm32-wasip1
 //@ compile-flags: --crate-type=lib
 //@ build-pass
 

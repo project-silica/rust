@@ -1,4 +1,3 @@
-//@ compile-flags: --check-cfg 'cfg(feature, values(any()))'
 #![crate_name = "funambulism"]
 #![feature(doc_cfg)]
 

@@ -1,5 +1,5 @@
 //@run-native
-#![feature(core_intrinsics)]
+#![feature(core_intrinsics, funnel_shifts)]
 use std::intrinsics::*;
 
 fn main() {

@@ -25,6 +25,6 @@ impl SingleAttributeParser for MustNotSuspendParser {
             }
         };
 
-        Some(AttributeKind::MustNotSuspend { reason })
+        Some(AttributeKind::MustNotSupend { reason })
     }
 }

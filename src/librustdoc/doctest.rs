@@ -8,7 +8,7 @@ use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, ExitCode, Stdio};
+use std::process::{self, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,17 +18,16 @@ use std::{panic, str};
 pub(crate) use make::{BuildDocTestBuilder, DocTestBuilder};
 pub(crate) use markdown::test as test_markdown;
 use proc_macro2::{TokenStream, TokenTree};
-use rustc_attr_ir::{Attribute, AttributeKind};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxHasher, FxIndexMap, FxIndexSet};
 use rustc_errors::emitter::HumanReadableErrorType;
 use rustc_errors::{ColorConfig, DiagCtxtHandle};
-use rustc_hir::CRATE_HIR_ID;
+use rustc_hir::attrs::AttributeKind;
 use rustc_hir::def_id::LOCAL_CRATE;
+use rustc_hir::{Attribute, CRATE_HIR_ID};
 use rustc_interface::interface;
 use rustc_lint as lint;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{self, Input};
-use rustc_session::output::ErrorOutputType;
+use rustc_session::config::{self, ErrorOutputType, Input};
 use rustc_span::edition::Edition;
 use rustc_span::{FileName, RemapPathScopeComponents, Span};
 use rustc_structures::CrateType;
@@ -38,7 +37,7 @@ use tracing::{debug, info};
 
 use self::rust::HirCollector;
 use crate::config::{MergeDoctests, Options as RustdocOptions, OutputFormat};
-use crate::html::markdown::{CodeBlockPosition, CodeLineMapping, ErrorCodes, Ignore, LangString};
+use crate::html::markdown::{CodeLineMapping, ErrorCodes, Ignore, LangString, MdRelLine};
 use crate::lint::init_lints;
 
 /// Type used to display times (compilation and total) information for merged doctests.
@@ -104,13 +103,6 @@ pub(crate) fn generate_args_file(file_path: &Path, options: &RustdocOptions) -> 
         content.push(format!("--check-cfg={check_cfg}"));
     }
 
-    for prefix in &options.remap_path_prefix_strs {
-        content.push(format!("--remap-path-prefix={prefix}"));
-    }
-    if let Some(scope) = &options.remap_path_scope_str {
-        content.push(format!("--remap-path-scope={scope}"));
-    }
-
     for lib_str in &options.lib_strs {
         content.push(format!("-L{lib_str}"));
     }
@@ -143,7 +135,7 @@ fn get_doctest_dir(opts: &RustdocOptions) -> io::Result<TempDir> {
     builder.tempdir()
 }
 
-pub(crate) fn run(dcx: DiagCtxtHandle<'_>, input: Input, options: RustdocOptions) -> ExitCode {
+pub(crate) fn run(dcx: DiagCtxtHandle<'_>, input: Input, options: RustdocOptions) {
     let invalid_codeblock_attributes_name = crate::lint::INVALID_CODEBLOCK_ATTRIBUTES.name;
 
     // See core::create_config for what's going on here.
@@ -174,7 +166,7 @@ pub(crate) fn run(dcx: DiagCtxtHandle<'_>, input: Input, options: RustdocOptions
         lint_cap: Some(options.lint_cap.unwrap_or(lint::Forbid)),
         cg: options.codegen_options.clone(),
         externs: options.externs.clone(),
-        unstable_features: options.unstable_features.clone(),
+        unstable_features: options.unstable_features,
         actually_rustdoc: true,
         edition: options.edition,
         target_triple: options.target.clone(),
@@ -217,7 +209,7 @@ pub(crate) fn run(dcx: DiagCtxtHandle<'_>, input: Input, options: RustdocOptions
         .map_err(|error| format!("failed to create temporary directory: {error:?}"))
     {
         Ok(temp_dir) => temp_dir,
-        Err(error) => dcx.fatal(error),
+        Err(error) => return crate::wrap_return(dcx, Err(error)),
     };
     let args_path = temp_dir.path().join("rustdoc-cfgs");
     crate::wrap_return(dcx, generate_args_file(&args_path, &options));
@@ -282,7 +274,7 @@ pub(crate) fn run(dcx: DiagCtxtHandle<'_>, input: Input, options: RustdocOptions
         ..
     } = match result {
         Ok(Some(collector)) => collector,
-        Ok(None) => return ExitCode::SUCCESS,
+        Ok(None) => return,
         Err(error) => {
             eprintln!("{error}");
             // Since some files in the temporary folder are still owned and alive, we need
@@ -290,21 +282,19 @@ pub(crate) fn run(dcx: DiagCtxtHandle<'_>, input: Input, options: RustdocOptions
             if !save_temps {
                 let _ = std::fs::remove_dir_all(temp_dir.path());
             }
-            return ExitCode::FAILURE;
+            std::process::exit(1);
         }
     };
 
-    let exit_code = run_tests(
+    run_tests(
         dcx,
         opts,
         &rustdoc_options,
         &unused_extern_reports,
         standalone_tests,
         mergeable_tests,
+        Some(temp_dir),
     );
-    if exit_code != ExitCode::SUCCESS {
-        return exit_code;
-    }
 
     let compiling_test_count = compiling_test_count.load(Ordering::SeqCst);
 
@@ -346,7 +336,6 @@ pub(crate) fn run(dcx: DiagCtxtHandle<'_>, input: Input, options: RustdocOptions
             eprintln!("{unused_extern_json}");
         }
     }
-    ExitCode::SUCCESS
 }
 
 pub(crate) fn run_tests(
@@ -356,7 +345,9 @@ pub(crate) fn run_tests(
     unused_extern_reports: &Arc<Mutex<Vec<UnusedExterns>>>,
     mut standalone_tests: Vec<test::TestDescAndFn>,
     mergeable_tests: FxIndexMap<MergeableTestKey, Vec<(DocTestBuilder, ScrapedDocTest)>>,
-) -> ExitCode {
+    // We pass this argument so we can drop it manually before using `exit`.
+    mut temp_dir: Option<TempDir>,
+) {
     let mut test_args = Vec::with_capacity(rustdoc_options.test_args.len() + 1);
     test_args.insert(0, "rustdoctest".to_string());
     test_args.extend_from_slice(&rustdoc_options.test_args);
@@ -432,16 +423,33 @@ pub(crate) fn run_tests(
     // `running 0 tests...`.
     if ran_edition_tests == 0 || !standalone_tests.is_empty() {
         standalone_tests.sort_by(|a, b| a.desc.name.as_slice().cmp(b.desc.name.as_slice()));
-        // We need a vector of `&TestDescAndFn`.
-        let standalone_test_refs = &standalone_tests.iter().collect::<Vec<_>>();
-        let exit = test::test_main(&test_args, standalone_test_refs);
-        let times = times.times_in_secs();
-        if let Some((total_time, compilation_time)) = times {
-            test::print_merged_doctests_times(&test_args, total_time, compilation_time);
-        }
-        // Fall through on success, the caller may want to do more stuff.
-        if exit != std::process::ExitCode::SUCCESS {
-            return exit;
+        cfg_select! {
+            bootstrap => {
+                test::test_main_with_exit_callback(&test_args, standalone_tests, None, || {
+                    let times = times.times_in_secs();
+                    // We ensure temp dir destructor is called.
+                    std::mem::drop(temp_dir.take());
+                    if let Some((total_time, compilation_time)) = times {
+                        test::print_merged_doctests_times(&test_args, total_time, compilation_time);
+                    }
+                });
+            }
+            _ => {
+                // We need a vector of `&TestDescAndFn`.
+                let standalone_test_refs = &standalone_tests.iter().collect::<Vec<_>>();
+                let exit = test::test_main(&test_args, standalone_test_refs);
+                let times = times.times_in_secs();
+                // We ensure temp dir destructor is called.
+                std::mem::drop(standalone_tests);
+                std::mem::drop(temp_dir.take());
+                if let Some((total_time, compilation_time)) = times {
+                    test::print_merged_doctests_times(&test_args, total_time, compilation_time);
+                }
+                // Fall through on success, the caller may want to do more stuff.
+                if exit != std::process::ExitCode::SUCCESS {
+                    exit.exit_process();
+                }
+            }
         }
     } else {
         // If the first condition branch exited successfully, it will
@@ -451,7 +459,11 @@ pub(crate) fn run_tests(
             test::print_merged_doctests_times(&test_args, total_time, compilation_time);
         }
     }
-    if nb_errors != 0 { test::ERROR_EXIT_CODE.into() } else { ExitCode::SUCCESS }
+    // We ensure temp dir destructor is called.
+    std::mem::drop(temp_dir);
+    if nb_errors != 0 {
+        std::process::exit(test::ERROR_EXIT_CODE.into());
+    }
 }
 
 // Look for `#![doc(test(no_crate_inject))]`, used by crates in the std facade.
@@ -649,12 +661,9 @@ fn run_test(
         },
     ]);
     if let ErrorOutputType::HumanReadable { kind, color_config } = rustdoc_options.error_format {
-        let HumanReadableErrorType { no_graphics, short, unicode } = kind;
+        let short = kind.short();
+        let unicode = kind == HumanReadableErrorType { unicode: true, short };
 
-        if no_graphics {
-            compiler_args
-                .extend_from_slice(&["--error-format".to_owned(), "human-no-graphics".to_owned()]);
-        }
         if short {
             compiler_args.extend_from_slice(&["--error-format".to_owned(), "short".to_owned()]);
         }
@@ -991,7 +1000,7 @@ impl ScrapedDocTest {
         }
         let name = format!(
             "{} - {item_path}(line {line})",
-            filename.display(RemapPathScopeComponents::DIAGNOSTICS)
+            filename.display(RemapPathScopeComponents::DOCUMENTATION)
         );
 
         Self { filename, line, langstr, text, name, span, code_mappings, global_crate_attrs }
@@ -1004,12 +1013,13 @@ impl ScrapedDocTest {
         self.langstr.no_run || opts.no_run
     }
 
-    fn path(&self, scope: RemapPathScopeComponents) -> String {
-        self.filename.display(scope).to_string()
-    }
-
-    fn local_path(&self) -> PathBuf {
-        self.filename.clone().into_local_path().unwrap_or_else(|| PathBuf::from(r"doctest.rs"))
+    fn path(&self) -> PathBuf {
+        match &self.filename {
+            FileName::Real(name) => {
+                name.path(RemapPathScopeComponents::DOCUMENTATION).to_path_buf()
+            }
+            _ => PathBuf::from(r"doctest.rs"),
+        }
     }
 }
 
@@ -1018,7 +1028,7 @@ pub(crate) trait DocTestVisitor {
         &mut self,
         test: String,
         config: LangString,
-        position: CodeBlockPosition,
+        rel_line: MdRelLine,
         code_mappings: Vec<CodeLineMapping>,
     );
     fn visit_header(&mut self, _name: &str, _level: u32) {}
@@ -1163,11 +1173,28 @@ fn generate_test_desc_and_fn(
             no_run: scraped_test.no_run(&rustdoc_options),
             test_type: test::TestType::DocTest,
         },
+        #[cfg(bootstrap)]
+        testfn: test::DynTestFn(Box::new(move || {
+            let rustdoc_test_options = IndividualTestOptions::new(
+                &rustdoc_options,
+                &test.test_id,
+                scraped_test.path(),
+            );
+            doctest_run_fn(
+                rustdoc_test_options,
+                &opts,
+                &test,
+                &scraped_test,
+                &rustdoc_options,
+                &unused_externs,
+            )
+        })),
+        #[cfg(not(bootstrap))]
         testfn: test::DynTestFn(Arc::new(move || {
             let rustdoc_test_options = IndividualTestOptions::new(
                 &rustdoc_options,
                 &test.test_id,
-                scraped_test.local_path(),
+                scraped_test.path(),
             );
             doctest_run_fn(
                 rustdoc_test_options,
@@ -1272,14 +1299,10 @@ impl DocTestVisitor for Vec<usize> {
         &mut self,
         _test: String,
         _config: LangString,
-        position: CodeBlockPosition,
+        rel_line: MdRelLine,
         _code_mappings: Vec<CodeLineMapping>,
     ) {
-        let line = match position {
-            CodeBlockPosition::Relative(rel_line) => 1 + rel_line.offset(),
-            CodeBlockPosition::Span(_) => unreachable!(),
-        };
-        self.push(line);
+        self.push(1 + rel_line.offset());
     }
 }
 

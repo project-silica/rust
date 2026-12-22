@@ -7,7 +7,7 @@ use crate::os::windows::io::{
 };
 use crate::path::Path;
 use crate::sys::api::{UnicodeStrRef, WinError};
-use crate::sys::fs::windows::{ReparsePoint, debug_path_handle};
+use crate::sys::fs::windows::debug_path_handle;
 use crate::sys::fs::{File, FileAttr, OpenOptions};
 use crate::sys::handle::Handle;
 use crate::sys::path::{WCStr, with_native_path};
@@ -27,9 +27,6 @@ fn to_u16s_without_nul(path: &Path) -> io::Result<Vec<u16>> {
 /// A wrapper around a raw NtCreateFile call.
 ///
 /// This isn't completely safe because `OBJECT_ATTRIBUTES` contains raw pointers.
-///
-/// Does NOT perform the `nofollow` check! If `opts.nofollow` is set, will open a
-/// reparse point rather than following it.
 unsafe fn nt_create_file(
     opts: &OpenOptions,
     object_attributes: &c::OBJECT_ATTRIBUTES,
@@ -39,10 +36,8 @@ unsafe fn nt_create_file(
     let mut io_status = c::IO_STATUS_BLOCK::PENDING;
     // SYNCHRONIZE is included in FILE_GENERIC_READ, but not GENERIC_READ, so we add it manually
     let access = opts.get_access_mode()? | c::SYNCHRONIZE;
-    let options = create_options
-        // one of FILE_SYNCHRONOUS_IO_{,NON}ALERT is required for later operations to succeed.
-        | c::FILE_SYNCHRONOUS_IO_NONALERT
-        | if opts.nofollow { c::FILE_OPEN_REPARSE_POINT } else { 0 };
+    // one of FILE_SYNCHRONOUS_IO_{,NON}ALERT is required for later operations to succeed.
+    let options = create_options | c::FILE_SYNCHRONOUS_IO_NONALERT;
     let status = unsafe {
         c::NtCreateFile(
             &mut handle,
@@ -87,16 +82,7 @@ impl Dir {
             return File::open(path, opts);
         }
         let path = to_u16s_without_nul(path)?;
-        let file = self
-            .open_file_native(&path, opts, c::FILE_NON_DIRECTORY_FILE)
-            .map(|handle| File { handle })?;
-        if opts.nofollow && file.file_attr()?.file_type().is_symlink() {
-            return Err(io::const_error!(
-                io::ErrorKind::FilesystemLoop,
-                "opening a symlink in nofollow mode"
-            ));
-        }
-        Ok(file)
+        self.open_file_native(&path, opts, c::FILE_NON_DIRECTORY_FILE).map(|handle| File { handle })
     }
 
     pub fn remove_file(&self, path: &Path) -> io::Result<()> {
@@ -120,16 +106,7 @@ impl Dir {
 
     pub fn open_dir(&self, path: &Path, opts: &OpenOptions) -> io::Result<Self> {
         let path = to_u16s_without_nul(&path)?;
-        let dir = self
-            .open_file_native(&path, &opts, c::FILE_DIRECTORY_FILE)
-            .map(|handle| Self { handle })?;
-        if opts.nofollow && dir.self_metadata()?.file_type().is_symlink() {
-            return Err(io::const_error!(
-                io::ErrorKind::FilesystemLoop,
-                "opening a symlink in nofollow mode"
-            ));
-        }
-        Ok(dir)
+        self.open_file_native(&path, &opts, c::FILE_DIRECTORY_FILE).map(|handle| Self { handle })
     }
 
     pub fn remove_dir(&self, path: &Path) -> io::Result<()> {
@@ -156,22 +133,12 @@ impl Dir {
                 ptr::null_mut(),
             )
         };
-        let handle = unsafe { HandleOrInvalid::from_raw_handle(handle) };
-        let Ok(handle) = OwnedHandle::try_from(handle) else {
-            return Err(io::Error::last_os_error());
-        };
-        let dir = Self { handle: Handle::from_inner(handle) };
-        if opts.nofollow && dir.self_metadata()?.file_type().is_symlink() {
-            return Err(io::const_error!(
-                io::ErrorKind::FilesystemLoop,
-                "opening a symlink in nofollow mode"
-            ));
+        match OwnedHandle::try_from(unsafe { HandleOrInvalid::from_raw_handle(handle) }) {
+            Ok(handle) => Ok(Self { handle: Handle::from_inner(handle) }),
+            Err(_) => Err(io::Error::last_os_error()),
         }
-        Ok(dir)
     }
 
-    /// Does NOT perform the `nofollow` check! If `opts.nofollow` is set, will open a
-    /// reparse point rather than following it.
     fn open_file_native(
         &self,
         path: &[u16],
@@ -190,7 +157,6 @@ impl Dir {
     fn remove_native(&self, path: &[u16], dir: bool) -> io::Result<()> {
         let mut opts = OpenOptions::new();
         opts.access_mode(c::DELETE);
-        opts.nofollow(true);
         let create_opt = if dir { c::FILE_DIRECTORY_FILE } else { c::FILE_NON_DIRECTORY_FILE };
         let handle = self.open_file_native(path, &opts, create_opt)?;
         File::from_inner(handle).delete().io_result()
@@ -199,7 +165,7 @@ impl Dir {
     fn rename_native(&self, from: &[u16], to_dir: &Self, to: &[u16]) -> io::Result<()> {
         let mut opts = OpenOptions::new();
         opts.access_mode(c::DELETE);
-        opts.nofollow(true);
+        opts.custom_flags(c::FILE_FLAG_OPEN_REPARSE_POINT | c::FILE_FLAG_BACKUP_SEMANTICS);
         let handle = self.open_file_native(from, &opts, /* create_opt */ 0)?;
         // Calculate the layout of the `FILE_RENAME_INFORMATION` we pass to `NtSetInformationFile`
         // This is a dynamically sized struct so we need to get the position of the last field to calculate the actual size.
@@ -256,7 +222,7 @@ impl Dir {
         .io_result()
     }
 
-    pub fn self_metadata(&self) -> io::Result<FileAttr> {
+    pub fn metadata(&self) -> io::Result<FileAttr> {
         // Reuse the implementation for files, which should work for all handles.
         let handle = self.handle.as_raw_handle();
         let f = core::mem::ManuallyDrop::new(File {
@@ -264,49 +230,6 @@ impl Dir {
             handle: unsafe { Handle::from_raw_handle(handle) },
         });
         f.file_attr()
-    }
-
-    pub fn metadata(&self, path: &Path) -> io::Result<FileAttr> {
-        let path = to_u16s_without_nul(path)?;
-        // Same as the `stat` logic used for `fs::metadata`
-        match self.metadata_native(&path, ReparsePoint::Follow) {
-            Err(err) if err.raw_os_error() == Some(c::ERROR_CANT_ACCESS_FILE as i32) => {
-                // Fallback to opening reparse points when following fails. Needed for UNIX domain
-                // sockets. See <https://github.com/rust-lang/rust/issues/109106>.
-                if let Ok(attrs) = self.metadata_native(&path, ReparsePoint::Open) {
-                    if !attrs.file_type().is_symlink() {
-                        return Ok(attrs);
-                    }
-                }
-                Err(err)
-            }
-            result => result,
-        }
-    }
-
-    pub fn symlink_metadata(&self, path: &Path) -> io::Result<FileAttr> {
-        let path = to_u16s_without_nul(path)?;
-        self.metadata_native(&path, ReparsePoint::Open)
-    }
-
-    fn metadata_native(&self, path: &[u16], reparse: ReparsePoint) -> io::Result<FileAttr> {
-        let mut opts = OpenOptions::new();
-        // the NT functions need at least c::FILE_READ_ATTRIBUTES
-        opts.access_mode(c::FILE_READ_ATTRIBUTES);
-        if reparse == ReparsePoint::Open {
-            opts.nofollow(true);
-        }
-
-        let name = UnicodeStrRef::from_slice(path);
-        let object_attributes = c::OBJECT_ATTRIBUTES {
-            RootDirectory: self.handle.as_raw_handle(),
-            ObjectName: name.as_ptr().cast_mut(),
-            ..c::OBJECT_ATTRIBUTES::with_length()
-        };
-        let handle = unsafe {
-            nt_create_file(&opts, &object_attributes, /* create_opt */ 0)?
-        };
-        File { handle }.file_attr()
     }
 }
 

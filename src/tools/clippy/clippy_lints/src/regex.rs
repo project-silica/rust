@@ -29,7 +29,7 @@ declare_clippy_lint! {
     ///
     /// Use instead:
     /// ```ignore
-    /// Regex::new(r"\(")
+    /// Regex::new("\(")
     /// ```
     #[clippy::version = "pre 1.29.0"]
     pub INVALID_REGEX,

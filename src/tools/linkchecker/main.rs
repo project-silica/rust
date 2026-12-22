@@ -51,7 +51,7 @@ const LINKCHECK_EXCEPTIONS: &[(&str, &[&str])] = &[
     ("alloc/slice/trait.Concat.html", &["#method.concat"]),
     ("alloc/slice/index.html", &["#method.concat", "#method.join"]),
     ("alloc/vec/struct.Vec.html", &["#method.sort_by_key", "#method.sort_by_cached_key"]),
-    ("alloc/byte_str/struct.ByteStr.html", &[
+    ("alloc/bstr/struct.ByteStr.html", &[
         "#method.to_ascii_uppercase",
         "#method.to_ascii_lowercase",
         "core/slice::sort_by_key",
@@ -59,7 +59,7 @@ const LINKCHECK_EXCEPTIONS: &[(&str, &[&str])] = &[
         "#method.sort_by_cached_key",
         "#method.sort_by_key"
     ]),
-    ("alloc/byte_str/struct.ByteString.html", &[
+    ("alloc/bstr/struct.ByteString.html", &[
         "#method.to_ascii_uppercase",
         "#method.to_ascii_lowercase",
         "core/slice::sort_by_key",
@@ -67,11 +67,11 @@ const LINKCHECK_EXCEPTIONS: &[(&str, &[&str])] = &[
         "#method.sort_by_cached_key",
         "#method.sort_by_key"
     ]),
-    ("core/byte_str/struct.ByteStr.html", &[
+    ("core/bstr/struct.ByteStr.html", &[
         "#method.to_ascii_uppercase",
         "#method.to_ascii_lowercase",
-        "core/byte_str/slice::sort_by_key",
-        "core\\byte_str\\slice::sort_by_key",
+        "core/bstr/slice::sort_by_key",
+        "core\\bstr\\slice::sort_by_key",
         "#method.sort_by_cached_key"
     ]),
     ("core/primitive.str.html", &["#method.to_ascii_uppercase", "#method.to_ascii_lowercase"]),

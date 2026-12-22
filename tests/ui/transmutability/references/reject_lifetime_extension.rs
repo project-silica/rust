@@ -1,6 +1,4 @@
-//@ revisions: old next
-//@ ignore-compare-mode-next-solver (explicit revisions)
-//@[next] compile-flags: -Znext-solver
+//@ check-fail
 
 //! Reject lifetime extensions.
 

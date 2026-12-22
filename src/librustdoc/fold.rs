@@ -3,8 +3,8 @@ use std::mem;
 use crate::clean::*;
 
 pub(crate) fn strip_item(mut item: Item) -> Item {
-    if !matches!(item.inner.kind, ItemKind::Stripped(..)) {
-        item.inner.kind = ItemKind::Stripped(Box::new(item.inner.kind));
+    if !matches!(item.inner.kind, StrippedItem(..)) {
+        item.inner.kind = StrippedItem(Box::new(item.inner.kind));
     }
     item
 }
@@ -17,29 +17,29 @@ pub(crate) trait DocFolder: Sized {
     /// don't override!
     fn fold_inner_recur(&mut self, kind: ItemKind) -> ItemKind {
         match kind {
-            ItemKind::Stripped(..) => unreachable!(),
-            ItemKind::Module(i) => ItemKind::Module(self.fold_mod(i)),
-            ItemKind::Struct(mut i) => {
+            StrippedItem(..) => unreachable!(),
+            ModuleItem(i) => ModuleItem(self.fold_mod(i)),
+            StructItem(mut i) => {
                 i.fields = i.fields.into_iter().filter_map(|x| self.fold_item(x)).collect();
-                ItemKind::Struct(i)
+                StructItem(i)
             }
-            ItemKind::Union(mut i) => {
+            UnionItem(mut i) => {
                 i.fields = i.fields.into_iter().filter_map(|x| self.fold_item(x)).collect();
-                ItemKind::Union(i)
+                UnionItem(i)
             }
-            ItemKind::Enum(mut i) => {
+            EnumItem(mut i) => {
                 i.variants = i.variants.into_iter().filter_map(|x| self.fold_item(x)).collect();
-                ItemKind::Enum(i)
+                EnumItem(i)
             }
-            ItemKind::Trait(mut i) => {
+            TraitItem(mut i) => {
                 i.items = i.items.into_iter().filter_map(|x| self.fold_item(x)).collect();
-                ItemKind::Trait(i)
+                TraitItem(i)
             }
-            ItemKind::Impl(mut i) => {
+            ImplItem(mut i) => {
                 i.items = i.items.into_iter().filter_map(|x| self.fold_item(x)).collect();
-                ItemKind::Impl(i)
+                ImplItem(i)
             }
-            ItemKind::Variant(Variant { kind, discriminant }) => {
+            VariantItem(Variant { kind, discriminant }) => {
                 let kind = match kind {
                     VariantKind::Struct(mut j) => {
                         j.fields = j.fields.into_iter().filter_map(|x| self.fold_item(x)).collect();
@@ -52,9 +52,9 @@ pub(crate) trait DocFolder: Sized {
                     VariantKind::CLike => VariantKind::CLike,
                 };
 
-                ItemKind::Variant(Variant { kind, discriminant })
+                VariantItem(Variant { kind, discriminant })
             }
-            ItemKind::TypeAlias(mut typealias) => {
+            TypeAliasItem(mut typealias) => {
                 typealias.inner_type = typealias.inner_type.map(|inner_type| match inner_type {
                     TypeAliasInnerType::Enum { variants, is_non_exhaustive } => {
                         let variants = variants
@@ -74,34 +74,38 @@ pub(crate) trait DocFolder: Sized {
                     }
                 });
 
-                ItemKind::TypeAlias(typealias)
+                TypeAliasItem(typealias)
             }
-            ItemKind::ExternCrate { src: _ }
-            | ItemKind::Import(_)
-            | ItemKind::Function(_)
-            | ItemKind::Static(_)
-            | ItemKind::Constant(..)
-            | ItemKind::TraitAlias(_)
-            | ItemKind::AssocFunction(..)
-            | ItemKind::StructField(_)
-            | ItemKind::ForeignFunction(..)
-            | ItemKind::ForeignStatic(..)
-            | ItemKind::ForeignType
-            | ItemKind::DeclMacro(..)
-            | ItemKind::ProcMacro(_)
-            | ItemKind::PrimitiveType(_)
-            | ItemKind::AssocConstant(..)
-            | ItemKind::AssocType(..)
-            | ItemKind::Keyword
-            | ItemKind::Attribute
-            | ItemKind::PlaceholderImpl => kind,
+            ExternCrateItem { src: _ }
+            | ImportItem(_)
+            | FunctionItem(_)
+            | StaticItem(_)
+            | ConstantItem(..)
+            | TraitAliasItem(_)
+            | RequiredMethodItem(..)
+            | MethodItem(..)
+            | StructFieldItem(_)
+            | ForeignFunctionItem(..)
+            | ForeignStaticItem(..)
+            | ForeignTypeItem
+            | MacroItem(..)
+            | ProcMacroItem(_)
+            | PrimitiveItem(_)
+            | RequiredAssocConstItem(..)
+            | ProvidedAssocConstItem(..)
+            | ImplAssocConstItem(..)
+            | RequiredAssocTypeItem(..)
+            | AssocTypeItem(..)
+            | KeywordItem
+            | AttributeItem
+            | PlaceholderImplItem => kind,
         }
     }
 
     /// don't override!
     fn fold_item_recur(&mut self, mut item: Item) -> Item {
         item.inner.kind = match item.inner.kind {
-            ItemKind::Stripped(i) => ItemKind::Stripped(Box::new(self.fold_inner_recur(*i))),
+            StrippedItem(i) => StrippedItem(Box::new(self.fold_inner_recur(*i))),
             _ => self.fold_inner_recur(item.inner.kind),
         };
         item

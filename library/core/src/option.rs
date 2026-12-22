@@ -1202,9 +1202,9 @@ impl<T> Option<T> {
     /// Returns the provided default result (if none),
     /// or applies a function to the contained value (if any).
     ///
-    /// The `default` argument passed to `map_or` is eagerly evaluated; if you are passing
+    /// Arguments passed to `map_or` are eagerly evaluated; if you are passing
     /// the result of a function call, it is recommended to use [`map_or_else`],
-    /// which lazily evaluates `default`.
+    /// which is lazily evaluated.
     ///
     /// [`map_or_else`]: Option::map_or_else
     ///

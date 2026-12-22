@@ -2,6 +2,7 @@
 //@compile-flags: -Zmiri-deterministic-concurrency -Zmiri-disable-stacked-borrows
 
 #![feature(rustc_attrs)]
+#![feature(ptr_alignment_type)]
 
 use std::thread::spawn;
 
@@ -26,7 +27,7 @@ fn main() {
             __rust_dealloc(
                 ptr.0 as *mut _,
                 std::mem::size_of::<usize>(),
-                std::mem::Alignment::of::<usize>(),
+                std::mem::align_of::<usize>().try_into().unwrap(),
             );
         });
 

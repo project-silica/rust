@@ -1,6 +1,5 @@
 //@ check-pass
 //@ revisions: old next
-//@ ignore-compare-mode-next-solver (explicit revisions)
 //@[next] compile-flags: -Znext-solver
 
 #![feature(ptr_metadata)]

@@ -1,6 +1,3 @@
-//@ revisions: old next
-//@ ignore-compare-mode-next-solver (explicit revisions)
-//@[next] compile-flags: -Znext-solver
 //@ check-pass
 
 //! When safety is assumed, a transmutation over exclusive references should be

@@ -54,7 +54,9 @@ impl<'a, 'tcx> Iterator for Preorder<'a, 'tcx> {
 
             let data = &self.body[idx];
 
-            self.worklist.extend(data.terminator.successors());
+            if let Some(ref term) = data.terminator {
+                self.worklist.extend(term.successors());
+            }
 
             return Some((idx, data));
         }
@@ -127,7 +129,7 @@ impl<'a, 'tcx> Postorder<'a, 'tcx> {
         let successors = if let Some(extra) = self.extra {
             data.mono_successors(extra.0, extra.1)
         } else {
-            data.terminator.successors()
+            data.terminator().successors()
         };
         self.visit_stack.push((bb, successors));
     }

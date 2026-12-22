@@ -1,4 +1,5 @@
 use std::fmt::Write;
+use std::hash::Hasher;
 use std::iter;
 use std::ops::Range;
 
@@ -7,11 +8,13 @@ use rustc_data_structures::base_n::ToBaseN;
 use rustc_data_structures::either::Either;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::intern::Interned;
+use rustc_data_structures::stable_hash::StableHasher;
 use rustc_hashes::Hash64;
 use rustc_hir as hir;
 use rustc_hir::def::CtorKind;
 use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_hir::definitions::{DefPathData, DisambiguatedDefPathData};
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::layout::IntegerExt;
 use rustc_middle::ty::print::{Print, PrintError, Printer};
 use rustc_middle::ty::{
@@ -76,14 +79,14 @@ pub(super) fn mangle<'tcx>(
             bug!();
         };
         let drop_ty = cor_args.first().unwrap().expect_ty();
-        p.print_def_path(def_id, p.tcx().mk_args(&[GenericArg::from(drop_ty)])).unwrap()
+        p.print_def_path(def_id, tcx.mk_args(&[GenericArg::from(drop_ty)])).unwrap()
     } else if let Some(shim_kind) = shim_kind {
         p.path_append_ns(|p| p.print_def_path(def_id, args), 'S', 0, shim_kind).unwrap()
     } else {
         p.print_def_path(def_id, args).unwrap()
     };
     if let Some(instantiating_crate) = instantiating_crate {
-        p.print_def_path(instantiating_crate.as_def_id(), ty::GenericArgs::empty()).unwrap();
+        p.print_def_path(instantiating_crate.as_def_id(), &[]).unwrap();
     }
     std::mem::take(&mut p.out)
 }
@@ -104,24 +107,13 @@ pub fn mangle_cgu<'tcx>(tcx: TyCtxt<'tcx>, krate: CrateNum, cgu_name: Either<u64
     match cgu_name {
         Either::Left(cgu_index) => {
             // If we have a CGU index, we can easily encode this with the shim mechanism.
-            p.path_append_ns(
-                |p| p.print_def_path(krate.as_def_id(), ty::GenericArgs::empty()),
-                'S',
-                cgu_index,
-                "cgu",
-            )
-            .unwrap();
+            p.path_append_ns(|p| p.print_def_path(krate.as_def_id(), &[]), 'S', cgu_index, "cgu")
+                .unwrap();
         }
         Either::Right(name) => {
             // In incremental compilation we just have a name and no index. Encode this as a str-typed generic argument to cgu shim for now.
             p.out.push('I');
-            p.path_append_ns(
-                |p| p.print_def_path(krate.as_def_id(), ty::GenericArgs::empty()),
-                'S',
-                0,
-                "cgu",
-            )
-            .unwrap();
+            p.path_append_ns(|p| p.print_def_path(krate.as_def_id(), &[]), 'S', 0, "cgu").unwrap();
             p.push("KRe");
 
             for byte in name.as_bytes() {
@@ -135,18 +127,9 @@ pub fn mangle_cgu<'tcx>(tcx: TyCtxt<'tcx>, krate: CrateNum, cgu_name: Either<u64
     std::mem::take(&mut p.out)
 }
 
-pub fn eh_personality_symbol<'tcx>(tcx: TyCtxt<'tcx>) -> String {
-    mangle_internal_symbol(tcx, "rust_eh_personality")
-}
-
 pub fn mangle_internal_symbol<'tcx>(tcx: TyCtxt<'tcx>, item_name: &str) -> String {
     match item_name {
-        // Some projects manually define rust_eh_personality as they use no_std on a target where
-        // libcore is compiled with panic=unwind and thus need rust_eh_personality to be present
-        // while it is only defined in libstd. These projects don't want to use unstable features
-        // and thus can't use a proper #[lang = "eh_personality"]
-        // FIXME mangle again once no_std on a target with std support doesn't need it or build-std
-        // is possible on stable for non-Cargo build systems.
+        // rust_eh_personality must not be renamed as LLVM hard-codes the name
         "rust_eh_personality" => return item_name.to_owned(),
         // Apple availability symbols need to not be mangled to be usable by
         // C/Objective-C code.
@@ -169,20 +152,17 @@ pub fn mangle_internal_symbol<'tcx>(tcx: TyCtxt<'tcx>, item_name: &str) -> Strin
     p.path_append_ns(
         |p| {
             p.push("C");
-            p.push_disambiguator_fixed_len({
-                let core = tcx
-                    .lang_items()
-                    .sized_trait()
-                    // The Sized trait is guaranteed to exist at this point. If you try to define
-                    // any function or static without defining the Sized trait you will get an error
-                    // during type checking.
-                    .expect("#[rustc_std_internal_symbol] requires the Sized trait to be defined")
-                    .krate;
+            p.push_disambiguator({
+                let mut hasher = StableHasher::new();
+                // Incorporate the rustc version to ensure #[rustc_std_internal_symbol] functions
+                // get a different symbol name depending on the rustc version.
+                //
+                // RUSTC_FORCE_RUSTC_VERSION is ignored here as otherwise different we would get an
+                // abi incompatibility with the standard library.
+                hasher.write(tcx.sess.cfg_version.as_bytes());
 
-                // Use the same disambiguator as 'core' to ensure #[rustc_std_internal_symbol]
-                // functions get a different symbol name depending on the rustc version and
-                // -Cmetadata flags.
-                tcx.stable_crate_id(core).as_hash()
+                let hash: Hash64 = hasher.finish();
+                hash.as_u64()
             });
             p.push_ident("__rustc");
             Ok(())
@@ -211,7 +191,7 @@ pub(super) fn mangle_typeid_for_trait_ref<'tcx>(
         binders: vec![],
         out: String::new(),
     };
-    p.print_def_path(trait_ref.def_id, ty::GenericArgs::empty()).unwrap();
+    p.print_def_path(trait_ref.def_id, &[]).unwrap();
     std::mem::take(&mut p.out)
 }
 
@@ -238,7 +218,7 @@ struct V0SymbolMangler<'tcx> {
     /// The length of the prefix in `out` (e.g. 2 for `_R`).
     start_offset: usize,
     /// The values are start positions in `out`, in bytes.
-    paths: FxHashMap<(DefId, ty::GenericArgs<'tcx>), usize>,
+    paths: FxHashMap<(DefId, &'tcx [GenericArg<'tcx>]), usize>,
     types: FxHashMap<Ty<'tcx>, usize>,
     consts: FxHashMap<ty::Const<'tcx>, usize>,
 }
@@ -270,21 +250,6 @@ impl<'tcx> V0SymbolMangler<'tcx> {
 
     fn push_disambiguator(&mut self, dis: u64) {
         self.push_opt_integer_62("s", dis);
-    }
-
-    /// Use instead of push_disambiguator when the disambiguator is a hash. The value of the hash
-    /// will be converted to a fixed-length base 62 integer, which ensures that the length of
-    /// mangled names is not occasionally shorter due to the hash value. This fixed-length encoding
-    /// prevents binary sizes from fluctuating between builds of the compiler.
-    fn push_disambiguator_fixed_len(&mut self, dis: Hash64) {
-        let x = dis.as_u64();
-        if let Some(x) = x.checked_sub(1) {
-            self.push("s");
-            if let Some(x) = x.checked_sub(1) {
-                self.out.push_str(&x.to_base_fixed_len(62));
-            }
-            self.out.push('_');
-        }
     }
 
     fn push_ident(&mut self, ident: &str) {
@@ -369,7 +334,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
     fn print_def_path(
         &mut self,
         def_id: DefId,
-        args: ty::GenericArgs<'tcx>,
+        args: &'tcx [GenericArg<'tcx>],
     ) -> Result<(), PrintError> {
         if let Some(&i) = self.paths.get(&(def_id, args)) {
             return self.print_backref(i);
@@ -389,7 +354,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
     fn print_impl_path(
         &mut self,
         impl_def_id: DefId,
-        args: ty::GenericArgs<'tcx>,
+        args: &'tcx [GenericArg<'tcx>],
     ) -> Result<(), PrintError> {
         let key = self.tcx.def_key(impl_def_id);
         let parent_def_id = DefId { index: key.parent.unwrap(), ..impl_def_id };
@@ -411,7 +376,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
         // NOTE: We don't support mangling partially substituted but still polymorphic
         // instances, like `impl<A> Tr<A> for ()` where `A` is substituted w/ `(T,)`.
         let (typing_env, mut self_ty, mut impl_trait_ref) = if generics.count() > args.len()
-            || &args.as_slice()[..generics.count()]
+            || &args[..generics.count()]
                 == self
                     .tcx
                     .erase_and_anonymize_regions(ty::GenericArgs::identity_for_item(
@@ -421,7 +386,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
                     .as_slice()
         {
             (
-                ty::TypingEnv::post_analysis_no_rigid_aliases(self.tcx, impl_def_id),
+                ty::TypingEnv::post_analysis(self.tcx, impl_def_id),
                 self_ty.instantiate_identity().skip_norm_wip(),
                 impl_trait_ref
                     .map(|impl_trait_ref| impl_trait_ref.instantiate_identity().skip_norm_wip()),
@@ -466,7 +431,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
             self.print_path_with_generic_args(
                 |this| {
                     this.path_append_ns(
-                        |p| p.print_def_path(parent_def_id, ty::GenericArgs::empty()),
+                        |p| p.print_def_path(parent_def_id, &[]),
                         'I',
                         key.disambiguated_data.disambiguator as u64,
                         "",
@@ -483,7 +448,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
                 }
             };
             self.push_disambiguator(disambiguator);
-            self.print_def_path(parent_def_id, ty::GenericArgs::empty())?;
+            self.print_def_path(parent_def_id, &[])?;
         }
 
         self_ty.print(self)?;
@@ -562,7 +527,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
         }
         let start = self.out.len();
 
-        match ty.kind() {
+        match *ty.kind() {
             // Basic types, handled above.
             ty::Bool | ty::Char | ty::Str | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Never => {
                 unreachable!()
@@ -634,7 +599,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
             }
 
             ty::Foreign(def_id) => {
-                self.print_def_path(def_id, ty::GenericArgs::empty())?;
+                self.print_def_path(def_id, &[])?;
             }
 
             ty::FnPtr(sig_tys, hdr) => {
@@ -688,9 +653,6 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
 
             ty::Alias(..) => bug!("symbol_names: unexpected alias"),
             ty::CoroutineWitness(..) => bug!("symbol_names: unexpected `CoroutineWitness`"),
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
 
         // Only cache types that do not refer to an enclosing
@@ -759,7 +721,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
                         }?;
                     }
                     ty::ExistentialPredicate::AutoTrait(def_id) => {
-                        p.print_def_path(*def_id, ty::GenericArgs::empty())?;
+                        p.print_def_path(*def_id, &[])?;
                     }
                 }
             }
@@ -820,7 +782,8 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
 
                 // Negative integer values are mangled using `n` as a "sign prefix".
                 if let ty::Int(ity) = ct_ty.kind() {
-                    let val = Integer::from_int_ty(&self.tcx, ity).size().sign_extend(bits) as i128;
+                    let val =
+                        Integer::from_int_ty(&self.tcx, *ity).size().sign_extend(bits) as i128;
                     if val < 0 {
                         self.push("n");
                     }
@@ -878,7 +841,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
                     Ok(())
                 };
 
-                match ct_ty.kind() {
+                match *ct_ty.kind() {
                     ty::Array(..) | ty::Slice(_) => {
                         self.push("A");
                         print_field_list(self)?;
@@ -951,7 +914,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
         self.push("C");
         if !self.is_exportable {
             let stable_crate_id = self.tcx.stable_crate_id(cnum);
-            self.push_disambiguator_fixed_len(stable_crate_id.as_hash());
+            self.push_disambiguator(stable_crate_id.as_u64());
         }
         let name = self.tcx.crate_name(cnum);
         self.push_ident(name.as_str());
@@ -1028,14 +991,14 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
     fn print_path_with_generic_args(
         &mut self,
         print_prefix: impl FnOnce(&mut Self) -> Result<(), PrintError>,
-        args: ty::GenericArgs<'tcx>,
+        args: &[GenericArg<'tcx>],
     ) -> Result<(), PrintError> {
         // Don't print any regions if they're all erased.
         let print_regions = args.iter().any(|arg| match arg.kind() {
             GenericArgKind::Lifetime(r) => !r.is_erased(),
             _ => false,
         });
-        let args = args.iter().filter(|arg| match arg.kind() {
+        let args = args.iter().cloned().filter(|arg| match arg.kind() {
             GenericArgKind::Lifetime(_) => print_regions,
             _ => true,
         });

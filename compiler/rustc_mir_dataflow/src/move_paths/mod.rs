@@ -298,10 +298,12 @@ pub enum InitLocation {
 /// Additional information about the initialization.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum InitKind {
-    /// Always initialize the variable.
-    Unconditional,
-    /// Only initializes the variable on the terminator "return" path, excluding panics.
-    OnReturn,
+    /// Deep init, even on panic
+    Deep,
+    /// Only does a shallow init
+    Shallow,
+    /// This doesn't initialize the variable on panic (and a panic is possible).
+    NonPanicPathOnly,
 }
 
 impl fmt::Debug for Init {
@@ -435,7 +437,6 @@ enum MoveSubPath {
     ConstantIndex(u64),
     Downcast(VariantIdx),
     UnwrapUnsafeBinder,
-    Wrap,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -480,8 +481,6 @@ impl MoveSubPath {
             ProjectionKind::Subslice { from, to, from_end: false } => {
                 return MoveSubPathResult::Subslice { from, to };
             }
-
-            ProjectionElem::Wrap(_) => MoveSubPath::Wrap,
         };
 
         MoveSubPathResult::One(subpath)

@@ -197,7 +197,7 @@ use core::error::{self, Error};
 use core::fmt;
 use core::future::Future;
 use core::hash::{Hash, Hasher};
-use core::marker::{PhantomData, Tuple, Unsize};
+use core::marker::{Tuple, Unsize};
 #[cfg(not(no_global_oom_handling))]
 use core::mem::MaybeUninit;
 use core::mem::{self, SizedTypeProperties};
@@ -208,12 +208,12 @@ use core::ops::{
 #[cfg(not(no_global_oom_handling))]
 use core::ops::{Residual, Try};
 use core::pin::{Pin, PinSafePointer};
-use core::ptr::{self, NonNull};
+use core::ptr::{self, NonNull, Unique};
 use core::task::{Context, Poll};
 
 #[cfg(not(no_global_oom_handling))]
 use crate::alloc::handle_alloc_error;
-use crate::alloc::{AllocError, Allocator, AllocatorNightly, Global, Layout, StaticAllocator};
+use crate::alloc::{AllocError, Allocator, Global, Layout, StaticAllocator};
 use crate::raw_vec::RawVec;
 #[cfg(not(no_global_oom_handling))]
 use crate::str::from_boxed_utf8_unchecked_in;
@@ -230,74 +230,9 @@ pub use iter::BoxedArrayIntoIter;
 #[unstable(feature = "thin_box", issue = "92791")]
 pub use thin::ThinBox;
 
-/// An internal wrapper for the pointer + `PhantomData` inside a `Box`.
-/// This type has no semantic meaning. It only exists because the layout of
-/// `Box` is hard-coded into the compiler, and because moving the
-/// auto trait impls to `Box` would cause regressions (#162850).
-#[repr(transparent)]
-struct BoxRaw<T: ?Sized> {
-    pointer: NonNull<T>,
-    _marker: PhantomData<T>,
-}
-
-unsafe impl<T: ?Sized + Send> Send for BoxRaw<T> {}
-unsafe impl<T: ?Sized + Sync> Sync for BoxRaw<T> {}
-impl<T: ?Sized + core::panic::UnwindSafe> core::panic::UnwindSafe for BoxRaw<T> {}
-impl<T: ?Sized, U: ?Sized> CoerceUnsized<BoxRaw<U>> for BoxRaw<T> where T: Unsize<U> {}
-impl<T: ?Sized, U: ?Sized> DispatchFromDyn<BoxRaw<U>> for BoxRaw<T> where T: Unsize<U> {}
-
-impl<T: ?Sized> BoxRaw<T> {
-    /// # Safety
-    /// `ptr` must be non-null
-    #[inline]
-    const unsafe fn new_unchecked(ptr: *mut T) -> Self {
-        // SAFETY: Upheld by the caller
-        unsafe { BoxRaw { pointer: NonNull::new_unchecked(ptr), _marker: PhantomData } }
-    }
-
-    #[inline]
-    const fn cast<U>(self) -> BoxRaw<U> {
-        BoxRaw { pointer: self.pointer.cast(), _marker: PhantomData }
-    }
-
-    #[inline]
-    const fn as_non_null_ptr(self) -> NonNull<T> {
-        self.pointer
-    }
-
-    #[inline]
-    const fn as_ptr(self) -> *mut T {
-        self.pointer.as_ptr()
-    }
-
-    #[inline]
-    #[cfg(not(no_global_oom_handling))]
-    const fn dangling() -> Self
-    where
-        T: Sized,
-    {
-        BoxRaw { pointer: NonNull::dangling(), _marker: PhantomData }
-    }
-}
-
-impl<T: ?Sized> Clone for BoxRaw<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<T: ?Sized> Copy for BoxRaw<T> {}
-
-#[expect(ineffective_unstable_trait_impl, reason = "See #164109")]
-#[unstable(feature = "box_internals", issue = "none")]
-impl<T: ?Sized> From<BoxRaw<T>> for NonNull<T> {
-    fn from(value: BoxRaw<T>) -> Self {
-        value.as_non_null_ptr()
-    }
-}
-
 /// A pointer type that uniquely owns a heap allocation of type `T`.
 ///
-/// See the [module-level documentation](self) for more.
+/// See the [module-level documentation](../../std/boxed/index.html) for more.
 #[lang = "owned_box"]
 #[fundamental]
 #[stable(feature = "rust1", since = "1.0.0")]
@@ -306,9 +241,9 @@ impl<T: ?Sized> From<BoxRaw<T>> for NonNull<T> {
 // The declaration of the `Box` struct must be kept in sync with the
 // compiler or ICEs will happen.
 pub struct Box<
-    #[rustc_assert_variance(covariant)] T: ?Sized,
+    T: ?Sized,
     #[stable(feature = "allocator_api", since = "1.100.0")] A: Allocator = Global,
->(BoxRaw<T>, A);
+>(Unique<T>, A);
 
 /// Monomorphic function for allocating an uninit `Box`.
 #[inline]
@@ -320,9 +255,6 @@ pub struct Box<
 #[cfg(not(no_global_oom_handling))]
 #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
 const fn box_new_uninit(layout: Layout) -> *mut u8 {
-    if layout.size() == 0 {
-        return layout.dangling_ptr().as_ptr();
-    }
     match Global.allocate(layout) {
         Ok(ptr) => ptr.as_mut_ptr(),
         Err(_) => handle_alloc_error(layout),
@@ -715,6 +647,16 @@ impl<T, A: Allocator> Box<T, A> {
         A: StaticAllocator,
     {
         Self::into_pin(Self::new_in(x, alloc))
+    }
+
+    /// Converts a `Box<T>` into a `Box<[T]>`
+    ///
+    /// This conversion does not allocate on the heap and happens in place.
+    #[unstable(feature = "box_into_boxed_slice", issue = "71582")]
+    pub fn into_boxed_slice(boxed: Self) -> Box<[T], A> {
+        let (raw, alloc) = Box::into_raw_with_allocator(boxed);
+        // SAFETY: A pointer to T is also a valid pointer to [T; 1].
+        unsafe { Box::from_raw_in(raw as *mut [T; 1], alloc) }
     }
 
     /// Consumes the `Box`, returning the wrapped value.
@@ -1687,7 +1629,7 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     #[inline]
     pub unsafe fn from_raw_in(raw: *mut T, alloc: A) -> Self {
         // SAFETY: Upheld by caller.
-        Box(unsafe { BoxRaw::new_unchecked(raw) }, alloc)
+        Box(unsafe { Unique::new_unchecked(raw) }, alloc)
     }
 
     /// Constructs a box from a `NonNull` pointer in the given allocator.
@@ -1903,9 +1845,9 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     /// [`as_non_null`]: Self::as_non_null
     #[must_use]
     #[stable(feature = "box_as_ptr", since = "1.98.0")]
+    #[rustc_never_returns_null_ptr]
+    #[rustc_as_ptr]
     #[inline]
-    #[lint::as_ptr]
-    #[lint::never_returns_null_ptr]
     pub fn as_mut_ptr(b: &mut Self) -> *mut T {
         // This is a primitive deref, not going through `DerefMut`, and therefore not materializing
         // any references.
@@ -1952,9 +1894,9 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     /// [`as_non_null`]: Self::as_non_null
     #[must_use]
     #[stable(feature = "box_as_ptr", since = "1.98.0")]
+    #[rustc_never_returns_null_ptr]
+    #[rustc_as_ptr]
     #[inline]
-    #[lint::as_ptr]
-    #[lint::never_returns_null_ptr]
     pub fn as_ptr(b: &Self) -> *const T {
         // This is a primitive deref, not going through `DerefMut`, and therefore not materializing
         // any references.
@@ -1996,7 +1938,7 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     /// [`as_non_null`]: Self::as_non_null
     #[must_use]
     #[unstable(feature = "box_as_non_null", issue = "157345")]
-    #[lint::as_ptr]
+    #[rustc_as_ptr]
     #[inline]
     pub fn as_non_null(b: &mut Self) -> NonNull<T> {
         // SAFETY: `Box` is guaranteed to be non-null.
@@ -2163,9 +2105,7 @@ impl<T> Default for Box<[T]> {
     /// Creates an empty `[T]` inside a `Box`.
     #[inline]
     fn default() -> Self {
-        let ptr: BoxRaw<[T]> = BoxRaw::<[T; 0]>::dangling();
-        // SAFETY: `[T; 0]` is a ZST, for which `dangling` is valid to turn into a `Box`,
-        // even after unsize coercion.
+        let ptr: Unique<[T]> = Unique::<[T; 0]>::dangling();
         Box(ptr, Global)
     }
 }
@@ -2175,13 +2115,10 @@ impl<T> Default for Box<[T]> {
 impl Default for Box<str> {
     #[inline]
     fn default() -> Self {
-        // SAFETY:
-        // - `[u8; 0]` is a ZST, for which `dangling` is valid to turn into a `Box`
-        // - Casting `[u8]` to `str` is correct
-        // - The empty byte slice is valid UTF-8
-        let ptr: BoxRaw<str> = unsafe {
-            let bytes: BoxRaw<[u8]> = BoxRaw::<[u8; 0]>::dangling();
-            BoxRaw::new_unchecked(bytes.as_ptr() as *mut str)
+        // SAFETY: This is the same as `Unique::cast<U>` but with an unsized `U = str`.
+        let ptr: Unique<str> = unsafe {
+            let bytes: Unique<[u8]> = Unique::<[u8; 0]>::dangling();
+            Unique::new_unchecked(bytes.as_ptr() as *mut str)
         };
         Box(ptr, Global)
     }
@@ -2421,6 +2358,8 @@ impl<T: fmt::Debug + ?Sized, A: Allocator> fmt::Debug for Box<T, A> {
 #[stable(feature = "rust1", since = "1.0.0")]
 impl<T: ?Sized, A: Allocator> fmt::Pointer for Box<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // It's not possible to extract the inner Uniq directly from the Box,
+        // instead we cast it to a *const which aliases the Unique
         let ptr: *const T = &**self;
         fmt::Pointer::fmt(&ptr, f)
     }
@@ -2597,7 +2536,7 @@ impl<G: ?Sized + Coroutine<R> + Unpin, R, A: Allocator> Coroutine<R> for Box<G, 
 #[unstable(feature = "coroutine_trait", issue = "43122")]
 impl<G: ?Sized + Coroutine<R>, R, A: Allocator> Coroutine<R> for Pin<Box<G, A>>
 where
-    A: StaticAllocator,
+    A: 'static,
 {
     type Yield = G::Yield;
     type Return = G::Return;
@@ -2683,15 +2622,6 @@ unsafe impl<T: ?Sized + Allocator, A: Allocator> Allocator for Box<T, A> {
         unsafe { (**self).shrink(ptr, old_layout, new_layout) }
     }
 }
-
-#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
-#[unstable_feature_bound(allocator_ext)]
-unsafe impl<T: ?Sized + StaticAllocator, A: Allocator> StaticAllocator for Box<T, A> {}
-
-/// This trait impl is unstable and only usable on nightly with `feature(allocator_ext)`.
-#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
-#[unstable_feature_bound(allocator_ext)]
-impl<T: ?Sized + Allocator, A: Allocator> AllocatorNightly for Box<T, A> {}
 
 #[unstable(feature = "random", issue = "130703")]
 impl<R: core::random::Rng + ?Sized, A: Allocator> core::random::Rng for Box<R, A> {

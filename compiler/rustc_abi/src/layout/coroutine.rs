@@ -26,29 +26,9 @@ use rustc_index::{Idx, IndexSlice, IndexVec};
 use tracing::{debug, trace};
 
 use crate::{
-    Align, BackendRepr, FieldsShape, HasDataLayout, Integer, LayoutData, Primitive, ReprOptions,
-    Scalar, Size, StructKind, TagEncoding, VariantLayout, Variants, WrappingRange,
+    BackendRepr, FieldsShape, HasDataLayout, Integer, LayoutData, Primitive, ReprOptions, Scalar,
+    StructKind, TagEncoding, VariantLayout, Variants, WrappingRange,
 };
-
-/// This option controls how coroutine saved locals are packed
-/// into the coroutine state data
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    feature = "nightly",
-    derive(
-        rustc_macros::Encodable_NoContext,
-        rustc_macros::Decodable_NoContext,
-        rustc_macros::StableHash,
-    )
-)]
-pub enum PackCoroutineLayout {
-    /// The classic layout where captures are always promoted to coroutine state prefix
-    #[default]
-    Classic,
-    /// Captures are first saved into the `UNRESUMED` state and promoted
-    /// when they are used across more than one suspension
-    CapturesOnly,
-}
 
 /// Overlap eligibility and variant assignment for each CoroutineSavedLocal.
 #[derive(Clone, Debug, PartialEq)]
@@ -156,20 +136,20 @@ fn coroutine_saved_local_eligibility<VariantIdx: Idx, FieldIdx: Idx, LocalIdx: I
 }
 
 /// Compute the full coroutine layout.
-pub(super) fn layout<'a, F, VariantIdx, FieldIdx, LocalIdx>(
+pub(super) fn layout<
+    'a,
+    F: core::ops::Deref<Target = &'a LayoutData<FieldIdx, VariantIdx>> + core::fmt::Debug + Copy,
+    VariantIdx: Idx,
+    FieldIdx: Idx,
+    LocalIdx: Idx,
+>(
     calc: &super::LayoutCalculator<impl HasDataLayout>,
     local_layouts: &IndexSlice<LocalIdx, F>,
     mut prefix_layouts: IndexVec<FieldIdx, F>,
     variant_fields: &IndexSlice<VariantIdx, IndexVec<FieldIdx, LocalIdx>>,
     storage_conflicts: &BitMatrix<LocalIdx, LocalIdx>,
     tag_to_layout: impl Fn(Scalar) -> F,
-) -> super::LayoutCalculatorResult<FieldIdx, VariantIdx, F>
-where
-    F: core::ops::Deref<Target = &'a LayoutData<FieldIdx, VariantIdx>> + core::fmt::Debug + Copy,
-    VariantIdx: Idx,
-    FieldIdx: Idx,
-    LocalIdx: Idx,
-{
+) -> super::LayoutCalculatorResult<FieldIdx, VariantIdx, F> {
     use SavedLocalEligibility::*;
 
     let (ineligible_locals, assignments) =
@@ -191,11 +171,8 @@ where
     let promoted_layouts = ineligible_locals.iter().map(|local| local_layouts[local]);
     prefix_layouts.push(tag_to_layout(tag));
     prefix_layouts.extend(promoted_layouts);
-    let prefix = calc.layout_of_univariant(
-        &prefix_layouts,
-        &ReprOptions::default(),
-        StructKind::AlwaysSized,
-    )?;
+    let prefix =
+        calc.univariant(&prefix_layouts, &ReprOptions::default(), StructKind::AlwaysSized)?;
 
     let (prefix_size, prefix_align) = (prefix.size, prefix.align);
 
@@ -248,10 +225,10 @@ where
                 })
                 .map(|local| local_layouts[*local]);
 
-            let mut variant = calc.layout_of_univariant(
+            let mut variant = calc.univariant(
                 &variant_only_tys.collect::<IndexVec<_, _>>(),
                 &ReprOptions::default(),
-                StructKind::Prefixed(prefix_size, prefix_align),
+                StructKind::Prefixed(prefix_size, prefix_align.abi),
             )?;
 
             let FieldsShape::Arbitrary { offsets, in_memory_order } = variant.fields else {
@@ -307,7 +284,7 @@ where
         })
         .collect::<Result<IndexVec<VariantIdx, _>, _>>()?;
 
-    size = size.align_to(align);
+    size = size.align_to(align.abi);
 
     let uninhabited = prefix.uninhabited || variants.iter().all(|v| v.is_uninhabited());
     let abi = BackendRepr::Memory { sized: true };
@@ -332,8 +309,7 @@ where
         size,
         align,
         max_repr_align: None,
-        unadjusted_abi_align: align,
-        trivial_abi: size == Size::ZERO && align == Align::ONE,
+        unadjusted_abi_align: align.abi,
         randomization_seed: Default::default(),
     })
 }

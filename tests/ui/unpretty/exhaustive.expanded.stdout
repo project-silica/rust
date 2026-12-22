@@ -10,26 +10,25 @@
 // errors that only occur once we get past the AST.
 
 #![feature(auto_traits)]
-#![feature(internal_syntax)]
+#![feature(builtin_syntax)]
 #![feature(const_trait_impl)]
 #![feature(coroutines)]
 #![feature(decl_macro)]
 #![feature(deref_patterns)]
 #![feature(explicit_tail_calls)]
-#![feature(forced_keywords)]
 #![feature(gen_blocks)]
 #![feature(more_qualified_paths)]
 #![feature(never_patterns)]
 #![feature(pattern_types)]
+#![feature(pattern_type_macro)]
 #![feature(prelude_import)]
 #![feature(specialization)]
-#![feature(temporary_rescoping)]
 #![feature(trace_macros)]
 #![feature(trait_alias)]
 #![feature(try_blocks)]
 #![feature(try_blocks_heterogeneous)]
 #![feature(yeet_expr)]
-#![allow(incomplete_features, unused_attributes)]
+#![allow(incomplete_features)]
 extern crate std;
 #[prelude_import]
 use std::prelude::rust_2024::*;
@@ -132,7 +131,7 @@ mod expressions {
     fn expr_cast() { let expr; expr as T; expr as T<u8>; }
 
     /// ExprKind::Type
-    fn expr_type() { let expr; k#type_ascribe(expr, T); }
+    fn expr_type() { let expr; builtin # type_ascribe(expr, T); }
 
     /// ExprKind::Let
     fn expr_let() {
@@ -302,6 +301,10 @@ mod expressions {
 
 
 
+
+
+
+
         // ...
 
 
@@ -312,7 +315,7 @@ mod expressions {
 
 
 
-        const { k#offset_of(T, field) };
+        const { builtin # offset_of(T, field) };
     }
     /// ExprKind::MacCall
     fn expr_mac_call() { "..."; "..."; "..."; }
@@ -352,16 +355,6 @@ mod expressions {
         let expr;
         format_args!("");
         format_args!("{0}", expr);
-    }
-    /// ExprKind::Rescope
-    fn expr_rescope() {
-        use std::temporary_rescoping::{scope, extend};
-        'a:
-            {
-            let expr;
-            k#rescope_scope('a => expr);
-            k#rescope_extend('a => expr);
-        }
     }
 }
 mod items {
@@ -638,7 +631,7 @@ mod types {
         /*! FIXME: todo */
     }
     /// TyKind::Pat
-    fn ty_pat() { let _: k#pattern_type(u32 is const 1..); }
+    fn ty_pat() { let _: u32 is const 1..; }
 }
 mod visibilities {
     /// VisibilityKind::Public

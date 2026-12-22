@@ -1,6 +1,4 @@
-use crate::spec::{
-    Arch, StackProbeType, StdCrate, StdSupport, Target, TargetMetadata, TargetOptions, base,
-};
+use crate::spec::{Arch, StackProbeType, Target, TargetMetadata, TargetOptions, base};
 
 pub(crate) fn target() -> Target {
     Target {
@@ -10,7 +8,6 @@ pub(crate) fn target() -> Target {
             tier: Some(3),
             host_tools: Some(false),
             std: Some(true),
-            standard_library_support: StdSupport::from_crate(StdCrate::Std),
         },
         pointer_width: 64,
         arch: Arch::X86_64,

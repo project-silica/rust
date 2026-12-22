@@ -18,6 +18,7 @@ use crate::mir::interpret::{
 use crate::mir::visit::Visitor;
 use crate::mir::*;
 use crate::ty::CoroutineArgsExt;
+use crate::ty::consts::ConstExt;
 
 const INDENT: &str = "    ";
 /// Alignment for lining up comments following MIR statements
@@ -25,7 +26,7 @@ pub(crate) const ALIGN: usize = 40;
 
 /// An indication of where we are in the control flow graph. Used for printing
 /// extra information in `dump_mir`
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 pub enum PassWhere {
     /// We have not started dumping the control flow graph, but we are about to.
     BeforeCFG,
@@ -331,13 +332,7 @@ pub fn write_mir_pretty<'tcx>(tcx: TyCtxt<'tcx>, w: &mut dyn io::Write) -> io::R
         }
 
         let render_body = |w: &mut dyn io::Write, body| -> io::Result<()> {
-            if let Some(mut extra_data) = tcx.mir_pretty_extra_data(body) {
-                let mut writer = MirWriter::new(tcx);
-                writer.extra_data = &mut *extra_data;
-                writer.write_mir_fn(body, w)?;
-            } else {
-                writer.write_mir_fn(body, w)?;
-            }
+            writer.write_mir_fn(body, w)?;
 
             for body in tcx.promoted_mir(def_id) {
                 writeln!(w)?;
@@ -573,9 +568,8 @@ fn write_coroutine_layout<'tcx>(
     w: &mut dyn io::Write,
     options: PrettyPrintMirOptions,
 ) -> io::Result<()> {
-    let CoroutineLayout {
-        field_tys, variant_fields, variant_source_info, storage_conflicts, ..
-    } = layout;
+    let CoroutineLayout { field_tys, variant_fields, variant_source_info, storage_conflicts } =
+        layout;
 
     writeln!(w, "{INDENT}coroutine layout {{")?;
 
@@ -793,7 +787,7 @@ impl<'a, 'tcx> MirWriter<'a, 'tcx> {
         writeln!(w, "{INDENT}{block:?}{cleanup_text}: {{")?;
 
         // List of statements in the middle.
-        let mut current_location = block.start_location();
+        let mut current_location = Location { block, statement_index: 0 };
         for statement in &data.statements {
             (self.extra_data)(PassWhere::BeforeLocation(current_location), w)?;
 
@@ -837,30 +831,32 @@ impl<'a, 'tcx> MirWriter<'a, 'tcx> {
 
         // Terminator at the bottom.
         (self.extra_data)(PassWhere::BeforeLocation(current_location), w)?;
-        let indented_terminator = format!("{0}{0}{1:?};", INDENT, data.terminator.kind);
-        if self.options.include_extra_comments {
-            writeln!(
-                w,
-                "{:A$} // {}{}",
-                indented_terminator,
-                if self.tcx.sess.verbose_internals() {
-                    format!("{current_location:?}: ")
-                } else {
-                    String::new()
-                },
-                comment(self.tcx, data.terminator.source_info),
-                A = ALIGN,
-            )?;
-        } else {
-            writeln!(w, "{indented_terminator}")?;
-        }
+        if data.terminator.is_some() {
+            let indented_terminator = format!("{0}{0}{1:?};", INDENT, data.terminator().kind);
+            if self.options.include_extra_comments {
+                writeln!(
+                    w,
+                    "{:A$} // {}{}",
+                    indented_terminator,
+                    if self.tcx.sess.verbose_internals() {
+                        format!("{current_location:?}: ")
+                    } else {
+                        String::new()
+                    },
+                    comment(self.tcx, data.terminator().source_info),
+                    A = ALIGN,
+                )?;
+            } else {
+                writeln!(w, "{indented_terminator}")?;
+            }
 
-        write_extra(
-            self.tcx,
-            w,
-            &|visitor| visitor.visit_terminator(&data.terminator, current_location),
-            self.options,
-        )?;
+            write_extra(
+                self.tcx,
+                w,
+                &|visitor| visitor.visit_terminator(data.terminator(), current_location),
+                self.options,
+            )?;
+        }
 
         (self.extra_data)(PassWhere::AfterLocation(current_location), w)?;
         (self.extra_data)(PassWhere::AfterTerminator(block), w)?;
@@ -877,7 +873,6 @@ impl Debug for StatementKind<'_> {
             FakeRead((ref cause, ref place)) => {
                 write!(fmt, "FakeRead({cause:?}, {place:?})")
             }
-            StorageAlloc(ref local) => write!(fmt, "StorageAlloc({local:?})"),
             StorageLive(ref place) => write!(fmt, "StorageLive({place:?})"),
             StorageDead(ref place) => write!(fmt, "StorageDead({place:?})"),
             SetDiscriminant { ref place, variant_index } => {
@@ -1377,9 +1372,6 @@ fn pre_fmt_projection(projection: &[PlaceElem<'_>], fmt: &mut Formatter<'_>) -> 
             ProjectionElem::PhantomDeref => {
                 write!(fmt, "reborrow!(")?;
             }
-            ProjectionElem::Wrap(kind) => match kind {
-                PlaceWrapperTy::MaybeDangling => write!(fmt, "maybe_dangling!(")?,
-            },
         }
     }
 
@@ -1428,9 +1420,6 @@ fn post_fmt_projection(projection: &[PlaceElem<'_>], fmt: &mut Formatter<'_>) ->
             ProjectionElem::UnwrapUnsafeBinder(ty) => {
                 write!(fmt, "; {ty})")?;
             }
-            ProjectionElem::Wrap(_) => {
-                write!(fmt, ")")?;
-            }
         }
     }
 
@@ -1470,7 +1459,7 @@ impl<'tcx> ExtraComments<'tcx> {
 }
 
 fn use_verbose(ty: Ty<'_>, fn_def: bool) -> bool {
-    match ty.kind() {
+    match *ty.kind() {
         ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Float(_) => false,
         // Unit type
         ty::Tuple(g_args) if g_args.is_empty() => false,
@@ -1962,14 +1951,14 @@ fn pretty_print_const_value_tcx<'tcx>(
         }
         (_, ty::Ref(_, inner_ty, _))
             if let ty::Slice(t) = inner_ty.kind()
-                && t == u8_type =>
+                && *t == u8_type =>
         {
             if let Some(data) = ct.try_get_slice_bytes_for_diagnostics(tcx) {
                 pretty_print_byte_str(fmt, data)?;
                 return Ok(());
             }
         }
-        (ConstValue::Indirect { alloc_id, offset }, ty::Array(t, n)) if t == u8_type => {
+        (ConstValue::Indirect { alloc_id, offset }, ty::Array(t, n)) if *t == u8_type => {
             let n = n.try_to_target_usize(tcx).unwrap();
             let alloc = tcx.global_alloc(alloc_id).unwrap_memory();
             // cast is ok because we already checked for pointer size (32 or 64 bit) above
@@ -1990,7 +1979,7 @@ fn pretty_print_const_value_tcx<'tcx>(
         (_, ty::Array(..) | ty::Tuple(..) | ty::Adt(..)) if !ty.has_non_region_param() => {
             if let Some(contents) = tcx.try_destructure_mir_constant_for_user_output(ct, ty) {
                 let fields: Vec<(ConstValue, Ty<'_>)> = contents.fields.to_vec();
-                match ty.kind() {
+                match *ty.kind() {
                     ty::Array(..) => {
                         fmt.write_str("[")?;
                         comma_sep(tcx, fmt, fields)?;
@@ -2055,7 +2044,7 @@ fn pretty_print_const_value_tcx<'tcx>(
         (ConstValue::ZeroSized, ty::FnDef(d, s)) => {
             let mut p = FmtPrinter::new(tcx, Namespace::ValueNS);
             p.print_alloc_ids = true;
-            p.pretty_print_value_path(d, s.no_bound_vars().unwrap())?;
+            p.pretty_print_value_path(*d, s.no_bound_vars().unwrap())?;
             fmt.write_str(&p.into_buffer())?;
             return Ok(());
         }

@@ -2,11 +2,9 @@
 // Alignment of 128 bit types is not currently handled, this will
 // need to be fixed when PowerPC vector support is added.
 
-use rustc_abi::{
-    CanonAbi, FieldsShape, HasDataLayout, Integer, Numeric, TyAbiInterface, TyAndLayout,
-};
+use rustc_abi::{FieldsShape, HasDataLayout, Integer, Numeric, TyAbiInterface, TyAndLayout};
 
-use crate::callconv::{Align, ArgAbi, CastTarget, ComputeCallConv, Reg, RegKind, Uniform};
+use crate::callconv::{Align, ArgAbi, CastTarget, FnAbi, Reg, RegKind, Uniform};
 use crate::spec::{HasTargetSpec, LlvmAbi, Os};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,31 +60,22 @@ where
     C: HasDataLayout,
 {
     arg.layout.homogeneous_aggregate(cx).ok().and_then(|ha| ha.unit()).and_then(|unit| {
-        match abi {
-            ELFv1 | AIX => {
-                // Pass only one-member aggregates transparently.
-                if arg.layout.size > unit.size || is_or_contains_union(cx, arg.layout) {
-                    return None;
-                }
-            }
-            ELFv2 => {
-                // A `ppcf128` occupies two floating-point registers, so only four of them fit.
-                let max_members = if unit.kind == RegKind::PpcF128 { 4 } else { 8 };
-
-                // Pass up to max_members uniquely addressable members.
-                if arg.layout.size > unit.size.checked_mul(max_members, cx).unwrap() {
-                    return None;
-                }
-            }
+        // ELFv1 and AIX only passes one-member aggregates transparently.
+        // ELFv2 passes up to eight uniquely addressable members.
+        if ((abi == ELFv1 || abi == AIX)
+            && (arg.layout.size > unit.size || is_or_contains_union(cx, arg.layout)))
+            || arg.layout.size > unit.size.checked_mul(8, cx).unwrap()
+        {
+            return None;
         }
 
         let valid_unit = match unit.kind {
             RegKind::Integer => false,
-            RegKind::Float | RegKind::PpcF128 => true,
+            RegKind::Float => true,
             RegKind::Vector { .. } => unit.size.bits() == 128,
         };
 
-        valid_unit.then_some(Uniform::new(unit, arg.layout.size))
+        valid_unit.then_some(Uniform::consecutive(unit, arg.layout.size))
     })
 }
 
@@ -95,7 +84,7 @@ where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
-    if !arg.layout.is_sized() {
+    if arg.is_ignore() || !arg.layout.is_sized() {
         // Not touching this...
         return;
     }
@@ -159,32 +148,23 @@ where
     };
 }
 
-pub(crate) struct PowerPC64CallConv {
-    abi: ABI,
-}
-
-impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for PowerPC64CallConv
+pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout + HasTargetSpec,
 {
-    fn new(cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
-        let abi = match cx.target_spec().options.llvm_abiname {
-            LlvmAbi::ElfV1 => ELFv1,
-            LlvmAbi::ElfV2 => ELFv2,
-            LlvmAbi::Unspecified if cx.target_spec().os == Os::Aix => AIX,
-            // Target::check_consistency enforces that every target except AIX
-            // sets llvm_abiname to either ElfV1 or ElfV2
-            _ => unreachable!(),
-        };
-        Self { abi }
-    }
+    let abi = match cx.target_spec().options.llvm_abiname {
+        LlvmAbi::ElfV1 => ELFv1,
+        LlvmAbi::ElfV2 => ELFv2,
+        LlvmAbi::Unspecified if cx.target_spec().os == Os::Aix => AIX,
+        // Target::check_consistency enforces that every target except AIX
+        // sets llvm_abiname to either ElfV1 or ElfV2
+        _ => unreachable!(),
+    };
 
-    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
-        classify(cx, ret, self.abi, true);
-    }
+    classify(cx, &mut fn_abi.ret, abi, true);
 
-    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
-        classify(cx, arg, self.abi, false);
+    for arg in fn_abi.args.iter_mut() {
+        classify(cx, arg, abi, false);
     }
 }

@@ -4,5 +4,5 @@
 
 pub mod atomic;
 mod sync_view;
-#[stable(feature = "exclusive_wrapper", since = "1.101.0")]
+#[unstable(feature = "exclusive_wrapper", issue = "98407")]
 pub use sync_view::SyncView;

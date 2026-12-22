@@ -150,7 +150,6 @@ pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
 pub const IPPROTO_IPV6: i32 = 41;
 pub const IP_TTL: i32 = 1;
-pub const IPV6_UNICAST_HOPS: i32 = 1;
 pub const IPV6_V6ONLY: i32 = 2;
 pub const TCP_NODELAY: i32 = 1;
 pub const TCP_KEEPIDLE: i32 = 4;

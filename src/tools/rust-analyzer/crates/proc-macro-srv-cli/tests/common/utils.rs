@@ -7,12 +7,11 @@ use std::{
 
 use paths::Utf8PathBuf;
 use proc_macro_api::{
+    ServerError,
     bidirectional_protocol::msg::{
         BidirectionalMessage, Request as BiRequest, Response as BiResponse, SubRequest, SubResponse,
     },
-    client::ServerError,
-    flat::{FlatTree, SpanDataIndexMap},
-    legacy_protocol::msg::{Message, Request, Response},
+    legacy_protocol::msg::{FlatTree, Message, Request, Response, SpanDataIndexMap},
 };
 use span::{Edition, EditionedFileId, FileId, Span, SpanAnchor, SyntaxContext, TextRange};
 use tt::{Delimiter, DelimiterKind, TopSubtreeBuilder};

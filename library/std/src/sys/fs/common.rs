@@ -54,18 +54,20 @@ fn remove_dir_all_recursive(path: &Path) -> io::Result<()> {
     ignore_notfound(fs::remove_dir(path))
 }
 
+pub fn exists(path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub struct Dir {
     path: PathBuf,
 }
 
 impl Dir {
-    pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<Self> {
-        if opts.nofollow && path.is_symlink() {
-            return Err(io::const_error!(
-                ErrorKind::FilesystemLoop,
-                "opening a symlink in nofollow mode"
-            ));
-        }
+    pub fn open(path: &Path, _opts: &OpenOptions) -> io::Result<Self> {
         path.canonicalize().map(|path| Self { path })
     }
 
@@ -83,7 +85,7 @@ impl Dir {
         File::open(&self.path.join(path), opts)
     }
 
-    pub fn self_metadata(&self) -> io::Result<FileAttr> {
+    pub fn metadata(&self) -> io::Result<FileAttr> {
         self.path.metadata().map(|m| m.into_inner())
     }
 
@@ -106,14 +108,6 @@ impl Dir {
     pub fn remove_dir(&self, path: &Path) -> io::Result<()> {
         remove_dir(self.path.join(path))
     }
-
-    pub fn metadata(&self, path: &Path) -> io::Result<FileAttr> {
-        self.path.join(path).metadata().map(|m| m.into_inner())
-    }
-
-    pub fn symlink_metadata(&self, path: &Path) -> io::Result<FileAttr> {
-        self.path.join(path).symlink_metadata().map(|m| m.into_inner())
-    }
 }
 
 impl fmt::Debug for Dir {
@@ -121,11 +115,3 @@ impl fmt::Debug for Dir {
         f.debug_struct("Dir").field("path", &self.path).finish()
     }
 }
-
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct ExtraHomeDirs {}
-
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct ExtraMediaDirs {}

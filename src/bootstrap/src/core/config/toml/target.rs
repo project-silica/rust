@@ -44,7 +44,6 @@ define_config! {
         musl_root: Option<String> = "musl-root",
         musl_libdir: Option<String> = "musl-libdir",
         wasi_root: Option<String> = "wasi-root",
-        qtee_libdir: Option<String> = "qtee-libdir",
         qemu_rootfs: Option<String> = "qemu-rootfs",
         no_std: Option<bool> = "no-std",
         codegen_backends: Option<Vec<String>> = "codegen-backends",
@@ -81,7 +80,6 @@ pub struct Target {
     pub musl_root: Option<PathBuf>,
     pub musl_libdir: Option<PathBuf>,
     pub wasi_root: Option<PathBuf>,
-    pub qtee_libdir: Option<PathBuf>,
     pub qemu_rootfs: Option<PathBuf>,
     pub runner: Option<String>,
     pub no_std: bool,
@@ -132,15 +130,20 @@ impl<'de> Deserialize<'de> for DefaultLinuxLinkerOverride {
 
 /// Set of linker overrides for selected Linux targets.
 #[cfg(not(test))]
-pub fn default_linux_linker_overrides() -> HashMap<String, DefaultLinuxLinkerOverride> {
-    [
-        ("x86_64-unknown-linux-gnu".to_string(), DefaultLinuxLinkerOverride::SelfContainedLldCc),
-        (
+pub fn default_linux_linker_overrides(
+    channel: &str,
+) -> HashMap<String, DefaultLinuxLinkerOverride> {
+    let mut overrides = HashMap::from([(
+        "x86_64-unknown-linux-gnu".to_string(),
+        DefaultLinuxLinkerOverride::SelfContainedLldCc,
+    )]);
+    if channel == "nightly" || channel == "dev" {
+        overrides.insert(
             "loongarch64-unknown-linux-gnu".to_string(),
             DefaultLinuxLinkerOverride::SelfContainedLldCc,
-        ),
-    ]
-    .into()
+        );
+    }
+    overrides
 }
 
 #[cfg(test)]
@@ -149,7 +152,9 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub fn default_linux_linker_overrides() -> HashMap<String, DefaultLinuxLinkerOverride> {
+pub fn default_linux_linker_overrides(
+    _channel: &str,
+) -> HashMap<String, DefaultLinuxLinkerOverride> {
     TEST_LINUX_LINKER_OVERRIDES.with(|cell| cell.borrow().clone()).unwrap_or_default()
 }
 

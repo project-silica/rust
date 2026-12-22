@@ -1,7 +1,6 @@
 use std::fmt;
 
-// To be reexported in `super::consumers`
-pub use region_context::RegionInferenceContext;
+pub(crate) use region_context::*;
 use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
 use rustc_data_structures::graph::scc::Sccs;
 use rustc_hir::def_id::CRATE_DEF_ID;
@@ -95,7 +94,7 @@ pub(crate) enum Cause {
 ///
 /// These sorts of constraints are handled differently than ordinary
 /// constraints, at least at present. During type checking, the
-/// `InferCtxt::process_registered_type_outlives_constraints` method will
+/// `InferCtxt::process_registered_region_obligations` method will
 /// attempt to convert a type test like `T: 'x` into an ordinary
 /// outlives constraint when possible (for example, `&'a T: 'b` will
 /// be converted into `'a: 'b` and registered as a `Constraint`).
@@ -118,7 +117,7 @@ pub(crate) enum Cause {
 /// than one way.
 ///
 /// For more information about this translation, see
-/// `InferCtxt::process_registered_type_outlives_constraints` and
+/// `InferCtxt::process_registered_region_obligations` and
 /// `InferCtxt::type_must_outlive` in `rustc_infer::infer::InferCtxt`.
 #[derive(Clone)]
 pub(crate) struct TypeTest<'tcx> {
@@ -130,9 +129,6 @@ pub(crate) struct TypeTest<'tcx> {
 
     /// The span to blame.
     pub span: Span,
-
-    /// Where this test is required to hold.
-    pub locations: Locations,
 
     /// A test which, if met by the region `'x`, proves that this type
     /// constraint is satisfied.
@@ -265,7 +261,7 @@ fn sccs_info<'tcx>(infcx: &BorrowckInferCtxt<'tcx>, sccs: &ConstraintSccs) {
 
 #[derive(Clone, Debug)]
 pub(crate) struct BestBlame<'tcx> {
-    /// See docs on [`region_context::RegionInferenceContextInner::best_blame_constraint`] for what this is.
+    /// See docs on [`RegionInferenceContextInner::best_blame_constraint`] for what this is.
     path: Vec<OutlivesConstraint<'tcx>>,
     /// Index into `path` of the constraint most relevant to report to users.
     idx: usize,
@@ -279,16 +275,16 @@ impl<'tcx> BestBlame<'tcx> {
             .path
             .iter()
             .find_map(|constraint| {
-                if let ConstraintCategory::Predicate(predicate_span, def_id) = constraint.category {
+                if let ConstraintCategory::Predicate(predicate_span) = constraint.category {
                     // We currently do not store the `DefId` in the `ConstraintCategory`
                     // for performances reasons. The error reporting code used by NLL only
                     // uses the span, so this doesn't cause any problems at the moment.
-                    Some(ObligationCauseCode::WhereClause(def_id, predicate_span))
+                    Some(ObligationCauseCode::WhereClause(CRATE_DEF_ID.to_def_id(), predicate_span))
                 } else {
                     None
                 }
             })
-            .unwrap_or(ObligationCauseCode::Misc);
+            .unwrap_or_else(|| ObligationCauseCode::Misc);
 
         ObligationCause::new(self.constraint().span, CRATE_DEF_ID, cause_code.clone())
     }

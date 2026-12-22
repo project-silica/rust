@@ -21,36 +21,33 @@ use rustc_hir::intravisit::Visitor;
 use rustc_hir::{self as hir, Node, expr_needs_parens};
 use rustc_infer::infer::{InferOk, TypeTrace};
 use rustc_infer::traits::solve::Goal;
-use rustc_infer::traits::{ImplSource, TraitErrors, WellFormedLoc};
+use rustc_infer::traits::{ImplSource, TraitErrors};
 use rustc_middle::traits::SignatureMismatchData;
 use rustc_middle::traits::select::OverflowError;
 use rustc_middle::ty::abstract_const::NotConstEvaluatable;
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::error::{ExpectedFound, TypeError};
 use rustc_middle::ty::print::{
     PrintPolyTraitClauseExt, PrintPolyTraitRefExt as _, PrintTraitClauseExt as _,
     PrintTraitRefExt as _, with_forced_trimmed_paths,
 };
-use rustc_middle::ty::transmute::{Answer, Reason};
 use rustc_middle::ty::{
-    self, ConstKind, GenericArgKind, GenericParamDefKind, IsSuggestable, TraitRef, Ty, TyCtxt,
-    TypeFoldable, TypeFolder, TypeSuperFoldable, TypeVisitableExt, Unnormalized, Upcast,
+    self, GenericArgKind, GenericParamDefKind, TraitRef, Ty, TyCtxt, TypeFoldable, TypeFolder,
+    TypeSuperFoldable, TypeVisitableExt, Unnormalized, Upcast,
 };
 use rustc_span::def_id::CrateNum;
-use rustc_span::{
-    BytePos, DUMMY_SP, ParentlessSpan, STDLIB_STABLE_CRATES, Span, Symbol, bug, span_bug, sym,
-};
+use rustc_span::{BytePos, DUMMY_SP, STDLIB_STABLE_CRATES, Span, Symbol, bug, span_bug, sym};
 use tracing::{debug, instrument};
 
 use super::suggestions::get_explanation_based_on_obligation;
 use super::{ArgKind, CandidateSimilarity, GetSafeTransmuteErrorAndReason, ImplCandidate};
 use crate::diagnostics::{
     AssocTypeWithSameName, ClosureFnMutLabel, ClosureFnOnceLabel, ClosureKindMismatch,
-    CoroClosureNotFn, RefToFnOnce,
+    CoroClosureNotFn,
 };
 use crate::error_reporting::TypeErrCtxt;
 use crate::error_reporting::infer::TyCategory;
-use crate::error_reporting::traits::suggestions::ReturnsVisitor;
-use crate::error_reporting::traits::{FindExprBySpan, report_dyn_incompatibility};
+use crate::error_reporting::traits::report_dyn_incompatibility;
 use crate::infer::{self, InferCtxt, InferCtxtExt as _};
 use crate::traits::query::evaluate_obligation::InferCtxtExt as _;
 use crate::traits::{
@@ -60,35 +57,6 @@ use crate::traits::{
 };
 
 impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
-    /// Checks for an explicit `Self: Trait` bound on an associated type impl.
-    fn is_explicit_self_trait_bound_on_impl_assoc_type(
-        &self,
-        body_def_id: LocalDefId,
-        cause_code: &ObligationCauseCode<'tcx>,
-        trait_def_id: DefId,
-    ) -> bool {
-        let ObligationCauseCode::WhereClause(item_def_id, span) = *cause_code.peel_derives() else {
-            return false;
-        };
-        // Continue only if there is an impl associated type corresponding to the expected trait item.
-        if !self.tcx.opt_associated_item(body_def_id.to_def_id()).is_some_and(|assoc_item| {
-            assoc_item.trait_item_def_id().is_some_and(|trait_item_def_id| {
-                trait_item_def_id == item_def_id
-                    && matches!(assoc_item.kind, ty::AssocKind::Type { .. })
-            })
-        }) {
-            return false;
-        }
-
-        self.tcx.clauses_of(item_def_id).instantiate_own_identity().any(|(clause, clause_span)| {
-            clause_span == span
-                && clause.skip_norm_wip().as_trait_clause().is_some_and(|trait_pred| {
-                    trait_pred.def_id() == trait_def_id
-                        && trait_pred.skip_binder().self_ty().is_self_param()
-                })
-        })
-    }
-
     /// The `root_obligation` parameter should be the `root_obligation` field
     /// from a `FulfillmentError`. If no `FulfillmentError` is available,
     /// then it should be the same as `obligation`.
@@ -106,10 +74,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             SelectionError::Unimplemented => {
                 // If this obligation was generated as a result of well-formedness checking, see if we
                 // can get a better error message by performing HIR-based well-formedness checking.
-                if let ObligationCauseCode::WellFormed(wf_loc) =
+                if let ObligationCauseCode::WellFormed(Some(wf_loc)) =
                     root_obligation.cause.code().peel_derives()
                     && !obligation.predicate.has_non_region_infer()
-                    && !matches!(wf_loc, WellFormedLoc::None)
                 {
                     if let Some(cause) = self.tcx.diagnostic_hir_wf_check((
                         tcx.erase_and_anonymize_regions(obligation.predicate),
@@ -137,23 +104,10 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                         .emit_err();
                 }
 
-                // Report a `ConstParamTy`-specific error
-                match *obligation.cause.code().peel_derives() {
-                    ObligationCauseCode::ConstParam(ty) => {
-                        return self
-                            .report_const_param_ty_error(
-                                ty,
-                                self.tcx.ty_span(obligation.cause.body_def_id),
-                                &obligation,
-                            )
-                            .emit_err();
-                    }
-                    ObligationCauseCode::ConstItemTy(ty) => {
-                        return self
-                            .report_const_param_ty_error(ty, obligation.cause.span, &obligation)
-                            .emit_err();
-                    }
-                    _ => {}
+                // Report a const-param specific error
+                if let ObligationCauseCode::ConstParam(ty) = *obligation.cause.code().peel_derives()
+                {
+                    return self.report_const_param_not_wf(ty, &obligation).emit_err();
                 }
 
                 let bound_predicate = obligation.predicate.kind();
@@ -197,9 +151,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                             // talking about `&mut T: Trait` and instead remain talking about
                             // `T: Trait` instead
                             && leaf_trait_predicate.def_id() != root_pred.def_id()
-                            // The root trait is not CoerceUnsized, because it's not something the user
-                            // will be concerned about since it's the predicate is generated internally in the new solver.
-                            && !self.tcx.is_lang_item(root_pred.def_id(), LangItem::CoerceUnsized)
                             // The root trait is not `Unsize`, as to avoid talking about it in
                             // `tests/ui/coercion/coerce-issue-49593-box-never.rs`.
                             && !self.tcx.is_lang_item(root_pred.def_id(), LangItem::Unsize)
@@ -222,18 +173,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
                         if let Err(guar) = leaf_trait_predicate.error_reported() {
                             return guar;
-                        }
-                        if self.is_explicit_self_trait_bound_on_impl_assoc_type(
-                            obligation.cause.body_def_id,
-                            obligation.cause.code(),
-                            leaf_trait_predicate.def_id(),
-                        ) && let ty::Param(param_ty) =
-                            leaf_trait_predicate.skip_binder().self_ty().kind()
-                        {
-                            span = param_ty.span_from_generics(
-                                self.tcx,
-                                obligation.cause.body_def_id.to_def_id(),
-                            );
                         }
                         // Silence redundant errors on binding access that are already
                         // reported on the binding definition (#56607).
@@ -449,7 +388,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                             {
                                 self.tcx.def_span(def.did())
                             }
-                            ty::Closure(def_id, _) => self.tcx.def_span(def_id),
                             _ => DUMMY_SP,
                         };
                         if let Some(s) = label {
@@ -609,7 +547,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
                         let is_fn_trait = tcx.is_fn_trait(leaf_trait_predicate.def_id());
                         let is_target_feature_fn = if let ty::FnDef(def_id, _) =
-                            leaf_trait_predicate.skip_binder().self_ty().kind()
+                            *leaf_trait_predicate.skip_binder().self_ty().kind()
                         {
                             !self.tcx.codegen_fn_attrs(def_id).target_features.is_empty()
                         } else {
@@ -805,9 +743,8 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     | ty::PredicateKind::ConstEquate { .. }
                     | ty::PredicateKind::Ambiguous
                     | ty::PredicateKind::Clause(ty::ClauseKind::UnstableFeature { .. })
-                    | ty::PredicateKind::SelectAssocCandidate { .. }
-                    | ty::PredicateKind::Clause(ty::ClauseKind::ConstArgHasType { .. })
-                    | ty::PredicateKind::Clause(ty::ClauseKind::CompressedTrait(..)) => {
+                    | ty::PredicateKind::NormalizesTo { .. }
+                    | ty::PredicateKind::Clause(ty::ClauseKind::ConstArgHasType { .. }) => {
                         span_bug!(
                             span,
                             "Unexpected `Predicate` for `SelectionError`: `{:?}`",
@@ -874,73 +811,26 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             SelectionError::ConstArgHasWrongType { ct, ct_ty, expected_ty } => {
                 let expected_ty_str = self.tcx.short_string(expected_ty, &mut long_ty_file);
                 let ct_str = self.tcx.short_string(ct, &mut long_ty_file);
-                let mut diag_span = span;
-                let mut is_array_len = false;
-                if let ObligationCauseCode::ArrayLen(_, span) = obligation.cause.code() {
-                    let mut finder = FindExprBySpan::new(*span, self.tcx);
-                    match self.infcx.tcx.hir_node_by_def_id(obligation.cause.body_def_id) {
-                        hir::Node::Item(item) => finder.visit_item(item),
-                        hir::Node::ImplItem(item) => finder.visit_impl_item(item),
-                        hir::Node::TraitItem(item) => finder.visit_trait_item(item),
-                        _ => {}
-                    }
-                    if let Some(arr_ty) = finder.ty_result
-                        && let hir::TyKind::Array(_, len) = arr_ty.kind
-                    {
-                        diag_span = len.span;
-                        is_array_len = true;
-                    } else if let Some(arr) = finder.result
-                        && let hir::ExprKind::Repeat(_, len) = arr.kind
-                    {
-                        diag_span = len.span;
-                        is_array_len = true;
-                    }
-                }
                 let mut diag = self.dcx().struct_span_err(
-                    diag_span,
+                    span,
                     format!("the constant `{ct_str}` is not of type `{expected_ty_str}`"),
                 );
                 diag.long_ty_path = long_ty_file;
-                if let ConstKind::Param(param_const) = ct.kind() {
-                    for param in self
-                        .tcx
-                        .generics_of(obligation.cause.body_def_id.to_def_id())
-                        .own_params
-                        .iter()
-                    {
-                        if let GenericParamDefKind::Const { .. } = param.kind
-                            && param.index == param_const.index
-                            && param.name == param_const.name
-                        {
-                            let span = self.tcx.def_span(param.def_id);
-                            diag.span_label(span, format!("`{}` defined here", param.name));
-                        }
-                    }
-                }
 
-                if is_array_len {
-                    let ty = self.tcx.short_string(ct_ty, &mut diag.long_ty_path);
-                    diag.span_label(
-                        diag_span,
-                        format!("array length expected `{expected_ty_str}`, found `{ty}`"),
-                    );
-                } else {
-                    self.note_type_err(
-                        &mut diag,
-                        &obligation.cause,
-                        None,
-                        None,
-                        TypeError::Sorts(ty::error::ExpectedFound::new(expected_ty, ct_ty)),
-                        false,
-                        None,
-                    );
-                }
+                self.note_type_err(
+                    &mut diag,
+                    &obligation.cause,
+                    None,
+                    None,
+                    TypeError::Sorts(ty::error::ExpectedFound::new(expected_ty, ct_ty)),
+                    false,
+                    None,
+                );
                 diag
             }
         };
 
         self.note_obligation_cause(&mut err, &obligation);
-        self.silence_redundant_cause(&mut err, &obligation, &root_obligation);
         err.emit_err()
     }
 }
@@ -960,7 +850,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     // Keep more precise spans that still point within the parent obligation,
                     // but do not let hidden impl details move the span outside of it.
                     if code == *root_obligation.cause.code()
-                        && root_obligation.cause.span.ctxt() == obligation.cause.span.ctxt()
+                        && root_obligation.cause.span.eq_ctxt(obligation.cause.span)
                         && !root_obligation.cause.span.contains(obligation.cause.span)
                     {
                         obligation.cause.span = root_obligation.cause.span;
@@ -1126,12 +1016,19 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
         let self_ty = if is_ref_to_closure { peeled_self_ty } else { original_self_ty };
 
-        let (asyncness, expected_kind) =
-            self.tcx.maybe_async_fn_trait_kind_from_def_id(trait_pred.def_id())?;
+        let (expected_kind, is_async) =
+            if let Some(expected_kind) = self.tcx.fn_trait_kind_from_def_id(trait_pred.def_id()) {
+                (expected_kind, false)
+            } else if let Some(expected_kind) =
+                self.tcx.async_fn_trait_kind_from_def_id(trait_pred.def_id())
+            {
+                (expected_kind, true)
+            } else {
+                return None;
+            };
+        let trait_prefix = if is_async { "Async" } else { "" };
 
-        let trait_prefix = asyncness.as_trait_prefix_str();
-
-        let (closure_def_id, found_args, has_self_borrows) = match self_ty.kind() {
+        let (closure_def_id, found_args, has_self_borrows) = match *self_ty.kind() {
             ty::Closure(def_id, args) => {
                 (def_id, args.as_closure().sig().map_bound(|sig| sig.inputs()[0]), false)
             }
@@ -1163,37 +1060,12 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
         if found_kind.is_none()
             && is_ref_to_closure
-            && !asyncness.is_async()
+            && !is_async
             && let Some(local_def_id) = closure_def_id.as_local()
             && let Some((inferred_kind, origin)) = (self.infer_closure_kind)(local_def_id)
         {
             found_kind = Some(inferred_kind);
             kind_origin = origin;
-        }
-
-        let (_, root_trait_pred) = obligation.cause.code().peel_derives_with_predicate();
-        let root_expected = root_trait_pred
-            .and_then(|pred| self.tcx.maybe_async_fn_trait_kind_from_def_id(pred.def_id()));
-
-        // Prevent confusing errors when `&FnOnce` was provided when `FnOnce` was expected
-        // in function arguments
-        if let ty::ClosureKind::Fn | ty::ClosureKind::FnMut = expected_kind
-            && let Some(ty::ClosureKind::FnOnce) = found_kind
-            && let Some((root_asyncness, ty::ClosureKind::FnOnce)) = root_expected
-            && let ObligationCauseCode::FunctionArg { arg_hir_id, .. } = obligation.cause.code()
-            && let arg = self.tcx.hir_expect_expr(*arg_hir_id)
-            && asyncness == root_asyncness
-        {
-            let mut err = self.report_ref_to_fn_once_error(
-                closure_def_id,
-                trait_prefix,
-                kind_origin,
-                arg.span,
-            );
-
-            self.suggest_remove_ref_for_closure(&mut err, obligation);
-            self.note_obligation_cause(&mut err, obligation);
-            return Some(err.emit_err());
         }
 
         if let Some(found_kind) = found_kind
@@ -1207,8 +1079,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 trait_prefix,
                 kind_origin,
             );
-
-            self.suggest_change_mut_ref_for_closure(&mut err, obligation);
+            self.suggest_change_mut_ref_for_closure(&mut err, &obligation);
             self.note_obligation_cause(&mut err, &obligation);
             return Some(err.emit_err());
         }
@@ -1307,8 +1178,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             type Result = ControlFlow<&'v hir::Expr<'v>>;
             fn visit_expr(&mut self, ex: &'v hir::Expr<'v>) -> Self::Result {
                 if let hir::ExprKind::Match(expr, _arms, hir::MatchSource::TryDesugar(_)) = ex.kind
-                    && ex.span.with_lo(ex.span.hi() - BytePos(1)).lo_hi()
-                        == self.search_span.lo_hi()
+                    && ex.span.with_lo(ex.span.hi() - BytePos(1)).source_equal(self.search_span)
                     && let hir::ExprKind::Call(_, [expr, ..]) = expr.kind
                 {
                     ControlFlow::Break(expr)
@@ -1550,12 +1420,14 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         true
     }
 
-    fn report_const_param_ty_error(
+    fn report_const_param_not_wf(
         &self,
         ty: Ty<'tcx>,
-        span: Span,
         obligation: &PredicateObligation<'tcx>,
     ) -> Diag<'a> {
+        let def_id = obligation.cause.body_def_id;
+        let span = self.tcx.ty_span(def_id);
+
         let mut file = None;
         let ty_str = self.tcx.short_string(ty, &mut file);
         let mut diag = match ty.kind() {
@@ -1909,7 +1781,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 if let Some((_, _, expected_ty)) = values
                     && let Some(expected_ty) = expected_ty.as_type()
                     && let ty::Closure(def_id, _) = expected_ty.kind()
-                    && self.tcx.def_span(def_id).overlaps(span)
+                    && self.tcx.def_span(*def_id).overlaps(span)
                     && let ObligationCauseCode::FunctionArg { parent_code, arg_hir_id, .. } =
                         obligation.cause.code()
                     && let ObligationCauseCode::WhereClauseInExpr(def_id, span, _, _)
@@ -2002,7 +1874,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                             ..
                         }),
                     ) => Some((
-                        ty.span.into(),
+                        ty.span,
                         with_forced_trimmed_paths!(Cow::from(format!(
                             "type mismatch resolving `{}`",
                             self.tcx.short_string(
@@ -2015,52 +1887,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     _ => None,
                 }
             });
-
-            // Account for errors caused on a return type.
-            if let ObligationCauseCode::ReturnType = obligation.cause.code() {
-                let body = self.tcx.hir_body_owned_by(obligation.cause.body_def_id);
-                let mut visitor = ReturnsVisitor::default();
-                visitor.visit_body(&body);
-                if visitor.returns.is_empty()
-                    && let hir::ExprKind::Block(block, _) = body.value.kind
-                {
-                    // We likely have an attempt to unify `<Something as Trait>Assoc == ()`, but we
-                    // have no returned expression.
-                    let span = match block.stmts {
-                        [] => body.value.span,
-                        [.., stmt] => stmt.span,
-                    };
-                    if let Some(clause) = predicate.as_clause()
-                        && let ty::ClauseKind::Projection(projection) = clause.kind().skip_binder()
-                        && let Some(ty) = projection.term.as_type()
-                        && ty == self.tcx.types.unit
-                    {
-                        diag.span_label(span, "`()` returned here");
-                    }
-                } else if let Some(typeck) = &self.typeck_results {
-                    for expr in visitor.returns {
-                        let span = match expr.kind {
-                            hir::ExprKind::Closure(closure) => closure.fn_decl_span,
-                            _ => expr.span,
-                        };
-                        let msg = match typeck.expr_ty_adjusted_opt(expr) {
-                            Some(ty) => {
-                                let ty = self.tcx.short_string(ty, diag.long_ty_path());
-                                format!("`{ty}` returned here")
-                            }
-                            None => "value returned here".to_string(),
-                        };
-                        diag.span_label(span, msg);
-                        self.point_at_chain_in_return_position(
-                            obligation.cause.body_def_id,
-                            expr,
-                            typeck,
-                            obligation.param_env,
-                            &mut diag,
-                        );
-                    }
-                }
-            }
 
             self.note_type_err(
                 &mut diag,
@@ -2101,7 +1927,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
         with_forced_trimmed_paths! {
             if self.tcx.is_lang_item(projection_def_id, LangItem::FnOnceOutput) {
-                let (span, closure_span) = if let ty::Closure(def_id, _) = self_ty.kind() {
+                let (span, closure_span) = if let ty::Closure(def_id, _) = *self_ty.kind() {
                     let def_span = self.tcx.def_span(def_id);
                     if let Some(local_def_id) = def_id.as_local()
                         && let node = self.tcx.hir_node_by_def_id(local_def_id)
@@ -2133,7 +1959,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     (span, None)
                 };
                 let item = match self_ty.kind() {
-                    ty::FnDef(def, _) => self.tcx.item_name(def).to_string(),
+                    ty::FnDef(def, _) => self.tcx.item_name(*def).to_string(),
                     _ => self.tcx.short_string(self_ty, long_ty_path),
                 };
                 let expected_ty = self.tcx.short_string(expected_ty, long_ty_path);
@@ -2201,16 +2027,13 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 ty::Pat(..) => Some(22),
                 ty::UnsafeBinder(..) => Some(23),
                 ty::Placeholder(..) | ty::Bound(..) | ty::Infer(..) | ty::Error(_) => None,
-
-                // FIXME(scrabsha)
-                ty::View(..) => unimplemented!(),
             }
         }
 
         let strip_references = |mut t: Ty<'tcx>| -> Ty<'tcx> {
             loop {
                 match t.kind() {
-                    ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => t = inner,
+                    ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => t = *inner,
                     _ => break t,
                 }
             }
@@ -2297,14 +2120,13 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         }
     }
 
-    pub(crate) fn find_similar_impl_candidates(
+    pub(super) fn find_similar_impl_candidates(
         &self,
-        trait_def_id: DefId,
-        self_ty: Ty<'tcx>,
+        trait_pred: ty::PolyTraitClause<'tcx>,
     ) -> Vec<ImplCandidate<'tcx>> {
         let mut candidates: Vec<_> = self
             .tcx
-            .all_impls(trait_def_id)
+            .all_impls(trait_pred.def_id())
             .filter_map(|def_id| {
                 let imp = self.tcx.impl_trait_header(def_id);
                 if imp.polarity != ty::ImplPolarity::Positive
@@ -2314,9 +2136,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 }
                 let imp = imp.trait_ref.skip_binder();
 
-                self.fuzzy_match_tys(self_ty, imp.self_ty(), false).map(|similarity| {
-                    ImplCandidate { trait_ref: imp, similarity, impl_def_id: def_id }
-                })
+                self.fuzzy_match_tys(trait_pred.skip_binder().self_ty(), imp.self_ty(), false).map(
+                    |similarity| ImplCandidate { trait_ref: imp, similarity, impl_def_id: def_id },
+                )
             })
             .collect();
         if candidates.iter().any(|c| matches!(c.similarity, CandidateSimilarity::Exact { .. })) {
@@ -2402,7 +2224,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             if !self_ty.has_escaping_bound_vars() {
                 let self_ty = self.tcx.instantiate_bound_regions_with_erased(trait_pred.self_ty());
                 if let ty::Ref(_, inner_ty, _) = self_ty.kind()
-                    && self.can_eq(param_env, single.trait_ref.self_ty(), inner_ty)
+                    && self.can_eq(param_env, single.trait_ref.self_ty(), *inner_ty)
                     && !self.where_clause_expr_matches_failed_self_ty(obligation, self_ty)
                 {
                     // Avoid pointing at a nearby impl like `String: Borrow<str>` when the
@@ -2489,9 +2311,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
                     let traits = self.cmp_traits(
                         obligation_trait_ref.def_id(),
-                        &obligation_trait_ref.trait_ref.args.as_slice()[1..],
+                        &obligation_trait_ref.trait_ref.args[1..],
                         impl_trait_ref.def_id,
-                        &impl_trait_ref.args.as_slice()[1..],
+                        &impl_trait_ref.args[1..],
                     );
                     let traits_content = (traits.0.content(), traits.1.content());
                     let types = self.cmp(obligation_trait_ref.self_ty(), impl_trait_ref.self_ty());
@@ -2702,6 +2524,11 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             types.dedup();
             let all_types_equal = types.len() == 1;
 
+            let end = if candidates.len() <= 9 || self.tcx.sess.opts.verbose {
+                candidates.len()
+            } else {
+                8
+            };
             if candidates.len() < 5 {
                 let spans: Vec<_> =
                     candidates.iter().map(|&(_, def_id)| self.tcx.def_span(def_id)).collect();
@@ -2745,7 +2572,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 let mut tuple_min_arity = usize::MAX;
                 let mut tuple_max_arity = 0_usize;
                 let mut last_arity = None;
-                let mut all_tuples_cont_arity = true;
+                let mut all_types_tuples_cont_arity = true;
                 candidates.sort_by(|(c1, _), (c2, _)| {
                     if let ty::Tuple(tys1) = c1.self_ty().kind()
                         && let ty::Tuple(tys2) = c2.self_ty().kind()
@@ -2755,11 +2582,24 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                         std::cmp::Ordering::Equal
                     }
                 });
-
-                let mut candidate_names: Vec<String> = candidates
+                let candidate_names: Vec<String> = candidates
                     .iter()
                     .map(|(c, _)| {
                         if all_traits_equal {
+                            if all_types_tuples_cont_arity
+                                && let ty::Tuple(tys) = c.self_ty().kind()
+                                && last_arity.map_or(1, |a: usize| a.abs_diff(tys.len())) == 1
+                            {
+                                last_arity = Some(tys.len());
+                                if tys.len() > tuple_max_arity {
+                                    tuple_max_arity = tys.len();
+                                }
+                                if tys.len() < tuple_min_arity {
+                                    tuple_min_arity = tys.len();
+                                }
+                            } else {
+                                all_types_tuples_cont_arity = false;
+                            }
                             format!(
                                 "\n  {}",
                                 self.tcx.short_string(c.self_ty(), err.long_ty_path())
@@ -2781,120 +2621,28 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     })
                     .collect();
 
-                let mut all_tuples_impl_the_same_trait = true;
-                let mut last_tuple_trait_ref = None;
-
-                // Ensure that the following `ty::TraitRef` are pretty printing equivalent.
-                // We cannot simply use `a == b` because we want to exclude the SelfTy.
-                // We could compare their corresponding `def_id` and their corresponding `args[1..]`,
-                // However In cases like this one:
-                //   impl<T1, U> MyTrait<U> for (T1,) where T1: MyTrait<U> {}
-                //   impl<T1, T2, U> MyTrait<U> for (T1, T2) where T1: MyTrait<U> {}
-                //
-                // The `U` parameter can be either at position 1 or 2 or `n`. So we get two `ty::TraitRef`
-                // with the same `def_id` and with their corresponding `args[1..]` containing
-                // `GenericArgKind::Type(Ty::ParamTy)`. Because of this `U` parameter has not always the
-                // same position, indexes are different, so the corresponding `ParamTy` are different and
-                // for this reason, we cannot compare  `a.args[1..]` with `b.args[1..]` directly.
-                let are_same_trait_ref = |a: &TraitRef<'tcx>, b: &TraitRef<'tcx>| {
-                    a.def_id == b.def_id
-                        && a.args.as_slice()[1..].iter().zip(b.args.as_slice()[1..].iter()).all(
-                            |(a, b)| match (a.kind(), b.kind()) {
-                                (GenericArgKind::Type(t1), GenericArgKind::Type(t2))
-                                    if let (ty::Param(p1), ty::Param(p2)) =
-                                        (t1.kind(), t2.kind()) =>
-                                {
-                                    p1.name == p2.name
-                                }
-                                _ => a == b,
-                            },
-                        )
-                };
-                // `candidates` can contain only tuples or a variety of other types that include tuples.
-                // Find and locates tuples in `candidates` and computes some metrics: checks if they
-                // are continuous by arity, if so compute the min and the max arity of these tuples and
-                // check if they implement all the same trait or not.
-                let (tuples_candidates, tuples_range) = {
-                    let tuples_indexes: Vec<usize> = candidates
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, (c, _))| {
-                            if let ty::Tuple(tys) = c.self_ty().kind() {
-                                if all_tuples_cont_arity
-                                    && last_arity.map_or(1, |a: usize| a.abs_diff(tys.len())) == 1
-                                {
-                                    last_arity = Some(tys.len());
-                                    if tys.len() > tuple_max_arity {
-                                        tuple_max_arity = tys.len();
-                                    }
-                                    if tys.len() < tuple_min_arity {
-                                        tuple_min_arity = tys.len();
-                                    }
-                                    if all_tuples_impl_the_same_trait
-                                        && are_same_trait_ref(
-                                            last_tuple_trait_ref.map_or(c, |e: &TraitRef<'_>| e),
-                                            c,
-                                        )
-                                    {
-                                        last_tuple_trait_ref = Some(c);
-                                    } else {
-                                        all_tuples_impl_the_same_trait = false;
-                                    }
-                                } else {
-                                    all_tuples_cont_arity = false;
-                                }
-                                Some(idx)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    let (start, end) = (
-                        tuples_indexes.first().map_or_default(|idx| *idx),
-                        tuples_indexes.last().map_or_default(|idx| *idx + 1),
-                    );
-                    (&candidates[start..end], start..end)
-                };
-
-                // When all the types contained in `candidates` are tuples that are contiguous by arity
-                // and implement the same trait, or when there exists a subset of tuples in `candidates`
-                // that are contiguous by arity and implement the same trait, then the list of tuples can
-                // be factorized from `candidates_names`.
-                if !tuples_candidates.is_empty()
-                    && all_tuples_cont_arity
-                    && (all_traits_equal || all_tuples_impl_the_same_trait)
-                {
-                    let details = if tuple_min_arity == 0 {
+                let details = if all_traits_equal && all_types_tuples_cont_arity {
+                    if tuple_min_arity == 0 {
                         format!("up to tuples of arity {tuple_max_arity}")
-                    } else if !all_traits_equal {
-                        format!("for tuples of arity {tuple_min_arity} to {tuple_max_arity}")
                     } else {
                         format!(
                             "for tuples of arity {tuple_min_arity} up to and including {tuple_max_arity}"
                         )
-                    };
-                    let impl_trait = if all_traits_equal {
-                        String::new()
-                    } else {
-                        let c = tuples_candidates[0].0;
-                        format!(
-                            " implements `{}`",
-                            self.tcx.short_string(c.print_only_trait_path(), err.long_ty_path())
-                        )
-                    };
-                    let simplified_output = [
-                        // (T₁, T₂, …, Tₙ)
-                        format!("\n  `(T\u{2081}, T\u{2082}, …, T\u{2099})` {details}{impl_trait}"),
-                    ];
-                    candidate_names.splice(tuples_range, simplified_output);
-                }
-
-                let end = if candidate_names.len() <= 9 || self.tcx.sess.opts.verbose {
-                    candidate_names.len()
+                    }
                 } else {
-                    8
+                    String::new()
                 };
-
+                let (candidate_names, end) = if all_traits_equal && all_types_tuples_cont_arity {
+                    (
+                        vec![
+                            // (T₁, T₂, …, Tₙ)
+                            format!("\n  (T\u{2081}, T\u{2082}, …, T\u{2099}) {details}"),
+                        ],
+                        1,
+                    )
+                } else {
+                    (candidate_names, end)
+                };
                 let msg = if all_types_equal {
                     format!(
                         "`{}` implements trait `{}`",
@@ -3023,10 +2771,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         // the user might expect to be presented with. Instead this is
         // useful for less general traits.
         if peeled && !self.tcx.trait_is_auto(def_id) && self.tcx.as_lang_item(def_id).is_none() {
-            let impl_candidates = self.find_similar_impl_candidates(
-                trait_pred.def_id(),
-                trait_pred.self_ty().skip_binder(),
-            );
+            let impl_candidates = self.find_similar_impl_candidates(trait_pred);
             self.report_similar_impl_candidates(
                 &impl_candidates,
                 obligation,
@@ -3071,7 +2816,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
     ) -> bool {
         let get_trait_impls = |trait_def_id| {
             let mut trait_impls = vec![];
-            self.tcx.for_each_impl_reject_via_simplified_self_ty(
+            self.tcx.for_each_relevant_impl(
                 trait_def_id,
                 trait_pred.skip_binder().self_ty(),
                 |impl_def_id| {
@@ -3286,7 +3031,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     // FIXME(#155345): This should automatically
                     // handled by type folders instead of needing to do it
                     // manually here.
-                    ty::Alias(is_rigid, alias)
+                    &ty::Alias(is_rigid, alias)
                         if is_rigid == ty::IsRigid::Yes
                             && ty.has_type_flags(ty::TypeFlags::HAS_TY_PARAM) =>
                     {
@@ -3333,81 +3078,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         }
     }
 
-    fn suggest_remove_ref_for_closure(
-        &self,
-        err: &mut Diag<'_>,
-        obligation: &PredicateObligation<'tcx>,
-    ) {
-        if let ObligationCauseCode::FunctionArg { arg_hir_id, .. } = obligation.cause.code()
-            && let (_, Some(root_trait_pred)) =
-                obligation.cause.code().peel_derives_with_predicate()
-            && let Node::Expr(arg) = self.tcx.hir_node(*arg_hir_id)
-            && let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, _, _) = arg.kind
-        {
-            let mut obligation = obligation.clone();
-            // Error reporting may narrow the cause span to the borrow's operand.
-            // Use the whole argument so `suggest_remove_reference` can replace the borrow.
-            obligation.cause.span = arg.span;
-
-            self.suggest_remove_reference(&obligation, err, root_trait_pred);
-        }
-    }
-
-    /// Register when multiple obligations come from the same statement and only emit one.
-    ///
-    /// This can significantly reduce the number of `_: Sized` failures on method chains.
-    fn silence_redundant_cause(
-        &self,
-        err: &mut Diag<'_>,
-        obligation: &PredicateObligation<'tcx>,
-        root_obligation: &PredicateObligation<'tcx>,
-    ) {
-        let hir_id = match root_obligation.cause.code() {
-            ObligationCauseCode::WellFormed(WellFormedLoc::HirId(hir_id))
-            | ObligationCauseCode::VariableType(hir_id)
-            | ObligationCauseCode::WhereClauseInExpr(_, _, hir_id, _)
-            | ObligationCauseCode::SizedCallReturnType(hir_id) => *hir_id,
-            ObligationCauseCode::WellFormed(WellFormedLoc::Param { function, .. }) => {
-                self.tcx.local_def_id_to_hir_id(*function)
-            }
-            _ => return,
-        };
-
-        // The lifetimes for different sub-expressions would be different inference variables.
-        let pred = self.tcx.erase_and_anonymize_regions(obligation.predicate);
-
-        // Registering the expression itself is necessary to catch tail expressions and literals.
-        if let Some(preds) = self.reported_hir_errors.borrow().get(&hir_id)
-            && preds.contains(&pred)
-        {
-            err.downgrade_to_delayed_bug();
-        } else {
-            self.reported_hir_errors.borrow_mut().entry(hir_id).or_default().insert(pred);
-        }
-
-        // Look for the expression's parent statement, bail otherwise. We'll register the predicate
-        // against the statement's HirId.
-        for (_, node) in self.tcx.hir_parent_iter(hir_id) {
-            let hir_id = match node {
-                hir::Node::LetStmt(stmt) => stmt.hir_id,
-                hir::Node::Stmt(stmt) => stmt.hir_id,
-                hir::Node::Crate(_)
-                | hir::Node::Item(_)
-                | hir::Node::ImplItem(_)
-                | hir::Node::TraitItem(_) => break,
-                _ => continue,
-            };
-            if let Some(preds) = self.reported_hir_errors.borrow().get(&hir_id)
-                && preds.contains(&pred)
-            {
-                err.downgrade_to_delayed_bug();
-            } else {
-                self.reported_hir_errors.borrow_mut().entry(hir_id).or_default().insert(pred);
-            }
-            break;
-        }
-    }
-
     pub fn note_obligation_cause(
         &self,
         err: &mut Diag<'_>,
@@ -3442,7 +3112,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     .tcx
                     .resolutions(())
                     .paths_matching_assoc_types
-                    .contains(&ParentlessSpan::new(span))
+                    .contains(&span.with_parent(None))
             {
                 err.subdiagnostic(AssocTypeWithSameName { span: span.shrink_to_lo() });
             }
@@ -3461,7 +3131,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 return true;
             }
             if let ty::Adt(def, args) = self_ty.kind()
-                && let [arg] = &args.as_slice()
+                && let [arg] = &args[..]
                 && let ty::GenericArgKind::Type(ty) = arg.kind()
                 && let ty::Adt(inner_def, _) = ty.kind()
                 && inner_def == def
@@ -3520,7 +3190,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 trait_ref.args.type_at(0),
                 assume,
             ),
-            Answer::Yes,
+            rustc_transmute::Answer::Yes,
         );
 
         // If the normalized check unexpectedly passes, fall back to root obligation for reporting.
@@ -3541,6 +3211,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         trait_pred: ty::PolyTraitClause<'tcx>,
         span: Span,
     ) -> GetSafeTransmuteErrorAndReason {
+        use rustc_transmute::Answer;
         self.probe(|_| {
             // We don't assemble a transmutability candidate for types that are generic
             // and we should have ambiguity for types that still have non-region infer.
@@ -3577,61 +3248,69 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             {
                 Answer::No(reason) => {
                     let safe_transmute_explanation = match reason {
-                        Reason::SrcIsNotYetSupported => {
+                        rustc_transmute::Reason::SrcIsNotYetSupported => {
                             format!("analyzing the transmutability of `{src}` is not yet supported")
                         }
-                        Reason::DstIsNotYetSupported => {
+                        rustc_transmute::Reason::DstIsNotYetSupported => {
                             format!("analyzing the transmutability of `{dst}` is not yet supported")
                         }
-                        Reason::DstIsBitIncompatible => {
+                        rustc_transmute::Reason::DstIsBitIncompatible => {
                             format!(
                                 "at least one value of `{src}` isn't a bit-valid value of `{dst}`"
                             )
                         }
-                        Reason::DstUninhabited => {
+                        rustc_transmute::Reason::DstUninhabited => {
                             format!("`{dst}` is uninhabited")
                         }
-                        Reason::DstMayHaveSafetyInvariants => {
+                        rustc_transmute::Reason::DstMayHaveSafetyInvariants => {
                             format!("`{dst}` may carry safety invariants")
                         }
-                        Reason::DstIsTooBig => {
+                        rustc_transmute::Reason::DstIsTooBig => {
                             format!("the size of `{src}` is smaller than the size of `{dst}`")
                         }
-                        Reason::DstRefIsTooBig { src, src_size, dst, dst_size } => {
+                        rustc_transmute::Reason::DstRefIsTooBig {
+                            src,
+                            src_size,
+                            dst,
+                            dst_size,
+                        } => {
                             format!(
                                 "the size of `{src}` ({src_size} bytes) \
                         is smaller than that of `{dst}` ({dst_size} bytes)"
                             )
                         }
-                        Reason::SrcSizeOverflow => {
+                        rustc_transmute::Reason::SrcSizeOverflow => {
                             format!(
                                 "values of the type `{src}` are too big for the target architecture"
                             )
                         }
-                        Reason::DstSizeOverflow => {
+                        rustc_transmute::Reason::DstSizeOverflow => {
                             format!(
                                 "values of the type `{dst}` are too big for the target architecture"
                             )
                         }
-                        Reason::DstHasStricterAlignment { src_min_align, dst_min_align } => {
+                        rustc_transmute::Reason::DstHasStricterAlignment {
+                            src_min_align,
+                            dst_min_align,
+                        } => {
                             format!(
                                 "the minimum alignment of `{src}` ({src_min_align}) should be \
                                  greater than that of `{dst}` ({dst_min_align})"
                             )
                         }
-                        Reason::DstIsMoreUnique => {
+                        rustc_transmute::Reason::DstIsMoreUnique => {
                             format!(
                                 "`{src}` is a shared reference, but `{dst}` is a unique reference"
                             )
                         }
                         // Already reported by rustc
-                        Reason::TypeError => {
+                        rustc_transmute::Reason::TypeError => {
                             return GetSafeTransmuteErrorAndReason::Silent;
                         }
-                        Reason::SrcLayoutUnknown => {
+                        rustc_transmute::Reason::SrcLayoutUnknown => {
                             format!("`{src}` has an unknown layout")
                         }
-                        Reason::DstLayoutUnknown => {
+                        rustc_transmute::Reason::DstLayoutUnknown => {
                             format!("`{dst}` has an unknown layout")
                         }
                     };
@@ -3665,7 +3344,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         found_ty: Ty<'tcx>,
         self_ty: Ty<'tcx>,
     ) -> Option<Ty<'tcx>> {
-        let ty::Ref(region, inner_ty, mutbl) = found_ty.kind() else {
+        let ty::Ref(region, inner_ty, mutbl) = *found_ty.kind() else {
             return None;
         };
 
@@ -3795,10 +3474,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             );
         } else if !suggested && trait_predicate.polarity() == ty::ClausePolarity::Positive {
             // Can't show anything else useful, try to find similar impls.
-            let impl_candidates = self.find_similar_impl_candidates(
-                trait_predicate.def_id(),
-                trait_predicate.self_ty().skip_binder(),
-            );
+            let impl_candidates = self.find_similar_impl_candidates(trait_predicate);
             if !self.report_similar_impl_candidates(
                 &impl_candidates,
                 obligation,
@@ -3856,12 +3532,12 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         }
 
         // Note any argument mismatches
-        let ty::Tuple(given) = params.skip_binder().kind() else {
+        let ty::Tuple(given) = *params.skip_binder().kind() else {
             return;
         };
 
         let expected_ty = trait_pred.skip_binder().trait_ref.args.type_at(1);
-        let ty::Tuple(expected) = expected_ty.kind() else {
+        let ty::Tuple(expected) = *expected_ty.kind() else {
             return;
         };
 
@@ -3869,10 +3545,10 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             // Note number of types that were expected and given
             err.note(format!(
                 "expected a closure taking {} argument{}, but one taking {} argument{} was given",
-                expected.len(),
-                pluralize!(expected.len()),
                 given.len(),
                 pluralize!(given.len()),
+                expected.len(),
+                pluralize!(expected.len()),
             ));
             return;
         }
@@ -3890,110 +3566,12 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             // Print type mismatch
             let (expected_args, given_args) = self.cmp(expected_ty, given_ty);
             err.note_expected_found(
-                "type with signature",
+                "a closure with signature",
                 expected_args,
-                &format!(
-                    "{} with signature",
-                    trait_pred.self_ty().skip_binder().prefix_string(self.tcx)
-                ),
+                "a closure with signature",
                 given_args,
             );
-            if let ty::Closure(..) = given_ty.kind() {
-                err.note("clsoure");
-            }
-            if let ty::FnPtr(sig, _) = expected_ty.kind() {
-                self.check_closure_lifetime_mismatch(
-                    err,
-                    trait_pred.def_id(),
-                    sig.inputs_and_output().skip_binder(),
-                    trait_pred.skip_binder().trait_ref.args,
-                );
-            }
         }
-    }
-
-    /// When the mismatched trait is an Fn-trait and the self type is a closure with
-    /// unannotated parameters, suggest adding explicit type annotations.
-    ///
-    /// This turns the confusing lifetime-generality error into an actionable hint, e.g.:
-    ///
-    /// ```text
-    /// |buf|  →  |buf: &mut [u8]|
-    /// ```
-    pub fn check_closure_lifetime_mismatch(
-        &self,
-        err: &mut Diag<'_>,
-        trait_def_id: DefId,
-        expected_input_tys: &[Ty<'tcx>],
-        actual_args: ty::GenericArgs<'tcx>,
-    ) {
-        if !self.tcx.is_fn_trait(trait_def_id) {
-            return;
-        }
-        let actual_self_ty = self.deeply_resolve_ignoring_regions(
-            ty::TraitRef::new_from_args(self.tcx, trait_def_id, actual_args).self_ty(),
-        );
-        let ty::Closure(closure_def_id, _) = actual_self_ty.kind() else { return };
-        let Some(local_def_id) = closure_def_id.as_local() else { return };
-        let hir::Node::Expr(hir::Expr { kind: hir::ExprKind::Closure(closure), .. }) =
-            self.tcx.hir_node_by_def_id(local_def_id)
-        else {
-            return;
-        };
-        let body = self.tcx.hir_body(closure.body);
-        let suggestions: Vec<_> = body
-            .params
-            .iter()
-            .zip(expected_input_tys)
-            .filter_map(|(param, ty)| {
-                // ty_span == pat.span means no explicit type annotation was written.
-                if param.ty_span == param.pat.span && ty.is_suggestable(self.tcx, false) {
-                    Some((param.pat.span.shrink_to_hi(), format!(": {ty}")))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !suggestions.is_empty() {
-            let msg = if suggestions.len() == 1 {
-                "consider adding an explicit type annotation to the closure's argument"
-            } else {
-                "consider adding explicit type annotations to the closure's arguments"
-            };
-            err.multipart_suggestion(msg, suggestions, Applicability::MaybeIncorrect);
-        }
-    }
-
-    fn infer_closure_origin(
-        &self,
-        closure_def_id: DefId,
-    ) -> Option<(Span, rustc_middle::hir::place::Place<'tcx>)> {
-        let typeck_results = self.typeck_results.as_ref()?;
-        let local_def_id = closure_def_id.as_local()?;
-        let hir_id = self.tcx.local_def_id_to_hir_id(local_def_id);
-        typeck_results.closure_kind_origins().get(hir_id).cloned()
-    }
-
-    fn report_ref_to_fn_once_error(
-        &self,
-        closure_def_id: DefId,
-        trait_prefix: &'static str,
-        kind_origin: Option<(Span, rustc_middle::hir::place::Place<'tcx>)>,
-        cause_span: Span,
-    ) -> Diag<'a> {
-        let origin = kind_origin.or_else(|| self.infer_closure_origin(closure_def_id));
-
-        let err = RefToFnOnce {
-            cause_span,
-            trait_prefix,
-            fn_once_label: origin.map(|(span, place)| ClosureFnOnceLabel {
-                span,
-                place: ty::place_to_string_for_capture(self.tcx, &place),
-                trait_prefix,
-            }),
-        };
-
-        self.dcx().create_err(err)
     }
 
     fn report_closure_error(
@@ -4019,7 +3597,12 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
         // Additional context information explaining why the closure only implements
         // a particular trait.
-        let origin = kind_origin.or_else(|| self.infer_closure_origin(closure_def_id));
+        let origin = kind_origin.or_else(|| {
+            let typeck_results = self.typeck_results.as_ref()?;
+            let local_def_id = closure_def_id.as_local()?;
+            let hir_id = self.tcx.local_def_id_to_hir_id(local_def_id);
+            typeck_results.closure_kind_origins().get(hir_id).cloned()
+        });
 
         match (found_kind, origin) {
             (ty::ClosureKind::FnOnce, Some((span, place))) => {
@@ -4038,7 +3621,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             }
             _ => {}
         }
-
         self.dcx().create_err(err)
     }
 
@@ -4050,7 +3632,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         terr: TypeError<'tcx>,
     ) -> Diag<'a> {
         let self_ty = found_trait_ref.self_ty();
-        let (cause, terr) = if let ty::Closure(def_id, _) = self_ty.kind() {
+        let (cause, terr) = if let ty::Closure(def_id, _) = *self_ty.kind() {
             (
                 ObligationCause::dummy_with_span(self.tcx.def_span(def_id)),
                 TypeError::CyclicTy(self_ty),
@@ -4078,7 +3660,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         expected_trait_ref.self_ty().error_reported()?;
         let found_trait_ty = found_trait_ref.self_ty();
 
-        let found_did = match found_trait_ty.kind() {
+        let found_did = match *found_trait_ty.kind() {
             ty::Closure(did, _) | ty::FnDef(did, _) | ty::Coroutine(did, ..) => Some(did),
             _ => None,
         };
@@ -4402,7 +3984,8 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         obligation: &PredicateObligation<'tcx>,
         span: Span,
     ) -> Result<Diag<'a>, ErrorGuaranteed> {
-        if !self.tcx.features().generic_const_exprs() && !self.tcx.features().gca() {
+        if !self.tcx.features().generic_const_exprs() && !self.tcx.features().gca_min_const_items()
+        {
             let guar = self
                 .dcx()
                 .struct_span_err(span, "constant expression depends on a generic parameter")

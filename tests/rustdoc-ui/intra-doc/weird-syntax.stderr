@@ -162,7 +162,6 @@ LL | /// [x][Clone  []
    |      ^ no item named `x` in scope
    |
    = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
-   = help: if you intended to link to external documentation, add a link reference definition: `[x]: https://...`
 
 error: incompatible link kind for `Clone`
   --> $DIR/weird-syntax.rs:91:10
@@ -219,7 +218,6 @@ LL | /// [w](Clone  ()
    |      ^ no item named `w` in scope
    |
    = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
-   = help: if you intended to link to external documentation, add a link reference definition: `[w]: https://...`
 
 error: unresolved link to `w`
   --> $DIR/weird-syntax.rs:112:6
@@ -228,7 +226,6 @@ LL | /// [w](Clone  \()
    |      ^ no item named `w` in scope
    |
    = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
-   = help: if you intended to link to external documentation, add a link reference definition: `[w]: https://...`
 
 error: unresolved link to `w`
   --> $DIR/weird-syntax.rs:115:6
@@ -237,7 +234,6 @@ LL | /// [w](Clone  \))
    |      ^ no item named `w` in scope
    |
    = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
-   = help: if you intended to link to external documentation, add a link reference definition: `[w]: https://...`
 
 error: unresolved link to `cln`
   --> $DIR/weird-syntax.rs:120:10
@@ -246,7 +242,6 @@ LL | /// The [cln][] link here is going to be unresolved, because `Clone()` gets
    |          ^^^ no item named `cln` in scope
    |
    = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
-   = help: if you intended to link to external documentation, add a link reference definition: `[cln]: https://...`
 
 error: unresolved link to `cln`
   --> $DIR/weird-syntax.rs:123:6
@@ -255,7 +250,6 @@ LL | /// [cln]: Clone()
    |      ^^^ no item named `cln` in scope
    |
    = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
-   = help: if you intended to link to external documentation, add a link reference definition: `[cln]: https://...`
 
 error: incompatible link kind for `Clone`
   --> $DIR/weird-syntax.rs:129:12

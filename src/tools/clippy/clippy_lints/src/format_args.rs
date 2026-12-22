@@ -27,7 +27,7 @@ use rustc_errors::SuggestionStyle::{CompletelyHidden, ShowCode};
 use rustc_hir::{Expr, ExprKind};
 use rustc_lint::{LateContext, LateLintPass, LintContext as _, impl_lint_pass};
 use rustc_middle::ty::adjustment::{Adjust, Adjustment, DerefAdjustKind};
-use rustc_middle::ty::{self, GenericArg, TraitRef, Ty, TyCtxt, Unnormalized, Upcast as _};
+use rustc_middle::ty::{self, GenericArg, List, TraitRef, Ty, TyCtxt, Unnormalized, Upcast as _};
 use rustc_span::edition::Edition::Edition2021;
 use rustc_span::{BytePos, Pos as _, Span, Symbol};
 use rustc_trait_selection::infer::TyCtxtInferExt as _;
@@ -341,7 +341,7 @@ impl<'tcx> LateLintPass<'tcx> for FormatArgs<'tcx> {
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
         if let Some(macro_call) = root_macro_call_first_node(cx, expr)
             && is_format_macro(cx, macro_call.def_id)
-            && let Some(mut format_args) = self.format_args.get(cx, expr, macro_call.expn)
+            && let Some(format_args) = self.format_args.get(cx, expr, macro_call.expn)
         {
             let mut linter = FormatArgsExpr {
                 cx,
@@ -358,34 +358,8 @@ impl<'tcx> LateLintPass<'tcx> for FormatArgs<'tcx> {
             linter.check_trailing_comma();
             linter.check_templates();
 
-            if !self.msrv.meets(cx, msrvs::FORMAT_ARGS_CAPTURE) {
-                return;
-            }
-
-            let mut uninlined_queue = vec![];
-            loop {
-                if linter.check_uninlined_args() {
-                    break;
-                }
-
-                uninlined_queue.extend(self.format_args.get_nested(format_args));
-                if let Some(inner_format_args) = uninlined_queue.pop() {
-                    format_args = inner_format_args;
-
-                    linter = FormatArgsExpr {
-                        cx,
-                        expr,
-                        macro_call: &macro_call,
-                        format_args,
-                        ignore_mixed: self.ignore_mixed,
-                        msrv: &self.msrv,
-                        ty_msrv_map: &self.ty_msrv_map,
-                        has_derived_debug: &mut self.has_derived_debug,
-                        has_pointer_format: &mut self.has_pointer_format,
-                    };
-                } else {
-                    break;
-                }
+            if self.msrv.meets(cx, msrvs::FORMAT_ARGS_CAPTURE) {
+                linter.check_uninlined_args();
             }
         }
     }
@@ -533,7 +507,7 @@ impl<'tcx> FormatArgsExpr<'_, 'tcx> {
         if let Some(placeholder_span) = placeholder.span
             && *options != FormatOptions::default()
             && let ty = self.cx.typeck_results().expr_ty(arg).peel_refs()
-            && ty.is_lang_item(self.cx.tcx, LangItem::FormatArguments)
+            && ty.is_lang_item(self.cx, LangItem::FormatArguments)
         {
             span_lint_and_then(
                 self.cx,
@@ -601,16 +575,16 @@ impl<'tcx> FormatArgsExpr<'_, 'tcx> {
         }
     }
 
-    fn check_uninlined_args(&self) -> bool {
+    fn check_uninlined_args(&self) {
         if self.format_args.span.from_expansion() {
-            return false;
+            return;
         }
         if self.macro_call.span.edition() < Edition2021
             && (is_panic(self.cx, self.macro_call.def_id) || is_assert_macro(self.cx, self.macro_call.def_id))
         {
             // panic!, assert!, and debug_assert! before 2021 edition considers a single string argument as
             // non-format
-            return false;
+            return;
         }
 
         let mut fixes = Vec::new();
@@ -621,12 +595,12 @@ impl<'tcx> FormatArgsExpr<'_, 'tcx> {
         // Example of an un-inlinable format:  print!("{}{1}", foo, 2)
         for (pos, usage) in self.format_arg_positions() {
             if !self.check_one_arg(pos, usage, &mut fixes) {
-                return !fixes.is_empty();
+                return;
             }
         }
 
         if fixes.is_empty() {
-            return false;
+            return;
         }
 
         // multiline span display suggestion is sometimes broken: https://github.com/rust-lang/rust/pull/102729#discussion_r988704308
@@ -636,8 +610,8 @@ impl<'tcx> FormatArgsExpr<'_, 'tcx> {
             .any(|(span, _)| self.cx.sess().source_map().is_multiline(*span));
 
         // Suggest removing each argument only once, for example in `format!("{0} {0}", arg)`.
-        fixes.sort_unstable_by_key(|(span, _)| span.lo_hi());
-        fixes.dedup_by_key(|(span, _)| span.lo_hi());
+        fixes.sort_unstable_by_key(|(span, _)| *span);
+        fixes.dedup_by_key(|(span, _)| *span);
 
         span_lint_and_then(
             self.cx,
@@ -653,8 +627,6 @@ impl<'tcx> FormatArgsExpr<'_, 'tcx> {
                 );
             },
         );
-
-        true
     }
 
     fn check_one_arg(&self, pos: &FormatArgPosition, usage: FormatParamUsage, fixes: &mut Vec<(Span, String)>) -> bool {
@@ -853,7 +825,7 @@ impl<'tcx> FormatArgsExpr<'_, 'tcx> {
         let ty = tcx.normalize_erasing_regions(typing_env, Unnormalized::new_wip(ty));
         match ty.kind() {
             ty::RawPtr(..) | ty::FnPtr(..) | ty::FnDef(..) => true,
-            ty::Ref(_, t, _) | ty::Slice(t) | ty::Array(t, _) => self.has_pointer_debug(t, depth),
+            ty::Ref(_, t, _) | ty::Slice(t) | ty::Array(t, _) => self.has_pointer_debug(*t, depth),
             ty::Tuple(ts) => ts.iter().any(|t| self.has_pointer_debug(t, depth)),
             ty::Adt(adt, args) => {
                 match self.has_pointer_format.entry(ty) {
@@ -900,7 +872,7 @@ fn make_ty_msrv_map(tcx: TyCtxt<'_>) -> FxHashMap<Ty<'_>, Option<RustcVersion>> 
         .into_iter()
         .filter_map(|(name, feature)| {
             tcx.get_diagnostic_item(name).map(|def_id| {
-                let ty = Ty::new_adt(tcx, tcx.adt_def(def_id), ty::GenericArgs::empty());
+                let ty = Ty::new_adt(tcx, tcx.adt_def(def_id), List::empty());
                 (ty, feature)
             })
         })

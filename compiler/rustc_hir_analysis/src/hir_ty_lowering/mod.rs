@@ -15,7 +15,7 @@
 //! [^1]: This includes types, lifetimes / regions, constants in type positions,
 //! trait references and bounds.
 
-pub(crate) mod bounds;
+mod bounds;
 mod cmse;
 mod dyn_trait;
 pub mod errors;
@@ -42,10 +42,11 @@ use rustc_infer::traits::DynCompatibilityViolation;
 use rustc_lint_defs::builtin::AMBIGUOUS_ASSOCIATED_ITEMS;
 use rustc_macros::{TypeFoldable, TypeVisitable};
 use rustc_middle::middle::stability::AllowUnstable;
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{
-    self, Const, FnSigKind, GenericArgKind, GenericParamDefKind, IncludeSizedImplicitBounds,
-    LitToConstInput, Ty, TyCtxt, TypeSuperFoldable, TypeVisitableExt, TypingMode, Unnormalized,
-    Upcast, const_lit_matches_ty, fold_regions,
+    self, Const, FnSigKind, GenericArgKind, GenericArgsRef, GenericParamDefKind, LitToConstInput,
+    Ty, TyCtxt, TypeSuperFoldable, TypeVisitableExt, TypingMode, Unnormalized, Upcast,
+    const_lit_matches_ty, fold_regions,
 };
 use rustc_session::diagnostics::feature_err;
 use rustc_span::def_id::{LocalModId, ModId};
@@ -207,7 +208,7 @@ pub trait HirTyLowerer<'tcx> {
         item_def_id: DefId,
         item_segment: &hir::PathSegment<'_>,
         poly_trait_ref: ty::PolyTraitRef<'tcx>,
-    ) -> Result<(DefId, ty::GenericArgs<'tcx>), ErrorGuaranteed>;
+    ) -> Result<(DefId, GenericArgsRef<'tcx>), ErrorGuaranteed>;
 
     fn lower_fn_sig(
         &self,
@@ -309,7 +310,7 @@ pub enum PermitVariants {
 enum TypeRelativePath<'tcx> {
     AssocItem(ty::AliasTerm<'tcx>),
     Variant { adt: Ty<'tcx>, variant_did: DefId },
-    Ctor { ctor_def_id: DefId, args: ty::GenericArgs<'tcx> },
+    Ctor { ctor_def_id: DefId, args: GenericArgsRef<'tcx> },
 }
 
 /// New-typed boolean indicating whether explicit late-bound lifetimes
@@ -442,14 +443,14 @@ impl<'tcx> ForbidParamUsesFolder<'tcx> {
         }
         if matches!(self.context, ForbidParamContext::ConstArgument) {
             if self.tcx.features().gca_const_items() {
-                diag.help("consider wrapping the expression in the `gca!` macro");
+                diag.help("consider factoring the expression into a `type const` item and use it as the const argument instead");
             } else if self.tcx.features().gca_min_const_items() {
-                diag.help("add `#![feature(gca_const_items)]` and wrap the expression in the `gca!` macro");
+                diag.help("add `#![feature(gca_const_items)]` and extract the expression into a `type const` item");
             } else if self.tcx.sess.is_nightly_build() {
                 diag.help(
                     "add `#![feature(generic_const_exprs)]` to allow generic const expressions",
                 );
-                diag.help("alternatively, you can use `#![feature(gca_const_items)]` and wrap the expression in the `gca!` macro");
+                diag.help("alternatively, you can use `#![feature(gca_const_items)]` and extract the expression into a `type const` item");
             }
         }
         diag.emit_err()
@@ -632,7 +633,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         span: Span,
         def_id: DefId,
         item_segment: &hir::PathSegment<'_>,
-    ) -> ty::GenericArgs<'tcx> {
+    ) -> GenericArgsRef<'tcx> {
         let (args, _) = self.lower_generic_args_of_path(span, def_id, &[], item_segment, None);
         if let Some(c) = item_segment.args().constraints.first() {
             prohibit_assoc_item_constraint(self, c, Some((def_id, item_segment, span)));
@@ -659,7 +660,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
     /// 2. The path in question is the path to the trait `std::ops::Index`,
     ///    which will have been resolved to a `def_id`
     /// 3. The `generic_args` contains info on the `<...>` contents. The `usize` type
-    ///    parameters are returned in the `GenericArgs`
+    ///    parameters are returned in the `GenericArgsRef`
     /// 4. Associated item constraints like `Output = u32` are contained in `generic_args.constraints`.
     ///
     /// Note that the type listing given here is *exactly* what the user provided.
@@ -672,7 +673,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
     ///
     /// We have the parent args are the args for the parent trait:
     /// `[Vec<u8>, u8]` and `generic_args` are the arguments for the associated
-    /// type itself: `['a]`. The returned `GenericArgs` concatenates these two
+    /// type itself: `['a]`. The returned `GenericArgsRef` concatenates these two
     /// lists: `[Vec<u8>, u8, 'a]`.
     #[instrument(level = "debug", skip(self, span), ret)]
     pub(crate) fn lower_generic_args_of_path(
@@ -682,7 +683,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         parent_args: &[ty::GenericArg<'tcx>],
         segment: &hir::PathSegment<'_>,
         self_ty: Option<Ty<'tcx>>,
-    ) -> (ty::GenericArgs<'tcx>, GenericArgCountResult) {
+    ) -> (GenericArgsRef<'tcx>, GenericArgCountResult) {
         // If the type is parameterized by this region, then replace this
         // region with the current anon region binding (in other words,
         // whatever & would get replaced with).
@@ -903,15 +904,10 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         span: Span,
         item_def_id: DefId,
         item_segment: &hir::PathSegment<'_>,
-        parent_args: ty::GenericArgs<'tcx>,
-    ) -> ty::GenericArgs<'tcx> {
-        let (args, _) = self.lower_generic_args_of_path(
-            span,
-            item_def_id,
-            parent_args.as_slice(),
-            item_segment,
-            None,
-        );
+        parent_args: GenericArgsRef<'tcx>,
+    ) -> GenericArgsRef<'tcx> {
+        let (args, _) =
+            self.lower_generic_args_of_path(span, item_def_id, parent_args, item_segment, None);
         if let Some(c) = item_segment.args().constraints.first() {
             prohibit_assoc_item_constraint(self, c, Some((item_def_id, item_segment, span)));
         }
@@ -1027,7 +1023,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
 
         let constraints = segment.args().constraints;
 
-        if transient && (!generic_args.as_slice()[1..].is_empty() || !constraints.is_empty()) {
+        if transient && (!generic_args[1..].is_empty() || !constraints.is_empty()) {
             // Since the bound won't be present in the middle::ty IR as established above, any
             // arguments or constraints won't be checked for well-formedness in later passes.
             //
@@ -1655,7 +1651,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                     || {
                         let trait_ref =
                             ty::Binder::dummy(trait_ref.instantiate_identity().skip_norm_wip());
-                        traits::supertraits(tcx, trait_ref).map(Unnormalized::skip_norm_wip)
+                        traits::supertraits(tcx, trait_ref)
                     },
                     AssocItemQSelf::SelfTyAlias,
                     assoc_tag,
@@ -1665,7 +1661,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                 )?
             }
             (
-                ty::Param(_),
+                &ty::Param(_),
                 Res::SelfTyParam { trait_: param_did } | Res::Def(DefKind::TyParam, param_did),
             ) => self.probe_single_ty_param_bound_for_assoc_item(
                 param_did.expect_local(),
@@ -1970,7 +1966,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         trait_segment: Option<&hir::PathSegment<'_>>,
         item_segment: &hir::PathSegment<'_>,
         assoc_tag: ty::AssocTag,
-    ) -> Result<(DefId, ty::GenericArgs<'tcx>), ErrorGuaranteed> {
+    ) -> Result<(DefId, GenericArgsRef<'tcx>), ErrorGuaranteed> {
         let tcx = self.tcx();
 
         let trait_def_id = tcx.parent(item_def_id);
@@ -2389,43 +2385,6 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         self.check_param_uses_if_mcg(ct, tcx.hir_span(path_hir_id), false)
     }
 
-    /// Lowers a call-argument expression into a ty::Const for an arg position
-    /// const param.
-    pub fn lower_const_arg_expr(&self, expr: &hir::Expr<'_>, ty: Ty<'tcx>) -> Const<'tcx> {
-        let tcx = self.tcx();
-        match expr.kind {
-            hir::ExprKind::Lit(lit) => {
-                self.lower_const_arg_literal(&lit.node, false, ty, expr.span)
-            }
-            hir::ExprKind::Unary(
-                hir::UnOp::Neg,
-                hir::Expr { kind: hir::ExprKind::Lit(lit), .. },
-            ) => self.lower_const_arg_literal(&lit.node, true, ty, expr.span),
-            hir::ExprKind::Path(hir::QPath::Resolved(_, hir::Path { res: Res::Local(_), .. })) => {
-                Const::new_error(tcx, self.dcx().span_err(expr.span, "Path error"))
-            }
-            hir::ExprKind::Path(hir::QPath::Resolved(maybe_qself, path)) => {
-                let opt_self_ty = maybe_qself.as_ref().map(|qself| self.lower_ty(qself));
-                self.lower_resolved_const_path(opt_self_ty, path, expr.hir_id)
-            }
-            hir::ExprKind::Path(hir::QPath::TypeRelative(hir_self_ty, segment)) => {
-                let self_ty = self.lower_ty(hir_self_ty);
-                self.lower_type_relative_const_path(
-                    self_ty,
-                    hir_self_ty,
-                    segment,
-                    expr.hir_id,
-                    expr.span,
-                )
-                .unwrap_or_else(|guard| Const::new_error(tcx, guard))
-            }
-            _ => Const::new_error(
-                tcx,
-                self.dcx().span_err(expr.span, "Some other variant we dont support"),
-            ),
-        }
-    }
-
     /// Lower a [`hir::ConstArg`] to a (type-level) [`ty::Const`].
     #[instrument(skip(self), level = "debug")]
     pub fn lower_const_arg(&self, const_arg: &hir::ConstArg<'_>, ty: Ty<'tcx>) -> Const<'tcx> {
@@ -2440,13 +2399,8 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
             // up as a region variable in mir borrowck. It would also be somewhat concerning if
             // hir typeck was using equality but mir borrowck wound up using subtyping as that could
             // result in a non-infer in hir typeck but a region variable in borrowck.
-            //
-            // Late-bound regions, like the elided one in `fn foo(_: S<{}>)`, would escape once fed
-            // as the anon const's `type_of`. Vars bound inside the type itself are fine.
             if tcx.features().generic_const_parameter_types()
-                && (ty.has_free_regions()
-                    || ty.has_erased_regions()
-                    || ty.has_escaping_bound_vars())
+                && (ty.has_free_regions() || ty.has_erased_regions())
             {
                 let e = self.dcx().span_err(
                     const_arg.span,
@@ -2534,7 +2488,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
 
         let elem_ty = match ty.kind() {
             ty::Array(elem_ty, _) => elem_ty,
-            ty::Error(e) => return Const::new_error(tcx, e),
+            ty::Error(e) => return Const::new_error(tcx, *e),
             _ => {
                 let e = tcx
                     .dcx()
@@ -2546,14 +2500,14 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         let elems = array_expr
             .elems
             .iter()
-            .map(|elem| self.lower_const_arg(elem, elem_ty))
+            .map(|elem| self.lower_const_arg(elem, *elem_ty))
             .collect::<Vec<_>>();
 
         // The array len passed in the type might be an infer var, or a const param, or it could
         // just be an incorrect constant. So, construct the resulting valtree's type based on the
         // provided syntax rather than the expected type. The surrounding typeck will catch any
         // mismatches.
-        let valtree_ty = Ty::new_array(tcx, elem_ty, elems.len() as u64);
+        let valtree_ty = Ty::new_array(tcx, *elem_ty, elems.len() as u64);
         let valtree = ty::ValTree::from_branches(tcx, elems);
         ty::Const::new_value(tcx, valtree, valtree_ty)
     }
@@ -2587,7 +2541,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         &self,
         hir_id: HirId,
         qpath: hir::QPath<'_>,
-        args: &[hir::ConstArg<'_>],
+        args: &[&hir::ConstArg<'_>],
         span: Span,
     ) -> Const<'tcx> {
         let tcx = self.tcx();
@@ -2627,16 +2581,16 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
 
         let (adt_def, adt_args, variant_did) = match value.ty.kind() {
             ty::FnDef(def_id, fn_args)
-                if let DefKind::Ctor(CtorOf::Variant, _) = tcx.def_kind(def_id) =>
+                if let DefKind::Ctor(CtorOf::Variant, _) = tcx.def_kind(*def_id) =>
             {
-                let parent_did = tcx.parent(def_id);
+                let parent_did = tcx.parent(*def_id);
                 let enum_did = tcx.parent(parent_did);
                 (tcx.adt_def(enum_did), fn_args, parent_did)
             }
             ty::FnDef(def_id, fn_args)
-                if let DefKind::Ctor(CtorOf::Struct, _) = tcx.def_kind(def_id) =>
+                if let DefKind::Ctor(CtorOf::Struct, _) = tcx.def_kind(*def_id) =>
             {
-                let parent_did = tcx.parent(def_id);
+                let parent_did = tcx.parent(*def_id);
                 (tcx.adt_def(parent_did), fn_args, parent_did)
             }
             _ => {
@@ -2688,7 +2642,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
 
     fn lower_const_arg_tup(
         &self,
-        exprs: &[hir::ConstArg<'_>],
+        exprs: &[&hir::ConstArg<'_>],
         ty: Ty<'tcx>,
         span: Span,
     ) -> Const<'tcx> {
@@ -2704,7 +2658,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
 
         let tys = match ty.kind() {
             ty::Tuple(tys) => tys,
-            ty::Error(e) => return Const::new_error(tcx, e),
+            ty::Error(e) => return Const::new_error(tcx, *e),
             _ => {
                 let e =
                     tcx.dcx().span_err(span, format!("expected `{}`, found {}", ty, found_tuple()));
@@ -2731,7 +2685,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         &self,
         hir_id: HirId,
         qpath: hir::QPath<'_>,
-        inits: &[hir::ConstArgExprField<'_>],
+        inits: &[&hir::ConstArgExprField<'_>],
         span: Span,
     ) -> Const<'tcx> {
         // FIXME(mgca): try to deduplicate this function with
@@ -3166,7 +3120,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         })
     }
 
-    /// `alias_const` is a const item used in the type system. Checks if that's OK.
+    /// `def_id` is a const item used in the type system. Checks if that's OK.
     fn check_const_item_in_type_system(
         &self,
         alias_const: ty::AliasConstKind<'tcx>,
@@ -3241,12 +3195,12 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         let result_ty = match &hir_ty.kind {
             hir::TyKind::InferDelegation(infer) => self.lower_delegation_ty(*infer),
             hir::TyKind::Slice(ty) => Ty::new_slice(tcx, self.lower_ty(ty)),
-            hir::TyKind::Ptr(ty, mutbl) => Ty::new_ptr(tcx, self.lower_ty(ty), *mutbl),
-            hir::TyKind::Ref(region, ty, mutbl) => {
+            hir::TyKind::Ptr(mt) => Ty::new_ptr(tcx, self.lower_ty(mt.ty), mt.mutbl),
+            hir::TyKind::Ref(region, mt) => {
                 let r = self.lower_lifetime(region, RegionInferReason::Reference);
                 debug!(?r);
-                let t = self.lower_ty(ty);
-                Ty::new_ref(tcx, r, t, *mutbl)
+                let t = self.lower_ty(mt.ty);
+                Ty::new_ref(tcx, r, t, mt.mutbl)
             }
             hir::TyKind::Never => tcx.types.never,
             hir::TyKind::Tup(fields) => {
@@ -3331,13 +3285,12 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                     PredicateFilter::All,
                     OverlappingAsssocItemConstraints::Allowed,
                 );
-                self.add_implicit_bounds(
+                self.add_implicit_sizedness_bounds(
                     &mut bounds,
                     self_ty,
                     hir_bounds,
                     ImpliedBoundsContext::AssociatedTypeOrImplTrait,
                     hir_ty.span,
-                    IncludeSizedImplicitBounds::Yes,
                 );
                 self.register_trait_ascription_bounds(bounds, hir_ty.hir_id, hir_ty.span);
                 self_ty
@@ -3635,7 +3588,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                 tcx,
                 dcx.span_err(ty_span, format!("could not resolve fields of `{ty}`")),
             ),
-            ty::Error(err) => Ty::new_error(tcx, err),
+            ty::Error(err) => Ty::new_error(tcx, *err),
             ty::Bool
             | ty::Char
             | ty::Int(_)
@@ -3670,9 +3623,6 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                 tcx,
                 dcx.span_err(ty_span, format!("type `{ty}` is not yet supported in `field_of!`")),
             ),
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -3871,7 +3821,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         &self,
         ctor_def_id: DefId,
         ctor_of: CtorOf,
-        args: ty::GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
     ) -> Const<'tcx> {
         let tcx = self.tcx();
         let parent_did = tcx.parent(ctor_def_id);
@@ -3916,30 +3866,33 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         }
 
         // Step 2: check that the viewed type is a struct.
-        let (ty::Adt(def, args) | ty::View(def, args, _)) = inner_ty.kind() else {
-            let guar = self.dcx().emit_err(diagnostics::OnlyStructsCanBeViewedNonAdt {
-                ty: inner_ty,
-                span: ty_span,
-            });
-            return Ty::new_error(self.tcx(), guar);
-        };
+        let variant = match inner_ty.kind() {
+            ty::Adt(def, _) if def.is_struct() => def.non_enum_variant(),
 
-        if !def.is_struct() {
-            let guar = self.dcx().emit_err(diagnostics::OnlyStructsCanBeViewedAdt {
-                ty: inner_ty,
-                span: ty_span,
-                article: def.article(),
-                kind: def.descr(),
-            });
-            return Ty::new_error(self.tcx(), guar);
-        }
+            ty::Adt(def, _) => {
+                let guar = self.dcx().emit_err(diagnostics::OnlyStructsCanBeViewedAdt {
+                    ty: inner_ty,
+                    span: ty_span,
+                    article: def.article(),
+                    kind: def.descr(),
+                });
+                return Ty::new_error(self.tcx(), guar);
+            }
+
+            _ => {
+                let guar = self.dcx().emit_err(diagnostics::OnlyStructsCanBeViewedNonAdt {
+                    ty: inner_ty,
+                    span: ty_span,
+                });
+                return Ty::new_error(self.tcx(), guar);
+            }
+        };
 
         // Step 3: check that every viewed field exists.
         let mut viewed_indices = Vec::with_capacity(viewed_fields.len());
         let mut error = None;
         for field in viewed_fields {
-            let Some((field_idx, _)) = def
-                .non_enum_variant()
+            let Some((_, field)) = variant
                 .fields
                 .iter_enumerated()
                 .find(|(_, f)| f.ident(self.tcx()).normalize_to_macros_2_0() == field)
@@ -3950,12 +3903,13 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                 continue;
             };
 
-            viewed_indices.push(field_idx);
+            viewed_indices.push(field);
         }
         if let Some(guar) = error {
             return Ty::new_error(self.tcx(), guar);
         }
 
-        Ty::new_view(self.tcx(), def, args, &viewed_indices)
+        // FIXME(scrabsha): actually lower view types.
+        inner_ty
     }
 }

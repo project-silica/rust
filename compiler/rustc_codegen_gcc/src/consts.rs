@@ -4,26 +4,26 @@ use std::ops::Range;
 use gccjit::{FnAttribute, VarAttribute, Visibility};
 use gccjit::{Function, GlobalKind, LValue, RValue, ToRValue, Type};
 use rustc_abi::{self as abi, Align, HasDataLayout, Primitive, Size, WrappingRange};
-use rustc_attr_ir::Linkage;
 use rustc_codegen_ssa::traits::{
     BaseTypeCodegenMethods, ConstCodegenMethods, StaticCodegenMethods,
 };
+use rustc_hir::attrs::Linkage;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_log::tracing::trace;
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
 use rustc_middle::mir::interpret::{
-    self, ConstAllocation, CtfeProvenance, ErrorHandled, Scalar as InterpScalar, read_target_uint,
+    self, Allocation, ConstAllocation, CtfeProvenance, ErrorHandled, Scalar as InterpScalar,
+    read_target_uint,
 };
 use rustc_middle::mono::MonoItem;
-use rustc_middle::ty::Instance;
-use rustc_middle::ty::layout::{HasTypingEnv as _, LayoutOf};
+use rustc_middle::ty::layout::LayoutOf;
+use rustc_middle::ty::{self, Instance};
 use rustc_span::def_id::DefId;
 use rustc_span::{bug, span_bug};
 
 use crate::common::bytes_type_in_context;
 use crate::context::CodegenCx;
-use crate::diagnostics::SymbolAlreadyDefined;
 use crate::type_::struct_attributes;
 use crate::type_of::LayoutGccExt;
 
@@ -65,18 +65,14 @@ impl<'gcc, 'tcx> StaticCodegenMethods for CodegenCx<'gcc, 'tcx> {
         let cv = const_alloc_to_gcc(self, alloc);
         let align = alloc.inner().align;
 
-        if let Some(&mut (variable, ref mut global_align)) =
-            self.const_globals.borrow_mut().get_mut(&cv)
-        {
-            // `set_alignment` replaces the alignment, which is on the global's type and thus not
-            // reported by `get_alignment`: only raise it, or a smaller use would lower it.
-            if align > *global_align
-                && let Some(global_variable) = self.global_lvalues.borrow().get(&variable)
-            {
-                global_variable.set_alignment(align.bytes() as i32);
-                *global_align = align;
+        if let Some(variable) = self.const_globals.borrow().get(&cv) {
+            if let Some(global_variable) = self.global_lvalues.borrow().get(variable) {
+                let alignment = align.bits() as i32;
+                if alignment > global_variable.get_alignment() {
+                    global_variable.set_alignment(alignment);
+                }
             }
-            return variable;
+            return *variable;
         }
         let global_value = self.static_addr_of_mut(cv, align, kind);
         #[cfg(feature = "master")]
@@ -85,7 +81,7 @@ impl<'gcc, 'tcx> StaticCodegenMethods for CodegenCx<'gcc, 'tcx> {
             .get(&global_value)
             .expect("`static_addr_of_mut` did not add the global to `self.global_lvalues`")
             .global_set_readonly();
-        self.const_globals.borrow_mut().insert(cv, (global_value, align));
+        self.const_globals.borrow_mut().insert(cv, global_value);
         global_value
     }
 
@@ -108,7 +104,7 @@ impl<'gcc, 'tcx> StaticCodegenMethods for CodegenCx<'gcc, 'tcx> {
         let is_thread_local = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
         let global = self.get_static_inner(def_id, val_llty);
 
-        assert_eq!(
+        debug_assert_eq!(
             global.to_rvalue().get_type(),
             val_llty,
             "`predefine_static` declared this global with a type its initializer does not have"
@@ -117,7 +113,12 @@ impl<'gcc, 'tcx> StaticCodegenMethods for CodegenCx<'gcc, 'tcx> {
         // NOTE: Alignment from attributes has already been applied to the allocation.
         set_global_alignment(self, global, alloc.align);
 
-        global.global_set_initializer_rvalue(value);
+        // A common symbol is storage the linker allocates and zero-fills, so giving the definition
+        // an initializer — even an all-zero one — takes it back out of `.comm`. A non-zero one is
+        // kept: the symbol is then an ordinary definition, which is what GCC does with it too.
+        if attrs.linkage != Some(Linkage::Common) || !is_zero_initializer(alloc) {
+            global.global_set_initializer_rvalue(value);
+        }
 
         // As an optimization, all shared statics which do not have interior
         // mutability are placed into read-only memory.
@@ -256,7 +257,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         let gcc_type = if nested {
             self.type_i8()
         } else {
-            let ty = instance.ty(self.tcx, self.typing_env());
+            let ty = instance.ty(self.tcx, ty::TypingEnv::fully_monomorphized());
             self.layout_of(ty).gcc_type(self)
         };
 
@@ -278,7 +279,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
                  statics defined in the same CGU, but did not for `{:?}`",
             def_id
         );
-        let sym = self.symbol_name(instance);
+        let sym = self.tcx.symbol_name(instance).name;
         let fn_attrs = self.tcx.codegen_fn_attrs(def_id);
 
         let global = if def_id.is_local() && !self.tcx.is_foreign_item(def_id) {
@@ -304,7 +305,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
 
             global
         } else {
-            check_and_apply_linkage(self, def_id, fn_attrs, gcc_type, sym)
+            check_and_apply_linkage(self, fn_attrs, gcc_type, sym)
         };
 
         if !def_id.is_local() {
@@ -364,28 +365,16 @@ fn alloc_fields(cx: &CodegenCx<'_, '_>, alloc: &interpret::Allocation) -> Vec<Al
         assert_eq!(offset as usize as u64, offset);
         let offset = offset as usize;
         if offset > next_offset {
-            push_byte_runs(&mut fields, next_offset..offset);
+            fields.push(AllocField::Bytes { range: next_offset..offset });
         }
         fields.push(AllocField::Pointer { offset, prov });
         next_offset = offset + pointer_size;
     }
     if alloc.len() >= next_offset {
-        push_byte_runs(&mut fields, next_offset..alloc.len());
+        fields.push(AllocField::Bytes { range: next_offset..alloc.len() });
     }
 
     fields
-}
-
-/// `gcc_jit_context_new_array_from_bytes` rejects runs of `i32::MAX` bytes or more.
-const MAX_BYTE_RUN_LEN: usize = i32::MAX as usize - 1;
-
-fn push_byte_runs(fields: &mut Vec<AllocField>, range: Range<usize>) {
-    let mut start = range.start;
-    while range.end - start > MAX_BYTE_RUN_LEN {
-        fields.push(AllocField::Bytes { range: start..start + MAX_BYTE_RUN_LEN });
-        start += MAX_BYTE_RUN_LEN;
-    }
-    fields.push(AllocField::Bytes { range: start..range.end });
 }
 
 /// The type [`const_alloc_to_gcc`] gives `alloc`, computed without building any rvalue.
@@ -469,6 +458,17 @@ pub(crate) fn const_alloc_to_gcc_uncached<'gcc>(
     cx.const_struct(&llvals, true)
 }
 
+/// Whether this allocation is all zeroes, and so needs no initializer to be spelled out.
+fn is_zero_initializer(alloc: &Allocation) -> bool {
+    alloc.provenance().ptrs().is_empty()
+        // This `inspect` is okay: it is within the bounds of the allocation, there is no provenance
+        // to misread, and it does not affect interpreter execution.
+        && alloc
+            .inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.size().bytes_usize())
+            .iter()
+            .all(|&byte| byte == 0)
+}
+
 fn codegen_static_initializer<'gcc, 'tcx>(
     cx: &CodegenCx<'gcc, 'tcx>,
     def_id: DefId,
@@ -479,7 +479,6 @@ fn codegen_static_initializer<'gcc, 'tcx>(
 
 fn check_and_apply_linkage<'gcc, 'tcx>(
     cx: &CodegenCx<'gcc, 'tcx>,
-    def_id: DefId,
     attrs: &CodegenFnAttrs,
     gcc_type: Type<'gcc>,
     sym: &str,
@@ -487,12 +486,10 @@ fn check_and_apply_linkage<'gcc, 'tcx>(
     let is_tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
     if let Some(linkage) = attrs.import_linkage {
         // Whatever the flavour, an import is an undefined reference to a symbol defined elsewhere.
-        let already_declared = cx.get_declared_value(sym).is_some();
         let global1 = cx.declare_global_with_linkage(sym, cx.type_i8(), GlobalKind::Imported);
 
         // Only `extern_weak` lets the symbol stay unresolved, in which case it reads as null.
-        // Making an existing declaration weak would also weaken its other uses, or its definition.
-        if linkage == Linkage::ExternalWeak && !already_declared {
+        if linkage == Linkage::ExternalWeak {
             #[cfg(feature = "master")]
             global1.add_attribute(VarAttribute::Weak);
         }
@@ -505,14 +502,13 @@ fn check_and_apply_linkage<'gcc, 'tcx>(
         // zero.
         let real_name =
             format!("_rust_extern_with_linkage_{:016x}_{sym}", cx.tcx.stable_crate_id(LOCAL_CRATE));
-        let global2 = cx
-            .define_global(&real_name, gcc_type, GlobalKind::Internal, is_tls, attrs.link_section)
-            .unwrap_or_else(|| {
-                cx.tcx.dcx().emit_fatal(SymbolAlreadyDefined {
-                    span: cx.tcx.def_span(def_id),
-                    symbol_name: sym,
-                })
-            });
+        let global2 = cx.define_global(
+            &real_name,
+            gcc_type,
+            GlobalKind::Internal,
+            is_tls,
+            attrs.link_section,
+        );
         let value = cx.const_ptrcast(global1.get_address(None), gcc_type);
         global2.global_set_initializer_rvalue(value);
         global2

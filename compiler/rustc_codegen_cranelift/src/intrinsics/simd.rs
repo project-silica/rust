@@ -3,6 +3,7 @@
 use cranelift_codegen::ir::immediates::Offset32;
 use rustc_abi::Endian;
 use rustc_middle::ty::SimdAlign;
+use rustc_middle::ty::consts::ConstExt;
 
 use super::*;
 use crate::prelude::*;
@@ -21,7 +22,7 @@ fn report_simd_type_validation_error(
 pub(super) fn codegen_simd_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     intrinsic: Symbol,
-    generic_args: GenericArgs<'tcx>,
+    generic_args: GenericArgsRef<'tcx>,
     args: &[Spanned<mir::Operand<'tcx>>],
     ret: CPlace<'tcx>,
     target: BasicBlock,
@@ -505,7 +506,7 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
                 let b_lane = b.value_lane(fx, lane).load_scalar(fx);
                 let c_lane = c.value_lane(fx, lane).load_scalar(fx);
 
-                let res_lane = if lane_ty.kind() == ty::Float(FloatTy::F16) {
+                let res_lane = if *lane_ty.kind() == ty::Float(FloatTy::F16) {
                     codegen_f16_f128::fma_f16(fx, a_lane, b_lane, c_lane)
                 } else {
                     fx.bcx.ins().fma(a_lane, b_lane, c_lane)

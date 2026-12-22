@@ -172,9 +172,7 @@ macro_rules! make_mir_visitor {
                     StatementKind::SetDiscriminant { place, .. } => {
                         self.visit_place(place, PlaceContext::MUTATING, location);
                     }
-                    StatementKind::StorageLive(local)
-                    | StatementKind::StorageDead(local)
-                    | StatementKind::StorageAlloc(local) => {
+                    StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
                         self.visit_local(local, PlaceContext::NON_USE, location);
                     }
                     StatementKind::AscribeUserType { place, projections, variance: _ } => {

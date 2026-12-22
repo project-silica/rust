@@ -1,11 +1,11 @@
 error: expected one of `!`, `(`, `+`, `::`, `:`, or `<`, found `{`
-  --> $DIR/test-infra-fails-properly.rs:17:20
+  --> $DIR/test-infra-fails-properly.rs:15:20
    |
 LL |             forall { }
    |                    ^ expected one of `!`, `(`, `+`, `::`, `:`, or `<`
 
 error: expected one of `!`, `(`, `+`, `::`, `:`, or `<`, found `{`
-  --> $DIR/test-infra-fails-properly.rs:26:20
+  --> $DIR/test-infra-fails-properly.rs:24:20
    |
 LL |             forall { }
    |                    ^ expected one of `!`, `(`, `+`, `::`, `:`, or `<`
@@ -15,14 +15,6 @@ error: expected lifetime, found keyword `for`
    |
 LL |         T: for<'b> Trait<'b>,
    |            ^^^ expected lifetime
-
-error[E0403]: the name `'a` is already used for a generic parameter in this item's generic parameters
-  --> $DIR/test-infra-fails-properly.rs:122:16
-   |
-LL |         forall<'a> {},
-   |                -- first use of `'a`
-LL |         forall<'a> {},
-   |                ^^ already used
 
 error[E0658]: only lifetime parameters can be used in this context
   --> $DIR/test-infra-fails-properly.rs:48:16
@@ -35,7 +27,7 @@ LL |         forall<T> where T: 'a {
    = note: this compiler was built on YYYY-MM-DD; consider upgrading it if it is out of date
 
 error: higher-ranked lifetime bound could not be satisfied
-  --> $DIR/test-infra-fails-properly.rs:9:9
+  --> $DIR/test-infra-fails-properly.rs:7:9
    |
 LL |         'a: 'b
    |         ^^^^^^
@@ -47,18 +39,10 @@ LL |         dyn for<'b> Trait<'b>: 'a,
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: it is a (dyn for<'b> Trait<'b> + 'static)
-   = note: and here it is `Debug`ged :3 dyn [Binder { value: Trait(Trait<'b>), bound_vars: [Region(BrNamed(DefId(0:17 ~ test_infra_fails_properly[2377]::{test_binder_constraints#1}::'b)))] }] + 'static
-
-error: the lhs of a forall where clause must be an alias, placeholder, or lifetime
-  --> $DIR/test-infra-fails-properly.rs:48:9
-   |
-LL |         forall<T> where T: 'a {
-   |         ^^^^^^
-   |
-   = note: the bad clause is {type error}: 'a
+   = note: and here it is `Debug`ged :3 dyn [Binder { value: Trait(Trait<'b>), bound_vars: [Region(BrNamed(DefId(0:11 ~ test_infra_fails_properly[2377]::{test_binder_constraints#1}::'b)))] }] + 'static
 
 error: the lhs of a ty outlives must be a placeholder
-  --> $DIR/test-infra-fails-properly.rs:51:13
+  --> $DIR/test-infra-fails-properly.rs:50:13
    |
 LL |             T: 'a,
    |             ^^^^^
@@ -67,95 +51,33 @@ LL |             T: 'a,
    = note: and here it is `Debug`ged :3 {type error}
 
 error: forall expect clause failed
-  --> $DIR/test-infra-fails-properly.rs:64:17
+  --> $DIR/test-infra-fails-properly.rs:63:17
    |
 LL |                 'b: 'c,
    |                 ^^^^^^
    |
 note: constraint from here
-  --> $DIR/test-infra-fails-properly.rs:59:9
+  --> $DIR/test-infra-fails-properly.rs:58:9
    |
 LL |         forall<'a> where 'b: 'a {
    |         ^^^^^^
-   = note: expected: or {
-               'c/#1: 'b/#0,
-               'b/#0: 'c/#1,
-           }
-   = note: actual: or {
-               'c/#1: 'b/#0,
-               'c/#1: 'static,
-           }
+   = note: expected: RegionOutlives(
+               'b/#0,
+               'c/#1,
+               $DIR/test-infra-fails-properly.rs:63:17: 63:23 (#0),
+           )
+   = note: actual: RegionOutlives(
+               'c/#1,
+               'static,
+               $DIR/test-infra-fails-properly.rs:58:9: 58:15 (#0),
+           )
 
 error: bound type test binder constraint must be alias (it's a AliasTyOutlivesViaEnv)
-  --> $DIR/test-infra-fails-properly.rs:73:15
+  --> $DIR/test-infra-fails-properly.rs:72:15
    |
 LL |         for<> T: 'a
    |               ^
 
-error: the lhs of a forall where clause must be an alias, placeholder, or lifetime
-  --> $DIR/test-infra-fails-properly.rs:80:9
-   |
-LL |         forall<'b> where Struct<'a>: 'b {
-   |         ^^^^^^
-   |
-   = note: the bad clause is for<'b> Struct<'a>: 'b
+error: aborting due to 9 previous errors
 
-error: all implied bounds of clauses must themselves be included in the where clause of a forall
-  --> $DIR/test-infra-fails-properly.rs:80:9
-   |
-LL |         forall<'b> where Struct<'a>: 'b {
-   |         ^^^^^^
-   |
-   = note: missing clause is for<'b> 'a: 'b
-
-error: forall expect clause failed
-  --> $DIR/test-infra-fails-properly.rs:91:13
-   |
-LL |             ambiguity
-   |             ^^^^^^^^^
-   |
-   = note: expected: ambiguity
-   = note: actual: true
-
-error: forall expect clause failed
-  --> $DIR/test-infra-fails-properly.rs:99:9
-   |
-LL |         forall<'a> where 'a: 'static {
-   |         ^^^^^^
-   |
-note: constraint from here
-  --> $DIR/test-infra-fails-properly.rs:99:9
-   |
-LL |         forall<'a> where 'a: 'static {
-   |         ^^^^^^
-   = note: expected: true
-   = note: actual: ambiguity
-
-error: unable to satisfy constraints involving placeholders due to unknown implied bounds
-  --> $DIR/test-infra-fails-properly.rs:99:9
-   |
-LL |         forall<'a> where 'a: 'static {
-   |         ^^^^^^
-
-error: unable to satisfy constraints involving placeholders due to unknown implied bounds
-  --> $DIR/test-infra-fails-properly.rs:110:9
-   |
-LL |         forall<'a> where 'a: 'static {
-   |         ^^^^^^
-
-error: unable to satisfy constraints because it cannot be proven
-  --> $DIR/test-infra-fails-properly.rs:138:9
-   |
-LL |         forall<'a> {
-   |         ^^^^^^
-
-error: unable to satisfy constraints because it cannot be proven
-  --> $DIR/test-infra-fails-properly.rs:157:9
-   |
-LL |         forall<'a> {
-   |         ^^^^^^
-
-error: aborting due to 19 previous errors
-
-Some errors have detailed explanations: E0403, E0658.
-For more information about an error, try `rustc --explain E0403`.
+For more information about this error, try `rustc --explain E0658`.

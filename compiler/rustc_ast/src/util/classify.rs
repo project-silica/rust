@@ -144,7 +144,6 @@ pub fn leading_labeled_expr(mut expr: &ast::Expr) -> bool {
             | MacCall(..)
             | Match(_, _, MatchKind::Prefix)
             | OffsetOf(..)
-            | RawHandle(..)
             | Paren(..)
             | Path(..)
             | Range(None, _, _)
@@ -159,8 +158,7 @@ pub fn leading_labeled_expr(mut expr: &ast::Expr) -> bool {
             | Yeet(..)
             | Yield(..)
             | UnsafeBinderCast(..)
-            | Gca(..)
-            | Rescope(..)
+            | GcaMacro(..)
             | Err(..)
             | Dummy => return false,
         }
@@ -220,7 +218,7 @@ pub fn expr_trailing_brace(mut expr: &ast::Expr) -> Option<TrailingBrace<'_>> {
                 break (mac.args.delim == Delimiter::Brace).then_some(TrailingBrace::MacCall(mac));
             }
 
-            InlineAsm(_) | OffsetOf(_, _) | RawHandle(_) | IncludedBytes(_) | FormatArgs(_) => {
+            InlineAsm(_) | OffsetOf(_, _) | IncludedBytes(_) | FormatArgs(_) => {
                 // These should have been denied pre-expansion.
                 break None;
             }
@@ -246,8 +244,7 @@ pub fn expr_trailing_brace(mut expr: &ast::Expr) -> Option<TrailingBrace<'_>> {
             | Try(_)
             | Yeet(None)
             | UnsafeBinderCast(..)
-            | Gca(..)
-            | Rescope(..)
+            | GcaMacro(..)
             | Err(_)
             | Dummy => {
                 break None;
@@ -265,10 +262,10 @@ fn type_trailing_braced_mac_call(mut ty: &ast::Ty) -> Option<&ast::MacCall> {
                 break (mac.args.delim == Delimiter::Brace).then_some(mac);
             }
 
-            ast::TyKind::Ptr(inner_ty, _)
-            | ast::TyKind::Ref(_, inner_ty, _)
-            | ast::TyKind::PinnedRef(_, inner_ty, _) => {
-                ty = inner_ty;
+            ast::TyKind::Ptr(mut_ty)
+            | ast::TyKind::Ref(_, mut_ty)
+            | ast::TyKind::PinnedRef(_, mut_ty) => {
+                ty = &mut_ty.ty;
             }
 
             ast::TyKind::UnsafeBinder(binder) => {
@@ -310,7 +307,7 @@ fn type_trailing_braced_mac_call(mut ty: &ast::Ty) -> Option<&ast::MacCall> {
             | ast::TyKind::Pat(..)
             | ast::TyKind::FieldOf(..)
             | ast::TyKind::View(..)
-            | ast::TyKind::Gca(..)
+            | ast::TyKind::GcaMacro(..)
             | ast::TyKind::Dummy
             | ast::TyKind::Err(..) => break None,
         }

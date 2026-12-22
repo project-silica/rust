@@ -5,11 +5,10 @@ LL |         pub use super::foo;
    |                 ^^^^^^^^^^
    |
 note: consider marking `foo` as `pub` in the imported module
-  --> $DIR/reexports.rs:4:5
+  --> $DIR/reexports.rs:8:17
    |
-LL | mod a {
-LL |     fn foo() {}
-   |     ^^^^^^^^^^^
+LL |         pub use super::foo;
+   |                 ^^^^^^^^^^
 
 error[E0603]: module import `foo` is private
   --> $DIR/reexports.rs:36:22

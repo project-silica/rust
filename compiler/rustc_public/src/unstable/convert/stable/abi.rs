@@ -10,11 +10,10 @@ use rustc_target::callconv;
 
 use crate::IndexedVal;
 use crate::abi::{
-    AddressSpace, ArgAbi, ArgAttributeFlags, ArgAttributes, ArgExtension, CallConvention,
-    CastTarget, FieldsShape, FloatLength, FnAbi, IndirectMode, IntegerLength, IntegerType, Layout,
-    LayoutShape, NumScalableVectors, PassMode, Primitive, Reg, RegKind, ReprFlags, ReprOptions,
-    Scalar, TagEncoding, TyAndLayout, Uniform, ValueRepr, VariantFields, VariantsShape,
-    WrappingRange,
+    AddressSpace, ArgAbi, ArgAttributes, ArgExtension, CallConvention, CastTarget, FieldsShape,
+    FloatLength, FnAbi, IndirectMode, IntegerLength, IntegerType, Layout, LayoutShape,
+    NumScalableVectors, PassMode, Primitive, Reg, RegKind, ReprFlags, ReprOptions, Scalar,
+    TagEncoding, TyAndLayout, Uniform, ValueRepr, VariantFields, VariantsShape, WrappingRange,
 };
 use crate::compiler_interface::BridgeTys;
 use crate::target::MachineSize as Size;
@@ -75,7 +74,7 @@ impl<'tcx> Stable<'tcx> for rustc_abi::LayoutData<rustc_abi::FieldIdx, rustc_abi
             fields: self.fields.stable(tables, cx),
             variants: self.variants.stable(tables, cx),
             value_repr: self.backend_repr.stable(tables, cx),
-            abi_align: self.align.stable(tables, cx),
+            abi_align: self.align.abi.stable(tables, cx),
             size: self.size.stable(tables, cx),
         }
     }
@@ -90,15 +89,7 @@ impl<'tcx> Stable<'tcx> for callconv::FnAbi<'tcx, ty::Ty<'tcx>> {
         cx: &CompilerCtxt<'cx, BridgeTys>,
     ) -> Self::T {
         assert!(self.args.len() >= self.fixed_count as usize);
-        assert!(
-            !self.c_variadic
-                || matches!(
-                    self.conv,
-                    CanonAbi::C
-                        | CanonAbi::X86(X86Call::SysV64 | X86Call::Win64)
-                        | CanonAbi::Arm(ArmCall::Aapcs)
-                )
-        );
+        assert!(!self.c_variadic || matches!(self.conv, CanonAbi::C));
         FnAbi {
             args: self.args.as_ref().stable(tables, cx),
             ret: self.ret.stable(tables, cx),
@@ -197,15 +188,12 @@ impl<'tcx> Stable<'tcx> for callconv::PassMode {
             callconv::PassMode::Cast { pad_i32_count, cast } => {
                 PassMode::Cast { pad_i32_count: *pad_i32_count, cast: cast.stable(tables, cx) }
             }
-            callconv::PassMode::Indirect { attrs, address_space, mode } => PassMode::Indirect {
-                attrs: attrs.stable(tables, cx),
-                address_space: address_space.stable(tables, cx),
-                mode: mode.stable(tables, cx),
-            },
-            callconv::PassMode::IndirectUnsized { attrs, meta_attrs } => {
-                PassMode::IndirectUnsized {
+            callconv::PassMode::Indirect { attrs, meta_attrs, address_space, mode } => {
+                PassMode::Indirect {
                     attrs: attrs.stable(tables, cx),
-                    meta_attrs: meta_attrs.stable(tables, cx),
+                    meta_attrs: meta_attrs.map(|a| a.stable(tables, cx)),
+                    address_space: address_space.stable(tables, cx),
+                    mode: mode.stable(tables, cx),
                 }
             }
         }
@@ -256,7 +244,6 @@ impl<'tcx> Stable<'tcx> for rustc_abi::Reg {
             kind: match self.kind {
                 rustc_abi::RegKind::Integer => RegKind::Integer,
                 rustc_abi::RegKind::Float => RegKind::Float,
-                rustc_abi::RegKind::PpcF128 => RegKind::Float,
                 rustc_abi::RegKind::Vector { .. } => RegKind::Vector,
             },
             size: Size::from_bits(self.size.bits_usize()),
@@ -273,27 +260,10 @@ impl<'tcx> Stable<'tcx> for callconv::ArgAttributes {
         _: &CompilerCtxt<'cx, BridgeTys>,
     ) -> Self::T {
         ArgAttributes {
-            regular: ArgAttributeFlags {
-                captures_none: self.regular.contains(callconv::ArgAttribute::CapturesNone),
-                captures_address: self.regular.contains(callconv::ArgAttribute::CapturesAddress),
-                captures_read_only: self.regular.contains(callconv::ArgAttribute::CapturesReadOnly),
-                no_alias: self.regular.contains(callconv::ArgAttribute::NoAlias),
-                non_null: self.regular.contains(callconv::ArgAttribute::NonNull),
-                read_only: self.regular.contains(callconv::ArgAttribute::ReadOnly),
-                in_reg: self.regular.contains(callconv::ArgAttribute::InReg),
-                no_undef: self.regular.contains(callconv::ArgAttribute::NoUndef),
-                writable: self.regular.contains(callconv::ArgAttribute::Writable),
-                no_free: self.regular.contains(callconv::ArgAttribute::NoFree),
-            },
-            // FIXME: Preserve with_assumption value.
             arg_ext: match self.arg_ext {
-                None => ArgExtension::None,
-                Some(callconv::ArgExtension { is_signed: false, with_assumption: _ }) => {
-                    ArgExtension::Zext
-                }
-                Some(callconv::ArgExtension { is_signed: true, with_assumption: _ }) => {
-                    ArgExtension::Sext
-                }
+                callconv::ArgExtension::None => ArgExtension::None,
+                callconv::ArgExtension::Zext => ArgExtension::Zext,
+                callconv::ArgExtension::Sext => ArgExtension::Sext,
             },
             pointee_size: Size::from_bits(self.pointee_size.bits_usize()),
             pointee_align: self.pointee_align.map(|a| a.bytes()),
@@ -473,7 +443,6 @@ impl<'tcx> Stable<'tcx> for rustc_abi::Primitive {
         cx: &CompilerCtxt<'cx, BridgeTys>,
     ) -> Self::T {
         match self {
-            rustc_abi::Primitive::Bool => Primitive::Bool,
             rustc_abi::Primitive::Int(length, signed) => {
                 Primitive::Int { length: length.stable(tables, cx), signed: *signed }
             }
@@ -516,9 +485,7 @@ impl<'tcx> Stable<'tcx> for rustc_abi::Float {
             rustc_abi::Float::F16B => FloatLength::F16B,
             rustc_abi::Float::F32 => FloatLength::F32,
             rustc_abi::Float::F64 => FloatLength::F64,
-            rustc_abi::Float::X87F80 => FloatLength::X87F80,
             rustc_abi::Float::F128 => FloatLength::F128,
-            rustc_abi::Float::PpcF128 => FloatLength::PpcF128,
         }
     }
 }

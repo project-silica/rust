@@ -5,9 +5,9 @@ use core::iter;
 use hir::def_id::LocalDefId;
 use itertools::Itertools;
 use rustc_ast::util::parser::ExprPrecedence;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::packed::Pu128;
 use rustc_errors::{Applicability, Diag, MultiSpan, listify, msg};
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def::{CtorKind, CtorOf, DefKind, Res};
 use rustc_hir::intravisit::Visitor;
 use rustc_hir::{
@@ -18,14 +18,13 @@ use rustc_hir::{
 use rustc_hir_analysis::hir_ty_lowering::HirTyLowerer;
 use rustc_hir_analysis::suggest_impl_trait;
 use rustc_middle::middle::stability::EvalResult;
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_types_for_suggestion};
 use rustc_middle::ty::{
     self, Article, Binder, IsSuggestable, Ty, TyCtxt, TypeVisitableExt, Unnormalized, Upcast,
     suggest_constraining_type_params,
 };
-use rustc_span::{
-    ExpnKind, Ident, MacroKind, ParentlessSpan, Span, Spanned, Symbol, span_bug, sym,
-};
+use rustc_span::{ExpnKind, Ident, MacroKind, Span, Spanned, Symbol, span_bug, sym};
 use rustc_trait_selection::error_reporting::InferCtxtErrorExt;
 use rustc_trait_selection::error_reporting::traits::DefIdOrName;
 use rustc_trait_selection::error_reporting::traits::suggestions::ReturnsVisitor;
@@ -82,6 +81,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         if let Some((fn_id, fn_decl)) = self.get_fn_decl(blk_id) {
             pointing_at_return_type =
                 self.suggest_missing_return_type(err, fn_decl, expected, found, fn_id);
+            self.suggest_missing_break_or_return_expr(
+                err, expr, fn_decl, expected, found, blk_id, fn_id,
+            );
         }
         pointing_at_return_type
     }
@@ -285,7 +287,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         let Some(iterator_item_id) = tcx
             .associated_items(iterator_trait_id)
-            .named_items_in_definition_order()
+            .in_definition_order()
             .find(|item| item.name() == sym::Item)
             .map(|item| item.def_id)
         else {
@@ -410,7 +412,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         }
 
         if self.suggest_fn_call(err, expr, found, |output| self.may_coerce(output, expected))
-            && let ty::FnDef(def_id, ..) = found.kind()
+            && let ty::FnDef(def_id, ..) = *found.kind()
             && let Some(sp) = self.tcx.hir_span_if_local(def_id)
         {
             let name = self.tcx.item_name(def_id);
@@ -487,11 +489,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         if let Some((found_ty_inner, expected_ty_inner, error_tys)) =
             self.deconstruct_option_or_result(found, expected)
-            && let ty::Ref(_, peeled, hir::Mutability::Not) = expected_ty_inner.kind()
+            && let ty::Ref(_, peeled, hir::Mutability::Not) = *expected_ty_inner.kind()
         {
             // Suggest removing any stray borrows (unless there's macro shenanigans involved).
             let inner_expr = expr.peel_borrows();
-            if inner_expr.span.ctxt() != expr.span.ctxt() {
+            if !inner_expr.span.eq_ctxt(expr.span) {
                 return false;
             }
             let borrow_removal_span = if inner_expr.hir_id == expr.hir_id {
@@ -630,7 +632,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             return false;
         }
         if self.may_coerce(Ty::new_box(self.tcx, found), expected) {
-            let suggest_boxing = match found.kind() {
+            let suggest_boxing = match *found.kind() {
                 ty::Tuple(tuple) if tuple.is_empty() => {
                     diagnostics::SuggestBoxing::Unit { start: span.shrink_to_lo(), end: span }
                 }
@@ -677,7 +679,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         found: Ty<'tcx>,
     ) -> bool {
         if let (ty::FnPtr(..), ty::Closure(def_id, _)) = (expected.kind(), found.kind())
-            && let Some(upvars) = self.tcx.upvars_mentioned(def_id)
+            && let Some(upvars) = self.tcx.upvars_mentioned(*def_id)
         {
             // Report upto four upvars being captured to reduce the amount error messages
             // reported back to the user.
@@ -893,9 +895,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     && let hir::ExprKind::If(_cond, _then, Some(_else)) = if_expr.kind
                     && let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(if_expr.hir_id)
                     && let hir::StmtKind::Expr(_) = stmt.kind
-                    && let Some((an, op)) = self.is_next_stmt_expr_continuation(stmt.hir_id)
+                    && self.is_next_stmt_expr_continuation(stmt.hir_id)
                 {
-                    err.subdiagnostic(ExprParenthesesNeeded::surrounding(stmt.span, an, op));
+                    err.subdiagnostic(ExprParenthesesNeeded::surrounding(stmt.span));
                 } else {
                     err.span_suggestion(
                         expression.span.shrink_to_hi(),
@@ -923,7 +925,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     && let hir::ExprKind::If(_cond, _then, Some(_else)) = if_expr.kind
                     && let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(if_expr.hir_id)
                     && let hir::StmtKind::Expr(_) = stmt.kind
-                    && let Some((an, op)) = self.is_next_stmt_expr_continuation(stmt.hir_id)
+                    && self.is_next_stmt_expr_continuation(stmt.hir_id)
                 {
                     // The error is pointing at an arm of an if-expression, and we want to get the
                     // `Span` of the whole if-expression for the suggestion. This only works for a
@@ -932,16 +934,13 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     // wrapping in parentheses. We find the statement or expression following the
                     // `if` (`&& true`) and see if it is something that can reasonably be
                     // interpreted as a binop following an expression.
-                    err.subdiagnostic(ExprParenthesesNeeded::surrounding(stmt.span, an, op));
+                    err.subdiagnostic(ExprParenthesesNeeded::surrounding(stmt.span));
                 }
             }
         }
     }
 
-    pub(crate) fn is_next_stmt_expr_continuation(
-        &self,
-        hir_id: HirId,
-    ) -> Option<(&'static str, &'static str)> {
+    pub(crate) fn is_next_stmt_expr_continuation(&self, hir_id: HirId) -> bool {
         if let hir::Node::Block(b) = self.tcx.parent_hir_node(hir_id)
             && let mut stmts = b.stmts.iter().skip_while(|s| s.hir_id != hir_id)
             && let Some(_) = stmts.next() // The statement the statement that was passed in
@@ -958,17 +957,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 | hir::ExprKind::Err(_) = next.kind
         // prev_stmt + next
         {
-            Some(match next.kind {
-                hir::ExprKind::AddrOf(..) => {
-                    (hir::BinOpKind::BitAnd.article(), hir::BinOpKind::BitAnd.name())
-                }
-                hir::ExprKind::Unary(..) => {
-                    (hir::BinOpKind::Mul.article(), hir::BinOpKind::Mul.name())
-                }
-                _ => ("a", "binop"),
-            })
+            true
         } else {
-            None
+            false
         }
     }
 
@@ -1030,7 +1021,13 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             hir::FnRetTy::Return(hir_ty) => {
                 if let hir::TyKind::OpaqueDef(op_ty, ..) = hir_ty.kind
                     && let [hir::GenericBound::Trait(trait_ref)] = op_ty.bounds
-                    && matches!(op_ty.origin, hir::OpaqueTyOrigin::FnReturn { .. })
+                    && !trait_ref
+                        .trait_ref
+                        .path
+                        .segments
+                        .last()
+                        .and_then(|seg| seg.args)
+                        .map_or(false, |args| !args.constraints.is_empty())
                 {
                     // Use the path to get the trait name string
                     let trait_name = trait_ref
@@ -1057,17 +1054,16 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
                     let trait_def_id = trait_ref.trait_ref.path.res.def_id();
                     if self.tcx.is_dyn_compatible(trait_def_id) {
+                        err.subdiagnostic(SuggestBoxingForReturnImplTrait::ChangeReturnType {
+                            start_sp: hir_ty.span.with_hi(hir_ty.span.lo() + BytePos(4)),
+                            end_sp: hir_ty.span.shrink_to_hi(),
+                        });
+
                         let body = self.tcx.hir_body_owned_by(fn_id);
                         let mut visitor = ReturnsVisitor::default();
                         visitor.visit_body(&body);
 
-                        // Suggest boxing the return type only if there are multiple non-unit return types
-                        if visitor.returns.len() > 1 {
-                            err.subdiagnostic(SuggestBoxingForReturnImplTrait::ChangeReturnType {
-                                start_sp: hir_ty.span.with_hi(hir_ty.span.lo() + BytePos(4)),
-                                end_sp: hir_ty.span.shrink_to_hi(),
-                            });
-
+                        if !visitor.returns.is_empty() {
                             let starts: Vec<Span> = visitor
                                 .returns
                                 .iter()
@@ -1395,13 +1391,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     ty::Asyncness::No => ty,
                 };
                 let ty = self.normalize(expr.span, Unnormalized::new_wip(ty));
-                let can_coerce_to_prior_ret = self.ret_coercion_span.get().is_none_or(|_| {
-                    self.ret_coercion.as_ref().is_some_and(|ret| {
-                        let ret_ty = ret.borrow().expected_ty();
-                        self.may_coerce(found, ret_ty)
-                    })
-                });
-                self.may_coerce(found, ty) && can_coerce_to_prior_ret
+                self.may_coerce(found, ty)
             }
             hir::FnRetTy::DefaultReturn(_) if in_closure => {
                 self.ret_coercion.as_ref().is_some_and(|ret| {
@@ -1476,12 +1466,10 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         err: &mut Diag<'_>,
         expr: &hir::Expr<'_>,
     ) -> bool {
-        let sp = ParentlessSpan::new(self.tcx.sess.source_map().start_point(expr.span));
-        if let Some((sp, op)) =
-            self.tcx.sess.psess.complete_stmt_exprs_before_bin_op_lookalike.borrow().get(&sp)
-        {
+        let sp = self.tcx.sess.source_map().start_point(expr.span).with_parent(None);
+        if let Some(sp) = self.tcx.sess.psess.ambiguous_block_expr_parse.borrow().get(&sp) {
             // `{ 42 } &&x` (#61475) or `{ 42 } && if x { 1 } else { 0 }`
-            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp, op.article(), op.name()));
+            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp));
             true
         } else {
             false
@@ -1506,8 +1494,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     ty::Ref(_, inner_expected_ty, _),
                 ) => {
                     expr = *inner_expr;
-                    expr_ty = inner_expr_ty;
-                    expected_ty = inner_expected_ty;
+                    expr_ty = *inner_expr_ty;
+                    expected_ty = *inner_expected_ty;
                 }
                 (hir::ExprKind::Block(blk, _), _, _) => {
                     self.suggest_block_to_brackets(diag, blk, expr_ty, expected_ty);
@@ -1527,7 +1515,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     ) -> bool {
         if let ty::Ref(_, inner_ty, hir::Mutability::Not) = expr_ty.kind()
             && let Some(clone_trait_def) = self.tcx.lang_items().clone_trait()
-            && expected_ty == inner_ty
+            && expected_ty == *inner_ty
             && self
                 .infcx
                 .type_implements_trait(
@@ -1578,7 +1566,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         {
             let expr_inner_ty = args.type_at(0);
             let expected_inner_ty = expected_args.type_at(0);
-            if let ty::Ref(_, ty, _mutability) = expr_inner_ty.kind()
+            if let &ty::Ref(_, ty, _mutability) = expr_inner_ty.kind()
                 && self.can_eq(self.param_env, ty, expected_inner_ty)
             {
                 let def_path = self.tcx.def_path_str(adt_def.did());
@@ -1769,11 +1757,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let dummy_ty = if let ty::Array(elem_ty, size) = peeled.kind()
             && let ty::Infer(_) = elem_ty.kind()
             && self
-                .try_structurally_resolve_const(provided_expr.span, size)
+                .try_structurally_resolve_const(provided_expr.span, *size)
                 .try_to_target_usize(self.tcx)
                 == Some(0)
         {
-            let slice = Ty::new_slice(self.tcx, elem_ty);
+            let slice = Ty::new_slice(self.tcx, *elem_ty);
             Ty::new_imm_ref(self.tcx, self.tcx.lifetimes.re_static, slice)
         } else {
             provided_ty
@@ -1803,7 +1791,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         expected_ty: Ty<'tcx>,
     ) {
         if let ty::Slice(elem_ty) | ty::Array(elem_ty, _) = expected_ty.kind() {
-            if self.may_coerce(blk_ty, elem_ty)
+            if self.may_coerce(blk_ty, *elem_ty)
                 && blk.stmts.is_empty()
                 && blk.rules == hir::BlockCheckMode::DefaultBlock
                 && let source_map = self.tcx.sess.source_map()
@@ -2078,7 +2066,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // diagnostic in cases where we have `(&&T).clone()` and we expect `T`).
             && !results.expr_adjustments(callee_expr).iter().any(|adj| matches!(adj.kind, ty::adjustment::Adjust::Deref(..)))
             // Check that we're in fact trying to clone into the expected type
-            && self.may_coerce(pointee_ty, expected_ty)
+            && self.may_coerce(*pointee_ty, expected_ty)
             && let trait_ref = ty::TraitRef::new(self.tcx, clone_trait_did, [expected_ty])
             // And the expected type doesn't implement `Clone`
             && !self.predicate_must_hold_considering_regions(&traits::Obligation::new(
@@ -2315,7 +2303,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // If the field is from an external crate it must not be `doc(hidden)`.
             && (field.did.is_local() || !self.tcx.is_doc_hidden(field.did))
             // If the field is hygienic it must come from the same syntax context.
-            && self.tcx.def_ident_span(field.did).unwrap().normalize_to_macros_2_0().ctxt() == span.ctxt()
+            && self.tcx.def_ident_span(field.did).unwrap().normalize_to_macros_2_0().eq_ctxt(span)
     }
 
     pub(crate) fn suggest_missing_unwrap_expect(
@@ -2753,9 +2741,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                             self.tcx.def_path_str(variant.def_id)
                         ));
                         // FIXME #56861: DRYer prelude filtering
-                        if let Some(path) = variant_path
-                            .strip_prefix("std::prelude::")
-                            .or_else(|| variant_path.strip_prefix("core::prelude::"))
+                        if let Some(path) = variant_path.strip_prefix("std::prelude::")
                             && let Some((_, path)) = path.split_once("::")
                         {
                             return Some((path.to_string(), variant.ctor_kind(), sole_field.name, note_about_variant_field_privacy));
@@ -2786,7 +2772,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 let mut expr = expr;
                 while let hir::ExprKind::Block(block, _) = &expr.kind
                     && let Some(expr_) = &block.expr
-                    && expr_.span.ctxt() == expr.span.ctxt()
+                    && expr_.span.eq_ctxt(expr.span)
                 {
                     expr = expr_
                 }
@@ -2940,7 +2926,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             if mutability.is_mut() && ref_mutability.is_not() {
                 return None;
             }
-            self_ty = inner;
+            self_ty = *inner;
         }
         let name = method_path.ident.name;
         let can_borrow = match self_ty.kind() {
@@ -3009,7 +2995,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // `&T` to `&&T` or `&T` to `&mut &T`.
             // Keep ordinary `T` to `&T` cases on later path so its more
             // specific suggestions, such as `Option::as_ref()`, are preserved.
-            (_, ty::Ref(_, exp, mutability), _)
+            (_, &ty::Ref(_, exp, mutability), _)
                 if exp.is_ref()
                     && matches!(
                         self.tcx.parent_hir_node(expr.hir_id),
@@ -3038,8 +3024,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     false,
                 ));
             }
-            (_, ty::Ref(_, exp, _), ty::Ref(_, check, _)) => match (exp.kind(), check.kind()) {
-                (ty::Str, ty::Array(arr, _) | ty::Slice(arr)) if arr == self.tcx.types.u8 => {
+            (_, &ty::Ref(_, exp, _), &ty::Ref(_, check, _)) => match (exp.kind(), check.kind()) {
+                (&ty::Str, &ty::Array(arr, _) | &ty::Slice(arr)) if arr == self.tcx.types.u8 => {
                     if let hir::ExprKind::Lit(_) = expr.kind
                         && let Ok(src) = sm.span_to_snippet(sp)
                         && replace_prefix(&src, "b\"", "\"").is_some()
@@ -3053,7 +3039,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         ));
                     }
                 }
-                (ty::Array(arr, _) | ty::Slice(arr), ty::Str) if arr == self.tcx.types.u8 => {
+                (&ty::Array(arr, _) | &ty::Slice(arr), &ty::Str) if arr == self.tcx.types.u8 => {
                     if let hir::ExprKind::Lit(_) = expr.kind
                         && let Ok(src) = sm.span_to_snippet(sp)
                         && replace_prefix(&src, "\"", "b\"").is_some()
@@ -3068,7 +3054,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
                 _ => {}
             },
-            (_, ty::Ref(_, _, mutability), _) => {
+            (_, &ty::Ref(_, _, mutability), _) => {
                 // Check if it can work when put into a ref. For example:
                 //
                 // ```
@@ -3186,7 +3172,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         kind: hir::ExprKind::Binary(_, lhs, ..),
                         ..
                     }) = self.tcx.parent_hir_node(expr.hir_id)
-                        && let ty::Ref(..) = self.check_expr(lhs).kind()
+                        && let &ty::Ref(..) = self.check_expr(lhs).kind()
                     {
                         let sugg = make_sugg(lhs, lhs.span, "*");
 
@@ -3208,7 +3194,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     ));
                 }
             }
-            (hir::ExprKind::AddrOf(hir::BorrowKind::Ref, _, expr), _, ty::Ref(_, checked, _))
+            (hir::ExprKind::AddrOf(hir::BorrowKind::Ref, _, expr), _, &ty::Ref(_, checked, _))
                 if self.can_eq(self.param_env, checked, expected) =>
             {
                 let make_sugg = |start: Span, end: BytePos| {
@@ -3246,7 +3232,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     return make_sugg(sp, expr.span.lo());
                 }
             }
-            (_, ty::RawPtr(ty_b, mutbl_b), ty::Ref(_, ty_a, mutbl_a)) => {
+            (_, &ty::RawPtr(ty_b, mutbl_b), &ty::Ref(_, ty_a, mutbl_a)) => {
                 if let Some(steps) = self.deref_steps_for_suggestion(ty_a, ty_b)
                     // Only suggest valid if dereferencing needed.
                     && steps > 0
@@ -3664,7 +3650,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 suggest_to_change_suffix_or_into(err, f2e_is_fallible, e2f_is_fallible);
                 true
             }
-            (ty::Int(exp), ty::Uint(found)) => {
+            (&ty::Int(exp), &ty::Uint(found)) => {
                 let (f2e_is_fallible, e2f_is_fallible) = match (exp.bit_width(), found.bit_width())
                 {
                     (Some(exp), Some(found)) if found < exp => (false, true),
@@ -3674,7 +3660,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 suggest_to_change_suffix_or_into(err, f2e_is_fallible, e2f_is_fallible);
                 true
             }
-            (ty::Uint(exp), ty::Int(found)) => {
+            (&ty::Uint(exp), &ty::Int(found)) => {
                 let (f2e_is_fallible, e2f_is_fallible) = match (exp.bit_width(), found.bit_width())
                 {
                     (Some(exp), Some(found)) if found > exp => (true, false),
@@ -3703,7 +3689,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
                 true
             }
-            (ty::Uint(_) | ty::Int(_), ty::Float(_)) => {
+            (&ty::Uint(_) | &ty::Int(_), &ty::Float(_)) => {
                 if literal_is_ty_suffixed(expr) {
                     err.multipart_suggestion(
                         lit_msg,
@@ -3781,9 +3767,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 true
             }
             (
-                ty::Uint(ty::UintTy::U32 | ty::UintTy::U64 | ty::UintTy::U128)
-                | ty::Int(ty::IntTy::I32 | ty::IntTy::I64 | ty::IntTy::I128),
-                ty::Char,
+                &ty::Uint(ty::UintTy::U32 | ty::UintTy::U64 | ty::UintTy::U128)
+                | &ty::Int(ty::IntTy::I32 | ty::IntTy::I64 | ty::IntTy::I128),
+                &ty::Char,
             ) => {
                 err.multipart_suggestion(
                     format!("{cast_msg}, since a `char` always occupies 4 bytes"),
@@ -3942,7 +3928,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         rhs_expr: &'tcx hir::Expr<'tcx>,
         lhs_expr: &'tcx hir::Expr<'tcx>,
     ) {
-        if let Some(partial_eq_def_id) = self.infcx.tcx.lang_items().partial_eq_trait()
+        if let Some(partial_eq_def_id) = self.infcx.tcx.lang_items().eq_trait()
             && self
                 .infcx
                 .type_implements_trait(partial_eq_def_id, [rhs_ty, lhs_ty], self.param_env)

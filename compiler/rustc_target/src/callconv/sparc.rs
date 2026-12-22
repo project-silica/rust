@@ -1,9 +1,8 @@
 use rustc_abi::{
-    BackendRepr, CanonAbi, Float, HasDataLayout, Integer, Numeric, Primitive, RegKind,
-    TyAbiInterface,
+    BackendRepr, Float, HasDataLayout, Integer, Numeric, Primitive, RegKind, TyAbiInterface,
 };
 
-use crate::callconv::{ArgAbi, ArgAttribute, CastTarget, ComputeCallConv, Reg};
+use crate::callconv::{ArgAbi, ArgAttribute, CastTarget, FnAbi, Reg};
 
 fn classify_shared<'a, Ty>(val: &mut ArgAbi<'a, Ty>) {
     if val.layout.is_aggregate() {
@@ -64,35 +63,25 @@ where
     classify_shared(arg)
 }
 
-pub(crate) struct SparcCallConv;
-
-impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for SparcCallConv
+pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
-    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
-        Self
+    if !fn_abi.ret.is_ignore() {
+        if let Some(component) = fn_abi.ret.layout.complex_number(cx) {
+            classify_complex_ret(&mut fn_abi.ret, component);
+        } else {
+            classify_shared(&mut fn_abi.ret);
+        };
     }
 
-    fn passes_zsts(&self) -> bool {
-        true
-    }
-
-    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
-        if !ret.is_ignore() {
-            if let Some(component) = ret.layout.complex_number(cx) {
-                classify_complex_ret(ret, component);
-            } else {
-                classify_shared(ret);
-            };
-        }
-    }
-
-    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
+    for arg in fn_abi.args.iter_mut() {
         if arg.is_ignore() {
-            arg.make_indirect_from_ignore();
-            return;
+            if arg.layout.is_zst() {
+                arg.make_indirect_from_ignore();
+            }
+            continue;
         }
         classify_arg(cx, arg);
     }

@@ -6,12 +6,11 @@ use std::{
 
 use paths::Utf8PathBuf;
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ProcMacroKind,
-    flat::FlatTree,
-    legacy_protocol::msg::{Message, PanicMessage, ServerConfig},
+    legacy_protocol::msg::{FlatTree, Message, PanicMessage, ServerConfig},
     transport::postcard,
 };
 

@@ -25,7 +25,7 @@ use rustc_middle::ty::abstract_const::NotConstEvaluatable;
 use rustc_middle::ty::error::TypeErrorToStringExt;
 use rustc_middle::ty::print::{PrintTraitRefExt as _, with_no_trimmed_paths};
 use rustc_middle::ty::{
-    self, CallerBoundsIterator, CandidatePreferenceMode, CantBeErased, DeepRejectCtxt, GenericArgs,
+    self, CandidatePreferenceMode, CantBeErased, DeepRejectCtxt, GenericArgsRef,
     PolyProjectionClause, SizedTraitKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt, TypingMode,
     Unnormalized, Upcast, elaborate, may_use_unstable_feature,
 };
@@ -35,6 +35,7 @@ use tracing::{debug, instrument, trace};
 
 use self::EvaluationResult::*;
 use self::SelectionCandidate::*;
+use super::coherence::{self, Conflict};
 use super::project::ProjectionTermObligation;
 use super::util::closure_trait_ref_and_return_type;
 use super::{
@@ -47,7 +48,7 @@ use crate::infer::{InferCtxt, InferOk, TypeFreshener};
 use crate::solve::InferCtxtSelectExt as _;
 use crate::traits::normalize::{normalize_with_depth, normalize_with_depth_to};
 use crate::traits::project::{ProjectAndUnifyResult, ProjectionCacheKeyExt};
-use crate::traits::{EvaluateConstErr, ProjectionCacheKey, effects, implicit_fast_path};
+use crate::traits::{EvaluateConstErr, ProjectionCacheKey, effects, sizedness_fast_path};
 
 mod _match;
 mod candidate_assembly;
@@ -104,6 +105,14 @@ pub struct SelectionContext<'cx, 'tcx> {
     /// important for checking for trait bounds that recursively
     /// require themselves.
     freshener: TypeFreshener<'cx, 'tcx>,
+
+    /// If `intercrate` is set, we remember predicates which were
+    /// considered ambiguous because of impls potentially added in other crates.
+    /// This is used in coherence to give improved diagnostics.
+    /// We don't do his until we detect a coherence error because it can
+    /// lead to false overflow results (#47139) and because always
+    /// computing it may negatively impact performance.
+    intercrate_ambiguity_causes: Option<FxIndexSet<IntercrateAmbiguityCause<'tcx>>>,
 
     /// The mode that trait queries run in, which informs our error handling
     /// policy. In essence, canonicalized queries need their errors propagated
@@ -182,6 +191,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         SelectionContext {
             infcx,
             freshener: TypeFreshener::new(infcx),
+            intercrate_ambiguity_causes: None,
             query_mode: TraitQueryMode::Standard,
         }
     }
@@ -196,6 +206,27 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
     ) -> SelectionContext<'cx, 'tcx> {
         debug!(?query_mode, "with_query_mode");
         SelectionContext { query_mode, ..SelectionContext::new(infcx) }
+    }
+
+    /// Enables tracking of intercrate ambiguity causes. See
+    /// the documentation of [`Self::intercrate_ambiguity_causes`] for more.
+    pub fn enable_tracking_intercrate_ambiguity_causes(&mut self) {
+        assert!(self.typing_mode().is_coherence());
+        assert!(self.intercrate_ambiguity_causes.is_none());
+
+        self.intercrate_ambiguity_causes = Some(FxIndexSet::default());
+        debug!("selcx: enable_tracking_intercrate_ambiguity_causes");
+    }
+
+    /// Gets the intercrate ambiguity causes collected since tracking
+    /// was enabled and disables tracking at the same time. If
+    /// tracking is not enabled, just returns an empty vector.
+    pub fn take_intercrate_ambiguity_causes(
+        &mut self,
+    ) -> FxIndexSet<IntercrateAmbiguityCause<'tcx>> {
+        assert!(self.typing_mode().is_coherence());
+
+        self.intercrate_ambiguity_causes.take().unwrap_or_default()
     }
 
     pub fn tcx(&self) -> TyCtxt<'tcx> {
@@ -332,6 +363,42 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         &mut self,
         stack: &TraitObligationStack<'o, 'tcx>,
     ) -> SelectionResult<'tcx, SelectionCandidate<'tcx>> {
+        if let Err(conflict) = self.is_knowable(stack) {
+            debug!("coherence stage: not knowable");
+            if self.intercrate_ambiguity_causes.is_some() {
+                debug!("evaluate_stack: intercrate_ambiguity_causes is some");
+                // Heuristics: show the diagnostics when there are no candidates in crate.
+                if let Ok(candidate_set) = self.assemble_candidates(stack) {
+                    let mut no_candidates_apply = true;
+
+                    for c in candidate_set.vec.iter() {
+                        if self.evaluate_candidate(stack, c)?.may_apply() {
+                            no_candidates_apply = false;
+                            break;
+                        }
+                    }
+
+                    if !candidate_set.ambiguous && no_candidates_apply {
+                        let trait_ref = self.infcx.deeply_resolve_ignoring_regions(
+                            stack.obligation.predicate.skip_binder().trait_ref,
+                        );
+                        if !trait_ref.references_error() {
+                            let self_ty = trait_ref.self_ty();
+                            let self_ty = self_ty.has_concrete_skeleton().then(|| self_ty);
+                            let cause = if let Conflict::Upstream = conflict {
+                                IntercrateAmbiguityCause::UpstreamCrateUpdate { trait_ref, self_ty }
+                            } else {
+                                IntercrateAmbiguityCause::DownstreamCrate { trait_ref, self_ty }
+                            };
+                            debug!(?cause, "evaluate_stack: pushing cause");
+                            self.intercrate_ambiguity_causes.as_mut().unwrap().insert(cause);
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
         let candidate_set = self.assemble_candidates(stack)?;
 
         if candidate_set.ambiguous {
@@ -537,7 +604,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         }
 
         if !self.infcx.disable_trait_solver_fast_paths()
-            && implicit_fast_path(self.tcx(), obligation.predicate, obligation.param_env)
+            && sizedness_fast_path(self.tcx(), obligation.predicate, obligation.param_env)
         {
             return Ok(EvaluatedToOk);
         }
@@ -814,11 +881,10 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                         {
                             if let Ok(InferOk { obligations, value: () }) = self
                                 .infcx
+                                .at(&obligation.cause, obligation.param_env)
                                 // Can define opaque types as this is only reachable with
                                 // `generic_const_exprs`
-                                .eq_raw(
-                                    &obligation.cause,
-                                    obligation.param_env,
+                                .eq(
                                     DefineOpaqueTypes::Yes,
                                     ty::AliasTerm::from(a),
                                     ty::AliasTerm::from(b),
@@ -832,15 +898,10 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                         (_, _) => {
                             if let Ok(InferOk { obligations, value: () }) = self
                                 .infcx
+                                .at(&obligation.cause, obligation.param_env)
                                 // Can define opaque types as this is only reachable with
                                 // `generic_const_exprs`
-                                .eq_raw(
-                                    &obligation.cause,
-                                    obligation.param_env,
-                                    DefineOpaqueTypes::Yes,
-                                    c1,
-                                    c2,
-                                )
+                                .eq(DefineOpaqueTypes::Yes, c1, c2)
                             {
                                 return self
                                     .evaluate_predicates_recursively(previous_stack, obligations);
@@ -864,9 +925,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
 
                 match (evaluate(c1), evaluate(c2)) {
                     (Ok(c1), Ok(c2)) => {
-                        match self.infcx.eq_raw(
-                            &obligation.cause,
-                            obligation.param_env,
+                        match self.infcx.at(&obligation.cause, obligation.param_env).eq(
                             // Can define opaque types as this is only reachable with
                             // `generic_const_exprs`
                             DefineOpaqueTypes::Yes,
@@ -895,8 +954,8 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                     }
                 }
             }
-            ty::PredicateKind::SelectAssocCandidate(..) => {
-                bug!("SelectAssocCandidate is only used by the new solver")
+            ty::PredicateKind::NormalizesTo(..) => {
+                bug!("NormalizesTo is only used by the new solver")
             }
             ty::PredicateKind::Ambiguous => Ok(EvaluatedToAmbig),
             ty::PredicateKind::Clause(ty::ClauseKind::ConstArgHasType(ct, ty)) => {
@@ -921,9 +980,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                     }
                 };
 
-                match self.infcx.eq_raw(
-                    &obligation.cause,
-                    obligation.param_env,
+                match self.infcx.at(&obligation.cause, obligation.param_env).eq(
                     // Only really exercised by generic_const_exprs
                     DefineOpaqueTypes::Yes,
                     ct_ty,
@@ -934,7 +991,6 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                     Err(_) => Ok(EvaluatedToErr),
                 }
             }
-            ty::PredicateKind::Clause(ty::ClauseKind::CompressedTrait(_)) => unreachable!(),
         }
     }
 
@@ -944,14 +1000,9 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         previous_stack: TraitObligationStackList<'o, 'tcx>,
         mut obligation: PolyTraitObligation<'tcx>,
     ) -> Result<EvaluationResult, OverflowError> {
-        debug_assert!(!self.typing_mode().is_coherence(), "old solver coherence");
-        if obligation.is_global()
-            && obligation
-                .param_env
-                .caller_bounds()
-                .all_clauses(self.tcx())
-                .iter()
-                .all(|bound| bound.has_param())
+        if !self.typing_mode().is_coherence()
+            && obligation.is_global()
+            && obligation.param_env.caller_bounds().all(|bound| bound.has_param())
         {
             // If a param env has no global bounds, global obligations do not
             // depend on its particular value in order to work, so we can clear
@@ -1381,6 +1432,30 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         candidates
     }
 
+    fn is_knowable<'o>(&mut self, stack: &TraitObligationStack<'o, 'tcx>) -> Result<(), Conflict> {
+        let obligation = &stack.obligation;
+        match self.typing_mode() {
+            TypingMode::Coherence => {}
+            TypingMode::Typeck { .. }
+            | TypingMode::PostTypeckUntilBorrowck { .. }
+            | TypingMode::Reflection
+            | TypingMode::PostBorrowck { .. }
+            | TypingMode::PostAnalysis
+            | TypingMode::Codegen => return Ok(()),
+        }
+
+        debug!("is_knowable()");
+
+        let predicate = self.infcx.deeply_resolve_ignoring_regions(obligation.predicate);
+
+        // Okay to skip binder because of the nature of the
+        // trait-ref-is-knowable check, which does not care about
+        // bound regions.
+        let trait_ref = predicate.skip_binder().trait_ref;
+
+        coherence::trait_ref_is_knowable(self.infcx, trait_ref, |ty| Ok::<_, !>(ty)).into_ok()
+    }
+
     /// Returns `true` if the global caches can be used.
     fn can_use_global_caches(
         &self,
@@ -1395,6 +1470,13 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         }
 
         match self.typing_mode() {
+            // Avoid using the global cache during coherence and just rely
+            // on the local cache. It is really just a simplification to
+            // avoid us having to fear that coherence results "pollute"
+            // the master cache. Since coherence executes pretty quickly,
+            // it's not worth going to more trouble to increase the
+            // hit-rate, I don't think.
+            TypingMode::Coherence => false,
             // Avoid using the global cache when we're defining opaque types
             // as their hidden type may impact the result of candidate selection.
             //
@@ -1404,7 +1486,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             // This is likely fixed by better caching in general in the new solver.
             // See: <https://github.com/rust-lang/rust/issues/132064>.
             TypingMode::Typeck { defining_opaque_types_and_generators: defining_opaque_types }
-            | TypingMode::PostTypeckThroughBorrowck { defining_opaque_types } => {
+            | TypingMode::PostTypeckUntilBorrowck { defining_opaque_types } => {
                 defining_opaque_types.is_empty()
                     || (!pred.has_opaque_types() && !pred.has_coroutines())
             }
@@ -1420,9 +1502,6 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             // FIXME(#132279): This is still incorrect as we treat opaque types
             // and default associated items differently between these two modes.
             TypingMode::PostAnalysis | TypingMode::Codegen => true,
-            TypingMode::Coherence => {
-                unreachable!("old solver coherence")
-            }
         }
     }
 
@@ -1538,7 +1617,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let mut alias_bound_kind = AliasBoundKind::SelfBounds;
 
         loop {
-            let (alias_ty, def_id) = match self_ty.kind() {
+            let (alias_ty, def_id) = match *self_ty.kind() {
                 ty::Alias(
                     _,
                     alias_ty @ ty::AliasTy {
@@ -1585,7 +1664,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         &mut self,
         obligation: &PolyTraitObligation<'tcx>,
         placeholder_trait_ref: ty::TraitRef<'tcx>,
-        trait_bound: ty::Unnormalized<'tcx, ty::PolyTraitRef<'tcx>>,
+        trait_bound: ty::PolyTraitRef<'tcx>,
     ) -> Result<Option<ty::TraitRef<'tcx>>, ()> {
         debug_assert!(!placeholder_trait_ref.has_escaping_bound_vars());
         if placeholder_trait_ref.def_id != trait_bound.def_id() {
@@ -1599,28 +1678,21 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             return Err(());
         }
 
-        let unnormalized_trait_bound = trait_bound.map(|bound| {
-            self.infcx.instantiate_binder_with_fresh_vars(
-                obligation.cause.span,
-                HigherRankedType,
-                bound,
-            )
-        });
+        let trait_bound = self.infcx.instantiate_binder_with_fresh_vars(
+            obligation.cause.span,
+            HigherRankedType,
+            trait_bound,
+        );
         let Normalized { value: trait_bound, obligations: _ } = normalize_with_depth(
             self,
             obligation.param_env,
             obligation.cause.clone(),
             obligation.recursion_depth + 1,
-            unnormalized_trait_bound,
+            ty::Unnormalized::new_wip(trait_bound),
         );
         self.infcx
-            .eq_raw(
-                &obligation.cause,
-                obligation.param_env,
-                DefineOpaqueTypes::No,
-                placeholder_trait_ref,
-                trait_bound,
-            )
+            .at(&obligation.cause, obligation.param_env)
+            .eq(DefineOpaqueTypes::No, placeholder_trait_ref, trait_bound)
             .map(|InferOk { obligations: _, value: () }| {
                 // This method is called within a probe, so we can't have
                 // inference variables and placeholders escape.
@@ -1681,13 +1753,8 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
 
         let is_match = self
             .infcx
-            .eq_raw(
-                &obligation.cause,
-                obligation.param_env,
-                DefineOpaqueTypes::No,
-                obligation.predicate,
-                infer_projection,
-            )
+            .at(&obligation.cause, obligation.param_env)
+            .eq(DefineOpaqueTypes::No, obligation.predicate, infer_projection)
             .is_ok_and(|InferOk { obligations, value: () }| {
                 self.evaluate_predicates_recursively(
                     TraitObligationStackList::empty(&ProvisionalEvaluationCache::default()),
@@ -1707,7 +1774,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             // want, but fixing it causes some ambiguity:
             // <https://github.com/rust-lang/rust/issues/125196>.
             if !generics.is_own_empty()
-                && obligation.predicate.args.as_slice()[generics.parent_count..].iter().any(|&p| {
+                && obligation.predicate.args[generics.parent_count..].iter().any(|&p| {
                     p.has_non_region_infer()
                         && match p.kind() {
                             ty::GenericArgKind::Const(ct) => {
@@ -2083,7 +2150,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                 ty::Binder::dummy(tys.last().map_or_else(Vec::new, |&last| vec![last]))
             }
 
-            ty::Pat(ty, _) => ty::Binder::dummy(vec![ty]),
+            ty::Pat(ty, _) => ty::Binder::dummy(vec![*ty]),
 
             ty::Adt(def, args) => {
                 if let Some(crit) = def.sizedness_constraint(self.tcx(), sizedness) {
@@ -2102,14 +2169,11 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
             | ty::Bound(..) => {
                 bug!("asked to assemble `Sized` of unexpected type: {:?}", self_ty);
             }
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
     fn copy_clone_conditions(&mut self, self_ty: Ty<'tcx>) -> ty::Binder<'tcx, Vec<Ty<'tcx>>> {
-        match self_ty.kind() {
+        match *self_ty.kind() {
             ty::FnDef(..) | ty::FnPtr(..) | ty::Error(_) => ty::Binder::dummy(vec![]),
 
             ty::Uint(_)
@@ -2184,14 +2248,11 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
             | ty::Infer(ty::TyVar(_) | ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_)) => {
                 bug!("asked to assemble builtin bounds of unexpected type: {:?}", self_ty);
             }
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
     fn coroutine_is_gen(&mut self, self_ty: Ty<'tcx>) -> bool {
-        matches!(self_ty.kind(), ty::Coroutine(did, ..)
+        matches!(*self_ty.kind(), ty::Coroutine(did, ..)
             if self.tcx().coroutine_is_gen(did))
     }
 
@@ -2211,7 +2272,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
         &self,
         t: Ty<'tcx>,
     ) -> Result<ty::Binder<'tcx, AutoImplConstituents<'tcx>>, SelectionError<'tcx>> {
-        Ok(match t.kind() {
+        Ok(match *t.kind() {
             ty::Uint(_)
             | ty::Int(_)
             | ty::Bool
@@ -2334,9 +2395,6 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                     })
                 }
             }
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         })
     }
 
@@ -2408,7 +2466,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
         &mut self,
         impl_def_id: DefId,
         obligation: &PolyTraitObligation<'tcx>,
-    ) -> Normalized<'tcx, GenericArgs<'tcx>> {
+    ) -> Normalized<'tcx, GenericArgsRef<'tcx>> {
         let impl_trait_header = self.tcx().impl_trait_header(impl_def_id);
         match self.match_impl(impl_def_id, impl_trait_header, obligation) {
             Ok(args) => args,
@@ -2425,7 +2483,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
         impl_def_id: DefId,
         impl_trait_header: ty::ImplTraitHeader<'tcx>,
         obligation: &PolyTraitObligation<'tcx>,
-    ) -> Result<Normalized<'tcx, GenericArgs<'tcx>>, ()> {
+    ) -> Result<Normalized<'tcx, GenericArgsRef<'tcx>>, ()> {
         let placeholder_obligation =
             self.infcx.enter_forall_and_leak_universe(obligation.predicate);
         let placeholder_obligation_trait_ref = placeholder_obligation.trait_ref;
@@ -2455,13 +2513,8 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
 
         let InferOk { obligations, .. } = self
             .infcx
-            .eq_raw(
-                &cause,
-                obligation.param_env,
-                DefineOpaqueTypes::No,
-                placeholder_obligation_trait_ref,
-                impl_trait_ref,
-            )
+            .at(&cause, obligation.param_env)
+            .eq(DefineOpaqueTypes::No, placeholder_obligation_trait_ref, impl_trait_ref)
             .map_err(|e| {
                 debug!("match_impl: failed eq_trait_refs due to `{}`", e.to_string(self.tcx()))
             })?;
@@ -2475,16 +2528,14 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                 return Err(());
             }
 
-            TypingMode::Typeck { .. }
-            | TypingMode::PostTypeckThroughBorrowck { .. }
+            TypingMode::Coherence
+            | TypingMode::Typeck { .. }
+            | TypingMode::PostTypeckUntilBorrowck { .. }
             | TypingMode::PostBorrowck { .. }
             | TypingMode::Codegen
             | TypingMode::ErasedNotCoherence(_)
             | TypingMode::Reflection
             | TypingMode::PostAnalysis => {}
-            TypingMode::Coherence => {
-                unreachable!("old solver coherence")
-            }
         }
 
         Ok(Normalized { value: impl_args, obligations: nested_obligations })
@@ -2546,9 +2597,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                                         HigherRankedType,
                                         hr_source_principal,
                                     );
-                                self.infcx.eq_trace_raw(
-                                    &obligation.cause,
-                                    obligation.param_env,
+                                self.infcx.at(&obligation.cause, obligation.param_env).eq_trace(
                                     DefineOpaqueTypes::Yes,
                                     ToTrace::to_trace(
                                         &obligation.cause,
@@ -2585,18 +2634,18 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                                                     HigherRankedType,
                                                     hr_source_projection,
                                                 );
-                                            self.infcx.eq_trace_raw(
-                                                &obligation.cause,
-                                                obligation.param_env,
-                                                DefineOpaqueTypes::Yes,
-                                                ToTrace::to_trace(
-                                                    &obligation.cause,
-                                                    hr_target_projection,
-                                                    hr_source_projection,
-                                                ),
-                                                target_projection,
-                                                source_projection,
-                                            )
+                                            self.infcx
+                                                .at(&obligation.cause, obligation.param_env)
+                                                .eq_trace(
+                                                    DefineOpaqueTypes::Yes,
+                                                    ToTrace::to_trace(
+                                                        &obligation.cause,
+                                                        hr_target_projection,
+                                                        hr_source_projection,
+                                                    ),
+                                                    target_projection,
+                                                    source_projection,
+                                                )
                                         })
                                         .is_ok()
                                 })
@@ -2617,9 +2666,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                                         HigherRankedType,
                                         hr_source_projection,
                                     );
-                                self.infcx.eq_trace_raw(
-                                    &obligation.cause,
-                                    obligation.param_env,
+                                self.infcx.at(&obligation.cause, obligation.param_env).eq_trace(
                                     DefineOpaqueTypes::Yes,
                                     ToTrace::to_trace(
                                         &obligation.cause,
@@ -2680,13 +2727,8 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
             poly_trait_ref,
         );
         self.infcx
-            .eq_raw(
-                &obligation.cause,
-                obligation.param_env,
-                DefineOpaqueTypes::No,
-                predicate.trait_ref,
-                trait_ref,
-            )
+            .at(&obligation.cause, obligation.param_env)
+            .eq(DefineOpaqueTypes::No, predicate.trait_ref, trait_ref)
             .map(|InferOk { obligations, .. }| obligations)
             .map_err(|_| ())
     }
@@ -2728,7 +2770,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
         self_ty: Ty<'tcx>,
         fn_trait_def_id: DefId,
     ) -> ty::PolyTraitRef<'tcx> {
-        let ty::Closure(_, args) = self_ty.kind() else {
+        let ty::Closure(_, args) = *self_ty.kind() else {
             bug!("expected closure, found {self_ty}");
         };
         let closure_sig = args.as_closure().sig();
@@ -2753,8 +2795,8 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
         cause: &ObligationCause<'tcx>,
         recursion_depth: usize,
         param_env: ty::ParamEnv<'tcx>,
-        def_id: DefId,           // of impl or trait
-        args: GenericArgs<'tcx>, // for impl or trait
+        def_id: DefId,              // of impl or trait
+        args: GenericArgsRef<'tcx>, // for impl or trait
         parent_trait_pred: ty::Binder<'tcx, ty::TraitClause<'tcx>>,
     ) -> PredicateObligations<'tcx> {
         let tcx = self.tcx();
@@ -2834,14 +2876,12 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
             TypingMode::Typeck { defining_opaque_types_and_generators: stalled_generators } => {
                 def_id.as_local().is_some_and(|def_id| stalled_generators.contains(&def_id))
             }
-            TypingMode::PostAnalysis
+            TypingMode::Coherence
+            | TypingMode::PostAnalysis
             | TypingMode::Reflection
             | TypingMode::Codegen
-            | TypingMode::PostTypeckThroughBorrowck { defining_opaque_types: _ }
+            | TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: _ }
             | TypingMode::PostBorrowck { defined_opaque_types: _ } => false,
-            TypingMode::Coherence => {
-                unreachable!("old solver coherence")
-            }
         }
     }
 }

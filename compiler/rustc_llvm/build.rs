@@ -94,7 +94,8 @@ fn execute(cmd: &mut Command) -> Output {
     let output = match cmd.output() {
         Ok(status) => status,
         Err(e) => {
-            panic!("failed to execute command: {cmd:?}\nerror: {e}");
+            println!("\n\nfailed to execute command: {cmd:?}\nerror: {e}\n\n");
+            std::process::exit(1);
         }
     };
     if !output.status.success() {

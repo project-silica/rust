@@ -1,4 +1,5 @@
-// Semantically, a trait/trait impl associated constant cannot use _ as a name.
+// Semantically, an associated constant cannot use `_` as a name.
+
 fn main() {}
 
 const _: () = {
@@ -8,5 +9,9 @@ const _: () = {
     impl A for () {
         const _: () = (); //~ ERROR `const` items in this context need a name
         //~^ ERROR const `_` is not a member of trait `A`
+    }
+    struct B;
+    impl B {
+        const _: () = (); //~ ERROR `const` items in this context need a name
     }
 };

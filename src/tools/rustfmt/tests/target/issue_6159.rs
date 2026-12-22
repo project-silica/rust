@@ -1,5 +1,3 @@
-//@ rustfmt-edition: 2021
-
 fn main() {
-    k#type_ascribe(10, usize)
+    builtin # type_ascribe(10, usize)
 }

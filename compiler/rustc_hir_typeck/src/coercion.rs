@@ -37,11 +37,11 @@
 
 use std::ops::{ControlFlow, Deref};
 
-use rustc_attr_ir::InlineAttr;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::codes::*;
 use rustc_errors::{Applicability, Diag, struct_span_code_err};
 use rustc_hir as hir;
+use rustc_hir::attrs::InlineAttr;
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir_analysis::hir_ty_lowering::HirTyLowerer;
 use rustc_infer::infer::relate::RelateResult;
@@ -165,10 +165,12 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
         self.commit_if_ok(|snapshot| {
             let outer_universe = self.infcx.universe();
 
+            let at = self.at(&self.cause, self.fcx.param_env);
+
             let res = if self.use_lub {
-                self.lub_raw(&self.cause, self.fcx.param_env, b, a)
+                at.lub(b, a)
             } else {
-                self.sup_raw(&self.cause, self.param_env, DefineOpaqueTypes::Yes, b, a)
+                at.sup(DefineOpaqueTypes::Yes, b, a)
                     .map(|InferOk { value: (), obligations }| InferOk { value: b, obligations })
             };
 
@@ -265,7 +267,11 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
         }
 
         // Consider coercing the subtype to a DST
-        let unsize = self.coerce_unsized(a, b);
+        //
+        // NOTE: this is wrapped in a `commit_if_ok` because it creates
+        // a "spurious" type variable, and we don't want to have that
+        // type variable in memory if the coercion fails.
+        let unsize = self.commit_if_ok(|_| self.coerce_unsized(a, b));
         match unsize {
             Ok(_) => {
                 debug!("coerce: unsize successful");
@@ -279,7 +285,7 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
         // Examine the target type and consider type-specific coercions, such
         // as auto-borrowing, coercing pointer mutability, pin-ergonomics, or
         // generic reborrow.
-        match b.kind() {
+        match *b.kind() {
             ty::RawPtr(_, b_mutbl) => {
                 return self.coerce_to_raw_ptr(a, b, b_mutbl);
             }
@@ -312,17 +318,10 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
                     return reborrow_coerce;
                 }
             }
-            ty::Int(_)
-            | ty::Uint(_)
-            | ty::Float(_)
-            | ty::Infer(ty::IntVar(_) | ty::FloatVar(_)) => {
-                // For now, do nothing. If coercions are ever added for ints/floats then the arms
-                // handling these types in `check_expr_lit` will need re-evaluation.
-            }
             _ => {}
         }
 
-        match a.kind() {
+        match *a.kind() {
             ty::FnDef(..) => {
                 // Function items are coercible to any closure
                 // type; function pointers are not (that would
@@ -349,14 +348,6 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
                 } else {
                     self.unify(a, b, ForceLeakCheck::No)
                 }
-            }
-            ty::Int(_)
-            | ty::Uint(_)
-            | ty::Float(_)
-            | ty::Infer(ty::IntVar(_) | ty::FloatVar(_)) => {
-                // For now, just use unification rules. If coercions are ever added for ints/floats
-                // then the arms handling these types in `check_expr_lit` will need re-evaluation.
-                self.unify(a, b, ForceLeakCheck::No)
             }
             _ => {
                 // Otherwise, just use unification rules.
@@ -428,7 +419,7 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
         debug_assert!(self.shallow_resolve(a) == a);
         debug_assert!(self.shallow_resolve(b) == b);
 
-        let (r_a, mt_a) = match a.kind() {
+        let (r_a, mt_a) = match *a.kind() {
             ty::Ref(r_a, ty, mutbl) => {
                 coerce_mutbls(mutbl, mutbl_b)?;
                 (r_a, ty::TypeAndMut { ty, mutbl })
@@ -583,15 +574,8 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
         // and call arg (among other positions).
         //
         // These targets are known to never be RHS in `LHS: CoerceUnsized<RHS>`.
-        // That's because one of the following is true.
-        // - For the built-in types, a core-provided impl doesn't exist and a
-        //   user-written impl is invalid.
-        // - For enums and unions, they can never be the target of a
-        //   `CoerceUnsized` impl.
-        // - For structs, they can only be the target of a `CoerceUnsized` impl
-        //   if `LHS` and `RHS` are instances of the same struct type but with
-        //   at least one differing field type. This is impossible when we
-        //   exclude structs with any generic args.
+        // That's because these are built-in types for which a core-provided impl
+        // doesn't exist, and for which a user-written impl is invalid.
         //
         // This is technically incomplete when users write impossible bounds like
         // `where T: CoerceUnsized<usize>`, for example, but that trait is unstable
@@ -620,18 +604,13 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
             | ty::CoroutineWitness(_, _)
             | ty::Never
             | ty::Tuple(_) => return Err(TypeError::Mismatch),
-            ty::Adt(adt, args) => match adt.adt_kind() {
-                ty::AdtKind::Enum | ty::AdtKind::Union => return Err(TypeError::Mismatch),
-                ty::AdtKind::Struct if args.is_empty() => return Err(TypeError::Mismatch),
-                _ => {}
-            },
             _ => {}
         }
         // `&str: CoerceUnsized<&str>` does not hold but is encountered frequently
         // so we fast path bail out here
-        if let ty::Ref(_, source_pointee, ty::Mutability::Not) = source.kind()
+        if let ty::Ref(_, source_pointee, ty::Mutability::Not) = *source.kind()
             && source_pointee.is_str()
-            && let ty::Ref(_, target_pointee, ty::Mutability::Not) = target.kind()
+            && let ty::Ref(_, target_pointee, ty::Mutability::Not) = *target.kind()
             && target_pointee.is_str()
         {
             return Err(TypeError::Mismatch);
@@ -648,92 +627,85 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
         // a DST unless we have to. This currently comes out in the wash since
         // we can't unify [T] with U. But to properly support DST, we need to allow
         // that, at which point we will need extra checks on the target here.
-        //
-        // NOTE: this is wrapped in a `commit_if_ok` because it creates
-        // a "spurious" type variable, and we don't want to have that
-        // type variable in memory if the coercion fails.
-        self.commit_if_ok(|_| {
-            // Handle reborrows before selecting `Source: CoerceUnsized<Target>`.
-            let reborrow = match (source.kind(), target.kind()) {
-                (ty::Ref(_, ty_a, mutbl_a), ty::Ref(_, _, mutbl_b)) => {
-                    coerce_mutbls(mutbl_a, mutbl_b)?;
 
-                    let coercion = RegionVariableOrigin::Coercion(self.cause.span);
-                    let r_borrow = self.next_region_var(coercion);
+        // Handle reborrows before selecting `Source: CoerceUnsized<Target>`.
+        let reborrow = match (source.kind(), target.kind()) {
+            (&ty::Ref(_, ty_a, mutbl_a), &ty::Ref(_, _, mutbl_b)) => {
+                coerce_mutbls(mutbl_a, mutbl_b)?;
 
-                    // We don't allow two-phase borrows here, at least for initial
-                    // implementation. If it happens that this coercion is a function argument,
-                    // the reborrow in coerce_borrowed_ptr will pick it up.
-                    let mutbl = AutoBorrowMutability::new(mutbl_b, AllowTwoPhase::No);
+                let coercion = RegionVariableOrigin::Coercion(self.cause.span);
+                let r_borrow = self.next_region_var(coercion);
 
-                    Some((
-                        Adjustment { kind: Adjust::Deref(DerefAdjustKind::Builtin), target: ty_a },
-                        Adjustment {
-                            kind: Adjust::Borrow(AutoBorrow::Ref(mutbl)),
-                            target: Ty::new_ref(self.tcx, r_borrow, ty_a, mutbl_b),
-                        },
-                    ))
-                }
-                (ty::Ref(_, ty_a, mt_a), ty::RawPtr(_, mt_b)) => {
-                    coerce_mutbls(mt_a, mt_b)?;
+                // We don't allow two-phase borrows here, at least for initial
+                // implementation. If it happens that this coercion is a function argument,
+                // the reborrow in coerce_borrowed_ptr will pick it up.
+                let mutbl = AutoBorrowMutability::new(mutbl_b, AllowTwoPhase::No);
 
-                    Some((
-                        Adjustment { kind: Adjust::Deref(DerefAdjustKind::Builtin), target: ty_a },
-                        Adjustment {
-                            kind: Adjust::Borrow(AutoBorrow::RawPtr(mt_b)),
-                            target: Ty::new_ptr(self.tcx, ty_a, mt_b),
-                        },
-                    ))
-                }
-                _ => None,
-            };
-            let coerce_source = reborrow.as_ref().map_or(source, |(_, r)| r.target);
-
-            // Setup either a subtyping or a LUB relationship between
-            // the `CoerceUnsized` target type and the expected type.
-            // We only have the latter, so we use an inference variable
-            // for the former and let type inference do the rest.
-            let coerce_target = self.next_ty_var(self.cause.span);
-
-            let mut coercion = self.unify_and(
-                coerce_target,
-                target,
-                reborrow.map(|(deref, autoref)| [deref, autoref]).into_flat_iter(),
-                Adjust::Pointer(PointerCoercion::Unsize),
-                ForceLeakCheck::No,
-            )?;
-
-            // Create an obligation for `Source: CoerceUnsized<Target>`.
-            let cause =
-                self.cause(self.cause.span, ObligationCauseCode::Coercion { source, target });
-            let pred =
-                ty::TraitRef::new(self.tcx, coerce_unsized_did, [coerce_source, coerce_target]);
-            let obligation = Obligation::new(self.tcx, cause, self.fcx.param_env, pred);
-
-            if self.next_trait_solver() {
-                coercion.obligations.push(obligation);
-
-                if self
-                    .infcx
-                    .visit_proof_tree(
-                        Goal::new(self.tcx, self.param_env, pred),
-                        &mut CoerceVisitor { fcx: self.fcx, span: self.cause.span, errored: false },
-                    )
-                    .is_break()
-                {
-                    return Err(TypeError::Mismatch);
-                }
-            } else {
-                self.coerce_unsized_old_solver(
-                    obligation,
-                    &mut coercion,
-                    coerce_unsized_did,
-                    unsize_did,
-                )?;
+                Some((
+                    Adjustment { kind: Adjust::Deref(DerefAdjustKind::Builtin), target: ty_a },
+                    Adjustment {
+                        kind: Adjust::Borrow(AutoBorrow::Ref(mutbl)),
+                        target: Ty::new_ref(self.tcx, r_borrow, ty_a, mutbl_b),
+                    },
+                ))
             }
+            (&ty::Ref(_, ty_a, mt_a), &ty::RawPtr(_, mt_b)) => {
+                coerce_mutbls(mt_a, mt_b)?;
 
-            Ok(coercion)
-        })
+                Some((
+                    Adjustment { kind: Adjust::Deref(DerefAdjustKind::Builtin), target: ty_a },
+                    Adjustment {
+                        kind: Adjust::Borrow(AutoBorrow::RawPtr(mt_b)),
+                        target: Ty::new_ptr(self.tcx, ty_a, mt_b),
+                    },
+                ))
+            }
+            _ => None,
+        };
+        let coerce_source = reborrow.as_ref().map_or(source, |(_, r)| r.target);
+
+        // Setup either a subtyping or a LUB relationship between
+        // the `CoerceUnsized` target type and the expected type.
+        // We only have the latter, so we use an inference variable
+        // for the former and let type inference do the rest.
+        let coerce_target = self.next_ty_var(self.cause.span);
+
+        let mut coercion = self.unify_and(
+            coerce_target,
+            target,
+            reborrow.map(|(deref, autoref)| [deref, autoref]).into_flat_iter(),
+            Adjust::Pointer(PointerCoercion::Unsize),
+            ForceLeakCheck::No,
+        )?;
+
+        // Create an obligation for `Source: CoerceUnsized<Target>`.
+        let cause = self.cause(self.cause.span, ObligationCauseCode::Coercion { source, target });
+        let pred = ty::TraitRef::new(self.tcx, coerce_unsized_did, [coerce_source, coerce_target]);
+        let obligation = Obligation::new(self.tcx, cause, self.fcx.param_env, pred);
+
+        if self.next_trait_solver() {
+            coercion.obligations.push(obligation);
+
+            if self
+                .infcx
+                .visit_proof_tree(
+                    Goal::new(self.tcx, self.param_env, pred),
+                    &mut CoerceVisitor { fcx: self.fcx, span: self.cause.span, errored: false },
+                )
+                .is_break()
+            {
+                return Err(TypeError::Mismatch);
+            }
+        } else {
+            self.coerce_unsized_old_solver(
+                obligation,
+                &mut coercion,
+                coerce_unsized_did,
+                unsize_did,
+            )?;
+        }
+
+        Ok(coercion)
     }
 
     fn coerce_unsized_old_solver(
@@ -779,7 +751,7 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
                         let unsize_ty = trait_pred.trait_ref.args[1].expect_ty();
                         debug!("coerce_unsized: ambiguous unsize case for {:?}", trait_pred);
                         match (self_ty.kind(), unsize_ty.kind()) {
-                            (ty::Infer(ty::TyVar(v)), ty::Dynamic(..))
+                            (&ty::Infer(ty::TyVar(v)), ty::Dynamic(..))
                                 if self.type_var_is_sized(v) =>
                             {
                                 debug!("coerce_unsized: have sized infer {:?}", v);
@@ -990,15 +962,13 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
         };
         if a_def.did() == b_def.did() {
             // Reborrow is applicable here
-            let coerce = self.unify_and(
+            self.unify_and(
                 a,
                 b,
                 [],
                 Adjust::GenericReborrow(ty::Mutability::Mut),
                 ForceLeakCheck::No,
-            )?;
-            self.taint_if_reborrow_impls_are_invalid(ty::Mutability::Mut);
-            Ok(coerce)
+            )
         } else {
             // FIXME: CoerceShared check goes here, error for now
             Err(TypeError::Mismatch)
@@ -1033,7 +1003,6 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
         ocx.register_obligation(obligation);
         let errs = ocx.evaluate_obligations_error_on_ambiguity();
         if errs.no_errors() {
-            self.taint_if_reborrow_impls_are_invalid(ty::Mutability::Not);
             Ok(InferOk {
                 value: (
                     vec![Adjustment {
@@ -1046,24 +1015,6 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
             })
         } else {
             Err(TypeError::Mismatch)
-        }
-    }
-
-    /// Borrowck and const eval lower a generic reborrow by walking the fields of the source and
-    /// target types, trusting that coherence has validated the `Reborrow` and `CoerceShared` impls
-    /// that permit it. If coherence rejected any of those impls, that walk can hit shapes it does
-    /// not expect, so we taint the body to keep it away from them.
-    fn taint_if_reborrow_impls_are_invalid(&self, mutability: ty::Mutability) {
-        let lang_items = self.tcx.lang_items();
-        let trait_def_ids = match mutability {
-            ty::Mutability::Mut => [lang_items.reborrow(), None],
-            // A shared reborrow also reborrows any fields of the source that implement `Reborrow`.
-            ty::Mutability::Not => [lang_items.coerce_shared(), lang_items.reborrow()],
-        };
-        for trait_def_id in trait_def_ids.into_iter().flatten() {
-            if let Err(guar) = self.tcx.ensure_result().coherent_trait(trait_def_id) {
-                self.set_tainted_by_errors(guar);
-            }
         }
     }
 
@@ -1141,7 +1092,7 @@ impl<'f, 'tcx> Coerce<'f, 'tcx> {
         debug_assert!(self.shallow_resolve(a) == a);
         debug_assert!(self.shallow_resolve(b) == b);
 
-        let (is_ref, mt_a) = match a.kind() {
+        let (is_ref, mt_a) = match *a.kind() {
             ty::Ref(_, ty, mutbl) => (true, ty::TypeAndMut { ty, mutbl }),
             ty::RawPtr(ty, mutbl) => (false, ty::TypeAndMut { ty, mutbl }),
             _ => return self.unify(a, b, ForceLeakCheck::No),
@@ -1301,7 +1252,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     ) -> Result<ty::PolyFnSig<'tcx>, TypeError<'tcx>> {
         let tcx = self.tcx;
 
-        let ty::FnDef(def_id, _) = fndef.kind() else {
+        let &ty::FnDef(def_id, _) = fndef.kind() else {
             unreachable!("`sig_for_fn_def_coercion` called with non-fndef: {:?}", fndef);
         };
 
@@ -1421,7 +1372,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                             Err(TypeError::Mismatch)
                         }
                     } else {
-                        self.lub_raw(cause, self.param_env, prev_ty, new_ty)
+                        self.at(cause, self.param_env).lub(prev_ty, new_ty)
                     };
 
                     self.leak_check(outer_universe, Some(snapshot))?;
@@ -1460,7 +1411,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // The signature must match.
             let (a_sig, b_sig) = self.normalize(new.span, Unnormalized::new_wip((a_sig, b_sig)));
             let sig = self
-                .lub_raw(cause, self.param_env, a_sig, b_sig)
+                .at(cause, self.param_env)
+                .lub(a_sig, b_sig)
                 .map(|ok| self.register_infer_ok_obligations(ok))?;
 
             // Reify both sides and return the reified fn pointer type.
@@ -1774,18 +1726,17 @@ impl<'tcx> CoerceMany<'tcx> {
             //
             // Another example is `break` with no argument expression.
             assert!(expression_ty.is_unit(), "if let hack without unit type");
-            fcx.eq_raw(
-                cause,
-                fcx.param_env,
-                // needed for tests/ui/type-alias-impl-trait/issue-65679-inst-opaque-ty-from-val-twice.rs
-                DefineOpaqueTypes::Yes,
-                expected,
-                found,
-            )
-            .map(|infer_ok| {
-                fcx.register_infer_ok_obligations(infer_ok);
-                expression_ty
-            })
+            fcx.at(cause, fcx.param_env)
+                .eq(
+                    // needed for tests/ui/type-alias-impl-trait/issue-65679-inst-opaque-ty-from-val-twice.rs
+                    DefineOpaqueTypes::Yes,
+                    expected,
+                    found,
+                )
+                .map(|infer_ok| {
+                    fcx.register_infer_ok_obligations(infer_ok);
+                    expression_ty
+                })
         };
 
         debug!(?result);
@@ -2114,17 +2065,11 @@ impl<'tcx> CoerceMany<'tcx> {
             fcx.suggest_missing_return_type(&mut err, fn_decl, expected, found, fn_id);
         }
 
-        let is_return_position = fcx
-            .tcx
-            .hir_get_fn_id_for_return_block(block_or_return_id)
-            .is_some_and(|fn_id| fn_id == fcx.tcx.local_def_id_to_hir_id(fcx.body_def_id));
-
         // If this is due to a block, then maybe we forgot a `return`/`break`.
         if due_to_block
             && let Some(expr) = expression
             && let Some(parent_fn_decl) =
                 fcx.tcx.hir_fn_decl_by_hir_id(fcx.tcx.local_def_id_to_hir_id(fcx.body_def_id))
-            && !is_return_position
         {
             fcx.suggest_missing_break_or_return_expr(
                 &mut err,
@@ -2136,6 +2081,11 @@ impl<'tcx> CoerceMany<'tcx> {
                 fcx.body_def_id,
             );
         }
+
+        let is_return_position = fcx
+            .tcx
+            .hir_get_fn_id_for_return_block(block_or_return_id)
+            .is_some_and(|fn_id| fn_id == fcx.tcx.local_def_id_to_hir_id(fcx.body_def_id));
 
         if is_return_position
             && let Some(sp) = fcx.ret_coercion_span.get()
@@ -2255,7 +2205,7 @@ impl<'tcx> ProofTreeVisitor<'tcx> for CoerceVisitor<'_, 'tcx> {
                 // FIXME: structurally normalize?
                 if self.fcx.tcx.is_lang_item(pred.def_id(), LangItem::Unsize)
                     && let ty::Dynamic(..) = pred.skip_binder().trait_ref.args.type_at(1).kind()
-                    && let ty::Infer(ty::TyVar(vid)) = pred.self_ty().skip_binder().kind()
+                    && let ty::Infer(ty::TyVar(vid)) = *pred.self_ty().skip_binder().kind()
                     && self.fcx.type_var_is_sized(vid)
                 {
                     // We get here when trying to unsize a type variable to a `dyn Trait`,

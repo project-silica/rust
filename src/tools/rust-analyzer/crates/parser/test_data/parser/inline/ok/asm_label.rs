@@ -1,3 +1,3 @@
 fn foo() {
-    k#asm("", label {});
+    builtin#asm("", label {});
 }

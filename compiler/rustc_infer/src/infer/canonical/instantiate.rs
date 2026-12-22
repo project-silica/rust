@@ -52,7 +52,7 @@ impl<'tcx, V> Canonical<'tcx, V> {
 /// Instantiate the values from `var_values` into `value`. `var_values`
 /// must be values for the set of canonical variables that appear in
 /// `value`.
-pub fn instantiate_value<'tcx, T>(
+pub(super) fn instantiate_value<'tcx, T>(
     tcx: TyCtxt<'tcx>,
     var_values: &CanonicalVarValues<'tcx>,
     value: T,
@@ -76,7 +76,7 @@ struct CanonicalInstantiator<'tcx> {
     tcx: TyCtxt<'tcx>,
 
     // The values that the bound vars are are being instantiated with.
-    var_values: ty::GenericArgs<'tcx>,
+    var_values: ty::GenericArgsRef<'tcx>,
 
     // Because we use `ty::BoundVarIndexKind::Canonical`, we can cache
     // based only on the entire ty, not worrying about a `DebruijnIndex`
@@ -89,7 +89,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for CanonicalInstantiator<'tcx> {
     }
 
     fn fold_ty(&mut self, t: Ty<'tcx>) -> Ty<'tcx> {
-        match t.kind() {
+        match *t.kind() {
             ty::Bound(ty::BoundVarIndexKind::Canonical, bound_ty) => {
                 self.var_values[bound_ty.var.as_usize()].expect_ty()
             }
@@ -149,7 +149,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for CanonicalInstantiator<'tcx> {
             .lock()
             .entry(c)
             .or_insert_with(|| highest_var_in_clauses(c));
-        let c_args = &self.var_values.as_tcx_slice()[..=index];
+        let c_args = &self.var_values[..=index];
 
         if let Some(c) = self.tcx.caches.clauses_cache.lock().get(&(c, c_args)) {
             c
@@ -167,7 +167,7 @@ fn highest_var_in_clauses<'tcx>(c: ty::Clauses<'tcx>) -> usize {
     }
     impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for HighestVarInClauses {
         fn visit_ty(&mut self, t: Ty<'tcx>) {
-            if let ty::Bound(ty::BoundVarIndexKind::Canonical, bound_ty) = t.kind() {
+            if let ty::Bound(ty::BoundVarIndexKind::Canonical, bound_ty) = *t.kind() {
                 self.max_var = self.max_var.max(bound_ty.var.as_usize());
             } else if t.has_type_flags(TypeFlags::HAS_CANONICAL_BOUND) {
                 t.super_visit_with(self);

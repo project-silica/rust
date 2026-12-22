@@ -22,9 +22,7 @@
                 ),
             },
             crate_attrs: [],
-            target_kind: Lib {
-                is_proc_macro: false,
-            },
+            is_proc_macro: false,
             proc_macro_cwd: AbsPathBuf(
                 "$ROOT$hello-world",
             ),
@@ -109,7 +107,7 @@
                 ),
             },
             crate_attrs: [],
-            target_kind: Bin,
+            is_proc_macro: false,
             proc_macro_cwd: AbsPathBuf(
                 "$ROOT$hello-world",
             ),
@@ -194,7 +192,7 @@
                 ),
             },
             crate_attrs: [],
-            target_kind: Example,
+            is_proc_macro: false,
             proc_macro_cwd: AbsPathBuf(
                 "$ROOT$hello-world",
             ),
@@ -279,7 +277,7 @@
                 ),
             },
             crate_attrs: [],
-            target_kind: Test,
+            is_proc_macro: false,
             proc_macro_cwd: AbsPathBuf(
                 "$ROOT$hello-world",
             ),
@@ -347,9 +345,7 @@
                 name: "libc",
             },
             crate_attrs: [],
-            target_kind: Lib {
-                is_proc_macro: false,
-            },
+            is_proc_macro: false,
             proc_macro_cwd: AbsPathBuf(
                 "$ROOT$.cargo/registry/src/github.com-1ecc6299db9ec823/libc-0.2.98",
             ),

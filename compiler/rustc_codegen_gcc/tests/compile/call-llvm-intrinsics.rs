@@ -15,7 +15,7 @@ impl Drop for A {
     }
 }
 
-extern "llvm-intrinsic" {
+extern "C" {
     #[link_name = "llvm.sqrt.f32"]
     fn sqrt(x: f32) -> f32;
 }

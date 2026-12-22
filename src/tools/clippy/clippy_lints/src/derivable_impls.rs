@@ -3,7 +3,6 @@ use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::msrvs::{self, Msrv};
 use clippy_utils::source::indent_of;
 use clippy_utils::{is_default_equivalent, peel_blocks};
-use rustc_attr_ir::find_attr;
 use rustc_errors::Applicability;
 use rustc_hir::def::{CtorKind, CtorOf, DefKind, Res};
 use rustc_hir::{
@@ -11,7 +10,7 @@ use rustc_hir::{
 };
 use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::ty::adjustment::{Adjust, PointerCoercion};
-use rustc_middle::ty::{self, AdtDef, GenericArgs, Ty, TypeckResults, VariantDef};
+use rustc_middle::ty::{self, AdtDef, GenericArgsRef, Ty, TypeckResults, VariantDef};
 use rustc_span::sym;
 
 declare_clippy_lint! {
@@ -78,7 +77,7 @@ fn is_path_self(e: &Expr<'_>) -> bool {
 
 fn contains_trait_object(ty: Ty<'_>) -> bool {
     match ty.kind() {
-        ty::Ref(_, ty, _) => contains_trait_object(ty),
+        ty::Ref(_, ty, _) => contains_trait_object(*ty),
         ty::Adt(def, args) => def.is_box() && args[0].as_type().is_some_and(contains_trait_object),
         ty::Dynamic(..) => true,
         _ => false,
@@ -98,7 +97,7 @@ fn check_struct<'tcx>(
     self_ty: &hir::Ty<'_>,
     func_expr: &Expr<'_>,
     adt_def: AdtDef<'_>,
-    ty_args: GenericArgs<'_>,
+    ty_args: GenericArgsRef<'_>,
     typeck_results: &'tcx TypeckResults<'tcx>,
     is_const: bool,
 ) {
@@ -243,14 +242,14 @@ impl<'tcx> LateLintPass<'tcx> for DerivableImpls {
             && let Node::ImplItem(impl_item) = cx.tcx.hir_node(impl_item_hir)
             && let ImplItemKind::Fn(_, b) = &impl_item.kind
             && let Body { value: func_expr, .. } = cx.tcx.hir_body(*b)
-            && let ty::Adt(adt_def, args) = cx
+            && let &ty::Adt(adt_def, args) = cx
                 .tcx
                 .type_of(item.owner_id)
                 .instantiate_identity()
                 .skip_norm_wip()
                 .kind()
             && let attrs = cx.tcx.hir_attrs(item.hir_id())
-            && !find_attr!(attrs, DocComment { .. })
+            && !attrs.iter().any(|attr| attr.doc_str().is_some())
             && cx.tcx.hir_attrs(impl_item_hir).is_empty()
         {
             let is_const = matches!(constness, hir::Constness::Const { always: false });

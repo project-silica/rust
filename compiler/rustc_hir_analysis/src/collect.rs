@@ -17,20 +17,18 @@
 use std::cell::Cell;
 use std::{assert_matches, debug_assert_matches, iter};
 
-use rustc_abi::{ExternAbi, Integer, IntegerType};
+use rustc_abi::{ExternAbi, Size};
 use rustc_ast::Recovered;
 use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
 use rustc_data_structures::thin_vec::{ThinVec, thin_vec};
 use rustc_errors::{
-    Applicability, Diag, DiagCtxtHandle, Diagnostic, E0228, E0732, ErrorGuaranteed, Level,
-    StashKey, struct_span_code_err,
+    Applicability, Diag, DiagCtxtHandle, Diagnostic, E0228, ErrorGuaranteed, Level, StashKey,
 };
-use rustc_hir::def::{CtorKind, DefKind};
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::intravisit::{InferKind, Visitor};
 use rustc_hir::{self as hir, GenericParamKind, HirId, Node, PreciseCapturingArgKind};
-use rustc_index::IndexVec;
 use rustc_infer::infer::{InferCtxt, SolverRegionConstraint, TyCtxtInferExt};
 use rustc_infer::traits::{DynCompatibilityViolation, ObligationCause};
 use rustc_lint_defs::builtin::REPR_C_ENUMS_LARGER_THAN_INT;
@@ -50,7 +48,7 @@ use rustc_trait_selection::traits::{
 use tracing::{debug, instrument};
 use ty::region_constraint::LeafRegionConstraint;
 
-use crate::check::wfcheck::{TestBinderBody, TestBinderExists, TestBinderForall, TestBinderItem};
+use crate::check::wfcheck::{TestBinderBody, TestBinderExists, TestBinderForall};
 use crate::diagnostics::{self, ElidedLifetimesAreNotAllowedInDelegations};
 use crate::hir_ty_lowering::{HirTyLowerer, InherentAssocCandidate, RegionInferReason};
 
@@ -242,7 +240,7 @@ fn bad_placeholder<'cx, 'tcx>(
 ) -> Diag<'cx> {
     let kind = if kind.ends_with('s') { format!("{kind}es") } else { format!("{kind}s") };
 
-    spans.sort_by_key(|span| span.lo_hi());
+    spans.sort();
     cx.dcx().create_err(diagnostics::PlaceholderNotAllowedItemSignatures { spans, kind })
 }
 
@@ -325,57 +323,21 @@ impl<'tcx> ItemCtxt<'tcx> {
         diag.emit_err()
     }
 
-    // The return value of this is not a normal binder. See docs on `check_test_binder_constraints`.
     #[instrument(level = "debug", skip(self), ret)]
-    pub(super) fn lower_test_binder_constraints(
+    pub(super) fn lower_test_binder_body(
         &self,
-        def_id: LocalDefId,
-        body: &hir::TestBinderBody<'tcx>,
-    ) -> ty::Binder<'tcx, TestBinderBody<'tcx>> {
-        let hir_id = self.tcx.local_def_id_to_hir_id(def_id);
-        let bound_vars = self.tcx.late_bound_vars(hir_id);
-        let body = self.lower_test_binder_body(body);
-        ty::Binder::bind_with_vars(body, bound_vars)
-    }
-
-    #[instrument(level = "debug", skip(self), ret)]
-    fn lower_test_binder_body(&self, body: &hir::TestBinderBody<'tcx>) -> TestBinderBody<'tcx> {
-        let hir::TestBinderBody { span, items: hir_items } = body;
-        let mut items: Vec<TestBinderItem<'_>> = vec![];
-        for hir_item in *hir_items {
-            match hir_item {
-                hir::TestBinderItem::Forall(forall) => {
-                    items.push(TestBinderItem::Forall(self.lower_test_binder_forall(forall)));
-                }
-                hir::TestBinderItem::Exists(exist) => {
-                    items.push(TestBinderItem::Exists(self.lower_test_binder_exists(exist)));
-                }
-                hir::TestBinderItem::Constraint(constraint) => {
-                    items.push(TestBinderItem::Constraint(
-                        self.lower_test_binder_constraint(constraint),
-                    ));
-                }
-                hir::TestBinderItem::Predicate(predicate) => {
-                    let mut clauses = Default::default();
-                    clauses_of::where_predicate_clauses(self, predicate, &mut clauses);
-                    for (clause, span) in clauses {
-                        items.push(TestBinderItem::Predicate { clause, span });
-                    }
-                }
-                hir::TestBinderItem::RegionEquality { lhs, rhs } => {
-                    let span = lhs.ident.span.to(rhs.ident.span);
-                    let lhs =
-                        self.lowerer().lower_lifetime(lhs, RegionInferReason::RegionPredicate);
-                    let rhs =
-                        self.lowerer().lower_lifetime(rhs, RegionInferReason::RegionPredicate);
-                    items.push(TestBinderItem::RegionEquality((
-                        ty::RegionEqPredicate(lhs, rhs),
-                        span,
-                    )));
-                }
-            }
+        item: &hir::TestBinderBody<'tcx>,
+    ) -> TestBinderBody<'tcx> {
+        let hir::TestBinderBody { foralls, exists, constraints, predicates } = item;
+        let foralls = foralls.iter().map(|forall| self.lower_test_binder_forall(forall)).collect();
+        let exists = exists.iter().map(|exists| self.lower_test_binder_exists(exists)).collect();
+        let constraints = self.lower_test_binder_constraint(&constraints);
+        let mut clauses = Default::default();
+        for predicate in *predicates {
+            clauses_of::where_predicate_clauses(self, predicate, &mut clauses);
         }
-        TestBinderBody { span: *span, items }
+        let predicates = clauses.into_iter().map(|(c, span)| (c.kind(), span)).collect();
+        TestBinderBody { foralls, exists, constraints, predicates }
     }
 
     #[instrument(level = "debug", skip(self), ret)]
@@ -383,25 +345,20 @@ impl<'tcx> ItemCtxt<'tcx> {
         &self,
         forall: &hir::TestBinderForall<'tcx>,
     ) -> TestBinderForall<'tcx> {
-        let params = forall.generics.params.iter().map(|p| p.span).collect();
-        let body = self.lower_test_binder_body(forall.body);
+        let bound_vars = self.tcx.late_bound_vars(forall.hir_id);
+        let value = self.lower_test_binder_body(forall.body);
         let mut type_outlives = vec![];
         let mut region_outlives = vec![];
         for predicate in forall.generics.predicates {
             self.lower_test_binder_assumptions(predicate, &mut type_outlives, &mut region_outlives);
         }
+        let body =
+            crate::check::wfcheck::WithWhereClauses { value, type_outlives, region_outlives };
+        let binder = ty::Binder::bind_with_vars(body, bound_vars);
         let assert_on_exit = forall
             .assert_on_exit
             .map(|assert_on_exit| self.lower_test_binder_constraint(assert_on_exit));
-        TestBinderForall {
-            span: forall.span,
-            universe: None,
-            params,
-            type_outlives,
-            region_outlives,
-            body,
-            assert_on_exit,
-        }
+        TestBinderForall { span: forall.span, binder, assert_on_exit }
     }
 
     #[instrument(level = "debug", skip(self), ret)]
@@ -409,55 +366,68 @@ impl<'tcx> ItemCtxt<'tcx> {
         &self,
         exists: &hir::TestBinderExists<'tcx>,
     ) -> TestBinderExists<'tcx> {
-        let params = exists.params.iter().map(|p| p.span).collect();
+        let bound_vars = self.tcx.late_bound_vars(exists.hir_id);
         let body = self.lower_test_binder_body(exists.body);
-        TestBinderExists { span: exists.span, params, body }
+        let binder = ty::Binder::bind_with_vars(body, bound_vars);
+        TestBinderExists { span: exists.span, binder }
     }
 
+    // FIXME: this is likely too basic, and we'll want to evolve/make this more advanced over time.
+    // For example, right now, if the user writes `forall<'a> where Foo<'a>: 'b`, that's not gonna
+    // work - that should be destructured into `where 'a: 'b`, whether by hand (and checked it was
+    // indeed done so, via compiler) or automatically by the test framework, unsure, but something.
     fn lower_test_binder_assumptions(
         &self,
         predicate: &hir::WherePredicate<'tcx>,
-        type_outlives: &mut Vec<ty::PolyTypeOutlivesClause<'tcx>>,
-        region_outlives: &mut Vec<ty::RegionOutlivesClause<'tcx>>,
+        type_outlives: &mut Vec<ty::Binder<'tcx, ty::OutlivesClause<'tcx, Ty<'tcx>>>>,
+        region_outlives: &mut Vec<(ty::Region<'tcx>, ty::Region<'tcx>)>,
     ) {
-        fn outlives_bounds<'tcx>(
-            dcx: DiagCtxtHandle<'tcx>,
-            bounds: hir::GenericBounds<'tcx>,
-        ) -> impl Iterator<Item = &'tcx hir::Lifetime> {
-            bounds.iter().flat_map(move |bound| match *bound {
-                rustc_hir::GenericBound::Trait(poly_trait_ref) => {
-                    dcx.span_err(
-                        poly_trait_ref.span,
-                        "trait bounds aren't supported in forall where clauses",
-                    );
-                    None
-                }
-                rustc_hir::GenericBound::Outlives(lifetime) => Some(lifetime),
-                rustc_hir::GenericBound::Use(_, span) => {
-                    dcx.span_err(span, "use bounds aren't supported in forall where clauses");
-                    None
-                }
-            })
-        }
         match predicate.kind {
             hir::WherePredicateKind::BoundPredicate(p) => {
                 let bound_vars = self.tcx.late_bound_vars(predicate.hir_id);
                 let ty = self.lower_ty(p.bounded_ty);
-                for lifetime in outlives_bounds(self.dcx(), p.bounds) {
-                    let region =
-                        self.lowerer().lower_lifetime(lifetime, RegionInferReason::RegionPredicate);
-                    let binder =
-                        ty::Binder::bind_with_vars(ty::OutlivesClause(ty, region), bound_vars);
-                    type_outlives.push(binder);
+                for bound in p.bounds {
+                    match bound {
+                        hir::GenericBound::Trait(poly_trait_ref) => {
+                            self.dcx()
+                                .span_err(poly_trait_ref.span, "trait bounds aren't supported yet");
+                        }
+                        hir::GenericBound::Outlives(lifetime) => {
+                            let region = self
+                                .lowerer()
+                                .lower_lifetime(lifetime, RegionInferReason::RegionPredicate);
+                            let binder = ty::Binder::bind_with_vars(
+                                ty::OutlivesClause(ty, region),
+                                bound_vars,
+                            );
+                            type_outlives.push(binder);
+                        }
+                        hir::GenericBound::Use(_, span) => {
+                            self.dcx().span_err(*span, "use bounds aren't supported yet");
+                        }
+                    }
                 }
             }
-            hir::WherePredicateKind::RegionPredicate(p) => {
-                let lhs =
-                    self.lowerer().lower_lifetime(p.lifetime, RegionInferReason::RegionPredicate);
-                for lifetime in outlives_bounds(self.dcx(), p.bounds) {
-                    let rhs =
-                        self.lowerer().lower_lifetime(lifetime, RegionInferReason::RegionPredicate);
-                    region_outlives.push(ty::OutlivesClause(lhs, rhs));
+            hir::WherePredicateKind::RegionPredicate(predicate) => {
+                let lhs = self
+                    .lowerer()
+                    .lower_lifetime(predicate.lifetime, RegionInferReason::RegionPredicate);
+                for bound in predicate.bounds {
+                    match bound {
+                        hir::GenericBound::Trait(poly_trait_ref) => {
+                            self.dcx()
+                                .span_err(poly_trait_ref.span, "trait bounds aren't supported yet");
+                        }
+                        hir::GenericBound::Outlives(lifetime) => {
+                            let rhs = self
+                                .lowerer()
+                                .lower_lifetime(lifetime, RegionInferReason::RegionPredicate);
+                            region_outlives.push((lhs, rhs));
+                        }
+                        hir::GenericBound::Use(_, span) => {
+                            self.dcx().span_err(*span, "use bounds aren't supported yet");
+                        }
+                    }
                 }
             }
         }
@@ -478,17 +448,13 @@ impl<'tcx> ItemCtxt<'tcx> {
                 .map(|item| self.lower_test_binder_constraint(item))
                 .reduce(SolverRegionConstraint::build_or)
                 .unwrap_or(SolverRegionConstraint::new_false()),
-            rustc_hir::TestBinderConstraint::Ambiguity { span } => {
-                SolverRegionConstraint::new_ambig(*span)
-            }
             hir::TestBinderConstraint::Lifetime { lhs, rhs } => {
                 let span = lhs.ident.span.to(rhs.ident.span);
                 let lhs = self.lowerer().lower_lifetime(lhs, RegionInferReason::RegionPredicate);
                 let rhs = self.lowerer().lower_lifetime(rhs, RegionInferReason::RegionPredicate);
-                SolverRegionConstraint::new_leaf(
-                    LeafRegionConstraint::RegionOutlives(lhs, rhs),
-                    span,
-                )
+                SolverRegionConstraint::new_leaf(LeafRegionConstraint::RegionOutlives(
+                    lhs, rhs, span,
+                ))
             }
             hir::TestBinderConstraint::PlaceholderOutlives { lhs, rhs } => {
                 let span = lhs.span.to(rhs.ident.span);
@@ -497,30 +463,24 @@ impl<'tcx> ItemCtxt<'tcx> {
                 // note that we cannot check that lhs is a placeholder at this moment, as at this
                 // point it is a bound variable that is not yet instantiated with a placeholder.
                 // instead, we check it when we emit the region constraint.
-                SolverRegionConstraint::new_leaf(
-                    LeafRegionConstraint::PlaceholderTyOutlives(lhs, rhs),
-                    span,
-                )
+                SolverRegionConstraint::new_leaf(LeafRegionConstraint::PlaceholderTyOutlives(
+                    lhs, rhs, span,
+                ))
             }
             hir::TestBinderConstraint::AliasOutlives {
                 bound_type_constraint:
                     hir::TestBinderBoundTypeConstraint { span, hir_id, params: _, lhs, rhs },
             } => {
                 let bound_vars = self.tcx.late_bound_vars(*hir_id);
-                let ty::Alias(_, lhs) = self.lower_ty(lhs).kind() else {
+                let &ty::Alias(_, lhs) = self.lower_ty(lhs).kind() else {
                     self.dcx().span_err(lhs.span, "bound type test binder constraint must be alias (it's a AliasTyOutlivesViaEnv)");
                     return SolverRegionConstraint::new_true();
                 };
                 let rhs = self.lowerer().lower_lifetime(rhs, RegionInferReason::RegionPredicate);
-                SolverRegionConstraint::new_leaf(
-                    LeafRegionConstraint::AliasTyOutlivesViaEnv(
-                        self.tcx().anonymize_bound_vars(ty::Binder::bind_with_vars(
-                            (lhs, rhs),
-                            bound_vars,
-                        )),
-                    ),
+                SolverRegionConstraint::new_leaf(LeafRegionConstraint::AliasTyOutlivesViaEnv(
+                    ty::Binder::bind_with_vars((lhs, rhs), bound_vars),
                     *span,
-                )
+                ))
             }
         }
     }
@@ -663,7 +623,7 @@ impl<'tcx> HirTyLowerer<'tcx> for ItemCtxt<'tcx> {
         item_def_id: DefId,
         item_segment: &rustc_hir::PathSegment<'_>,
         poly_trait_ref: ty::PolyTraitRef<'tcx>,
-    ) -> Result<(DefId, ty::GenericArgs<'tcx>), ErrorGuaranteed> {
+    ) -> Result<(DefId, ty::GenericArgsRef<'tcx>), ErrorGuaranteed> {
         if let Some(trait_ref) = poly_trait_ref.no_bound_vars() {
             let item_args = self.lowerer().lower_generic_args_of_assoc_item(
                 span,
@@ -867,7 +827,7 @@ pub(super) fn check_enum_variant_types(tcx: TyCtxt<'_>, def_id: LocalDefId) {
     let initial = repr_type.initial_discriminant(tcx);
     let mut prev_discr = None::<Discr<'_>>;
     // Some of the logic below relies on `i128` being able to hold all c_int and c_uint values.
-    assert!(tcx.sess.target.c_int.size().bits() < 128);
+    assert!(tcx.sess.target.c_int_width < 128);
     let mut min_discr = i128::MAX;
     let mut max_discr = i128::MIN;
 
@@ -880,17 +840,18 @@ pub(super) fn check_enum_variant_types(tcx: TyCtxt<'_>, def_id: LocalDefId) {
             Some(discr)
         } else {
             let span = tcx.def_span(variant.def_id);
-            tcx.dcx().emit_fatal(diagnostics::EnumDiscriminantOverflowed {
+            tcx.dcx().emit_err(diagnostics::EnumDiscriminantOverflowed {
                 span,
                 discr: prev_discr.unwrap().to_string(),
                 item_name: tcx.item_ident(variant.def_id),
                 wrapped_discr: wrapped_discr.to_string(),
             });
+            None
         }
         .unwrap_or(wrapped_discr);
 
-        if def.repr().c() && def.repr().int.is_none() {
-            let c_int = tcx.sess.target.c_int.size();
+        if def.repr().c() {
+            let c_int = Size::from_bits(tcx.sess.target.c_int_width);
             let c_uint_max = i128::try_from(c_int.unsigned_int_max()).unwrap();
             // c_int is a signed type, so get a proper signed version of the discriminant
             let discr_size = cur_discr.ty.int_size_and_signed(tcx).0;
@@ -1080,11 +1041,11 @@ fn adt_def(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::AdtDef<'_> {
         bug!("expected ADT to be an item");
     };
 
-    let mut repr = tcx.repr_options_of_def(def_id);
+    let repr = tcx.repr_options_of_def(def_id);
     let (kind, variants) = match &item.kind {
         ItemKind::Enum(_, _, def) => {
             let mut distance_from_explicit = 0;
-            let variants: IndexVec<_, _> = def
+            let variants = def
                 .variants
                 .iter()
                 .map(|v| {
@@ -1107,51 +1068,6 @@ fn adt_def(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::AdtDef<'_> {
                     )
                 })
                 .collect();
-
-            if repr.int.is_none() {
-                let is_unit =
-                    |var: &ty::VariantDef| matches!(var.ctor_kind(), Some(CtorKind::Const));
-                let get_disr = |var: &ty::VariantDef| match var.discr {
-                    ty::VariantDiscr::Explicit(disr) => Some(disr),
-                    ty::VariantDiscr::Relative(_) => None,
-                };
-
-                let non_unit = variants.iter().find(|var| !is_unit(var));
-                let disr_unit =
-                    variants.iter().filter(|var| is_unit(var)).find_map(|var| get_disr(var));
-                let disr_non_unit =
-                    variants.iter().filter(|var| !is_unit(var)).find_map(|var| get_disr(var));
-
-                if disr_non_unit.is_some() || (disr_unit.is_some() && non_unit.is_some()) {
-                    let mut err = struct_span_code_err!(
-                        tcx.dcx(),
-                        tcx.def_span(def_id),
-                        E0732,
-                        "`#[repr(inttype)]` must be specified for enums with explicit discriminants and non-unit variants"
-                    );
-                    if let Some(disr_non_unit) = disr_non_unit {
-                        err.span_label(
-                            tcx.def_span(disr_non_unit),
-                            "explicit discriminant on non-unit variant specified here",
-                        );
-                    } else {
-                        err.span_label(
-                            tcx.def_span(disr_unit.unwrap()),
-                            "explicit discriminant specified here",
-                        );
-                        err.span_label(
-                            tcx.def_span(non_unit.unwrap().def_id),
-                            "non-unit discriminant declared here",
-                        );
-                    }
-                    err.emit();
-                    // Pick a permissive type (i128 allows everything but positive integers larger than i128::MAX)
-                    // so the rest of the compiler can usually just keep going.
-                    // (Ideally we'd taint this ADT so we didn't have to pick a type here and
-                    // we'd 100% avoid invalid follow-up errors, but that would be a rather big refactor.)
-                    repr.int = Some(IntegerType::Fixed(Integer::I128, true));
-                }
-            }
 
             (AdtKind::Enum, variants)
         }
@@ -1526,7 +1442,7 @@ pub fn suggest_impl_trait<'tcx>(
 ) -> Option<String> {
     let format_as_assoc: fn(_, _, _, _, _) -> _ =
         |tcx: TyCtxt<'tcx>,
-         _: ty::GenericArgs<'tcx>,
+         _: ty::GenericArgsRef<'tcx>,
          trait_def_id: DefId,
          assoc_item_def_id: DefId,
          item_ty: Ty<'tcx>| {
@@ -1536,13 +1452,13 @@ pub fn suggest_impl_trait<'tcx>(
         };
     let format_as_parenthesized: fn(_, _, _, _, _) -> _ =
         |tcx: TyCtxt<'tcx>,
-         args: ty::GenericArgs<'tcx>,
+         args: ty::GenericArgsRef<'tcx>,
          trait_def_id: DefId,
          _: DefId,
          item_ty: Ty<'tcx>| {
             let trait_name = tcx.item_name(trait_def_id);
             let args_tuple = args.type_at(1);
-            let ty::Tuple(types) = args_tuple.kind() else {
+            let ty::Tuple(types) = *args_tuple.kind() else {
                 return None;
             };
             let types = types.make_suggestable(tcx, false, None)?;
@@ -1853,27 +1769,28 @@ fn rendered_precise_capturing_args<'tcx>(
 
 fn const_param_default<'tcx>(
     tcx: TyCtxt<'tcx>,
-    param_def_id: LocalDefId,
+    local_def_id: LocalDefId,
 ) -> ty::EarlyBinder<'tcx, Const<'tcx>> {
     let hir::Node::GenericParam(hir::GenericParam {
-        kind: hir::GenericParamKind::Const { default: Some(ct), .. },
+        kind: hir::GenericParamKind::Const { default: Some(default_ct), .. },
         ..
-    }) = tcx.hir_node_by_def_id(param_def_id)
+    }) = tcx.hir_node_by_def_id(local_def_id)
     else {
         span_bug!(
-            tcx.def_span(param_def_id),
-            "const_param_default: expected a const parameter with a default value"
+            tcx.def_span(local_def_id),
+            "`const_param_default` expected a generic parameter with a constant"
         )
     };
 
-    // FIXME: Don't lower in the context of parent. Blocked on the removal of GCE. See comment in
-    //        `type_of.rs` for details (Ctrl+F for `generics_of`).
-    let item_def_id = tcx.local_parent(param_def_id);
-    let icx = ItemCtxt::new(tcx, item_def_id);
+    let icx = ItemCtxt::new(tcx, local_def_id);
 
-    let ct = icx
-        .lowerer()
-        .lower_const_arg(ct, tcx.type_of(param_def_id).instantiate_identity().skip_norm_wip());
+    let def_id = local_def_id.to_def_id();
+    let identity_args = ty::GenericArgs::identity_for_item(tcx, tcx.parent(def_id));
+
+    let ct = icx.lowerer().lower_const_arg(
+        default_ct,
+        tcx.type_of(def_id).instantiate(tcx, identity_args).skip_norm_wip(),
+    );
     ty::EarlyBinder::bind(tcx, ct)
 }
 
@@ -1886,7 +1803,7 @@ fn anon_const_kind<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> ty::AnonConstKin
             debug_assert_matches!(const_arg.kind, hir::ConstArgKind::Anon(hir::AnonConst { def_id, .. }) if *def_id == def);
             if tcx.features().generic_const_exprs() {
                 ty::AnonConstKind::GCE
-            } else if tcx.features().gca() {
+            } else if tcx.features().gca_min_const_items() {
                 ty::AnonConstKind::MCG
             } else if let hir::Node::Expr(hir::Expr {
                 kind: hir::ExprKind::Repeat(_, repeat_count),

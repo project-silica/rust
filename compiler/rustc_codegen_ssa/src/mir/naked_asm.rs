@@ -1,5 +1,5 @@
 use rustc_abi::{BackendRepr, Float, Integer, Primitive, RegKind};
-use rustc_attr_ir::{InstructionSetAttr, Linkage};
+use rustc_hir::attrs::{InstructionSetAttr, Linkage};
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::mir::interpret::{CTFE_ALLOC_SALT, Scalar};
 use rustc_middle::mir::{self, InlineAsmOperand, START_BLOCK};
@@ -37,7 +37,7 @@ pub fn codegen_naked_asm<
         line_spans,
         targets: _,
         unwind: _,
-    } = mir.basic_blocks[START_BLOCK].terminator.kind
+    } = mir.basic_blocks[START_BLOCK].terminator().kind
     else {
         bug!("#[naked] functions should always terminate with an asm! block")
     };
@@ -101,7 +101,7 @@ fn inline_to_global_operand<'a, 'tcx, Cx: LayoutOf<'tcx, LayoutOfResult = TyAndL
             );
 
             let instance = match mono_type.kind() {
-                ty::FnDef(def_id, args) => Instance::expect_resolve(
+                &ty::FnDef(def_id, args) => Instance::expect_resolve(
                     cx.tcx(),
                     cx.typing_env(),
                     def_id,
@@ -153,7 +153,7 @@ fn prefix_and_suffix<'tcx>(
     let asm_binary_format = &tcx.sess.target.binary_format;
 
     let is_arm = tcx.sess.target.arch == Arch::Arm;
-    let is_thumb = tcx.sess.rust_target_features.contains(&sym::thumb_mode);
+    let is_thumb = tcx.sess.internal_target_features.contains(&sym::thumb_mode);
     let function_sections =
         tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections);
 
@@ -228,6 +228,7 @@ fn prefix_and_suffix<'tcx>(
                 // LTO can fail when internal linkage is used.
                 emit_fatal("naked functions may not have internal linkage")
             }
+            Linkage::Common => emit_fatal("Functions may not have common linkage"),
             Linkage::AvailableExternally => {
                 // this would make the function equal an extern definition
                 emit_fatal("Functions may not have available_externally linkage")
@@ -490,20 +491,17 @@ fn wasm_type<'tcx>(signature: &mut String, arg_abi: &ArgAbi<'_, Ty<'tcx>>, ptr_t
                     ..=8 => "f64",
                     _ => ptr_type,
                 },
-                RegKind::PpcF128 => bug!("not a valid wasm type"),
                 RegKind::Vector { .. } => "v128",
             };
 
             signature.push_str(wrapped_wasm_type);
         }
         PassMode::Indirect { .. } => signature.push_str(ptr_type),
-        PassMode::IndirectUnsized { .. } => bug!("unsized argument to naked asm"),
     }
 }
 
 fn wasm_primitive(primitive: Primitive, ptr_type: &'static str) -> &'static str {
     match primitive {
-        Primitive::Bool => "i32",
         Primitive::Int(integer, _) => match integer {
             Integer::I8 | Integer::I16 | Integer::I32 => "i32",
             Integer::I64 => "i64",
@@ -515,9 +513,7 @@ fn wasm_primitive(primitive: Primitive, ptr_type: &'static str) -> &'static str 
             Float::F16B => bug!("`f16b` unsupported on wasm"),
             Float::F16 | Float::F32 => "f32",
             Float::F64 => "f64",
-            Float::X87F80 => bug!("`x87_f80` unsupported on wasm"),
             Float::F128 => "i64, i64",
-            Float::PpcF128 => bug!("`ppcf128` unsupported on wasm"),
         },
         Primitive::Pointer(_) => ptr_type,
     }

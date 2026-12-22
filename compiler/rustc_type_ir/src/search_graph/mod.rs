@@ -115,7 +115,7 @@ pub trait Delegate: Sized {
 /// In the initial iteration of a cycle, we do not yet have a provisional
 /// result. In the case we return an initial provisional result depending
 /// on the kind of cycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "nightly", derive(Decodable_NoContext, Encodable_NoContext, StableHash))]
 pub enum PathKind {
     /// A path consisting of only inductive/unproductive steps. Their initial
@@ -131,19 +131,29 @@ pub enum PathKind {
     Coinductive,
     /// A path which is treated as ambiguous. Once a path has this path kind
     /// any other segment does not change its kind.
+    ///
+    /// This is currently only used when fuzzing to support negative reasoning.
+    /// For more details, see #143054.
     ForcedAmbiguity,
 }
 
 impl PathKind {
     /// Returns the path kind when merging `self` with `rest`.
     ///
-    /// For example, given an inductive path `self` and a coinductive path `rest`,
-    /// the extension of `self` with `rest` is coinductive.
+    /// Given an inductive path `self` and a coinductive path `rest`,
+    /// the path `self -> rest` would be coinductive.
     ///
-    /// This operation represents an ordering and is equivalent to `max(self, rest)`.
-    #[inline]
+    /// This operation represents an ordering and would be equivalent
+    /// to `max(self, rest)`.
     fn extend(self, rest: PathKind) -> PathKind {
-        std::cmp::max(self, rest)
+        match (self, rest) {
+            (PathKind::ForcedAmbiguity, _) | (_, PathKind::ForcedAmbiguity) => {
+                PathKind::ForcedAmbiguity
+            }
+            (PathKind::Coinductive, _) | (_, PathKind::Coinductive) => PathKind::Coinductive,
+            (PathKind::Unknown, _) | (_, PathKind::Unknown) => PathKind::Unknown,
+            (PathKind::Inductive, PathKind::Inductive) => PathKind::Inductive,
+        }
     }
 }
 
@@ -253,7 +263,7 @@ impl CandidateHeadUsages {
 /// Whether evaluating a given goal should be done with a lower available depth from
 /// its parent goal.
 ///
-/// Normally, it should be `Yes`, but among rustc's predicate goals, `select-assoc-candidate`
+/// Normally, it should be `Yes`, but among rustc's predicate goals, `normalizes-to`
 /// goals are exceptions. They act like functions that used for normalizing associated
 /// terms while evaluating projection goals with fully unconstrained expected term.
 /// We don't want to lower the available depths for those function-like goals, otherwise
@@ -521,25 +531,12 @@ impl<X: Cx> NestedGoals<X> {
     /// to all nested goals of that nested goal are also inductive. Otherwise the paths are
     /// the same as for the child.
     fn extend_from_child(&mut self, step_kind: PathKind, nested_goals: &NestedGoals<X>) {
-        if nested_goals.is_empty() {
-            return;
-        }
-
-        // Each nested goal is updated independently, so traversal order cannot
-        // affect the result.
-        #[expect(rustc::potential_query_instability)]
-        if self.is_empty() {
-            // Manually avoid HashMap lookups for every input if there aren't
-            // any preexisting entries.
-            self.nested_goals.clone_from(&nested_goals.nested_goals);
-            for paths_to_nested in self.nested_goals.values_mut() {
-                *paths_to_nested = paths_to_nested.extend_with(step_kind);
-            }
-        } else {
-            for (input, paths_to_nested) in nested_goals.iter() {
-                let paths_to_nested = paths_to_nested.extend_with(step_kind);
-                self.insert(input, paths_to_nested);
-            }
+        // Each nested goal is updated independently, and `insert` only unions paths for that
+        // goal, so traversal order cannot affect the result.
+        #[allow(rustc::potential_query_instability)]
+        for (input, paths_to_nested) in nested_goals.iter() {
+            let paths_to_nested = paths_to_nested.extend_with(step_kind);
+            self.insert(input, paths_to_nested);
         }
     }
 
@@ -753,7 +750,7 @@ impl<D: Delegate<Cx = X>, X: Cx> SearchGraph<D> {
             #[allow(rustc::potential_query_instability)]
             for (head_index, usages) in usages.into_iter() {
                 if head_index == entry_index {
-                    entry.usages.as_mut().unwrap().ignore_usages(usages);
+                    entry.usages.unwrap().ignore_usages(usages);
                 } else {
                     entry.heads.ignore_usages(head_index, usages);
                 }
@@ -1195,73 +1192,53 @@ impl<D: Delegate<Cx = X>, X: Cx> SearchGraph<D, X> {
             return false;
         }
 
-        if self.provisional_cache.is_empty() {
-            return true;
-        }
-
-        // The global cache entry is also invalid if a provisional cache entry would apply
-        // to any of its nested goals.
-        let has_applicable_provisional =
-            |input: X::Input,
-             path_from_global_entry: PathsToNested,
-             entries: &[ProvisionalCacheEntry<X>]| {
-                debug!(?input, ?path_from_global_entry, ?entries, "candidate_is_applicable");
-                // A provisional cache entry is applicable if the path to
-                // its highest cycle head is equal to the expected path.
-                for &ProvisionalCacheEntry {
-                    encountered_overflow,
-                    ref heads,
-                    path_from_head: head_to_provisional,
-                    result: _,
-                } in entries.iter()
-                {
-                    // We don't have to worry about provisional cache entries which encountered
-                    // overflow, see the relevant comment in `lookup_provisional_cache`.
-                    if encountered_overflow {
-                        continue;
-                    }
-
-                    // A provisional cache entry only applies if the path from its highest head
-                    // matches the path when encountering the goal.
-                    //
-                    // We check if any of the paths taken while computing the global goal
-                    // would end up with an applicable provisional cache entry.
-                    let head_index = heads.highest_cycle_head_index();
-                    let head_to_curr =
-                        Self::cycle_path_kind(&self.stack, step_kind_from_parent, head_index);
-                    let full_paths = path_from_global_entry.extend_with(head_to_curr);
-                    if full_paths.contains(head_to_provisional.into()) {
-                        debug!(
-                            ?full_paths,
-                            ?head_to_provisional,
-                            "cache entry not applicable due to matching paths"
-                        );
-                        return true;
-                    }
-                }
-                false
-            };
-
-        let nested_goals = &nested_goals.nested_goals;
-        let provisional_entries = &self.provisional_cache;
-
+        // The global cache entry is also invalid if there's a provisional cache entry
+        // would apply for any of its nested goals.
         // Any matching provisional entry rejects the candidate,
         // so iteration order only affects when we return `false`, not the final answer.
         #[allow(rustc::potential_query_instability)]
-        let has_conflict = if provisional_entries.len() < nested_goals.len() {
-            provisional_entries.iter().any(|(&input, entries)| {
-                nested_goals
-                    .get(&input)
-                    .is_some_and(|&paths| has_applicable_provisional(input, paths, entries))
-            })
-        } else {
-            nested_goals.iter().any(|(&input, &paths)| {
-                provisional_entries
-                    .get(&input)
-                    .is_some_and(|entries| has_applicable_provisional(input, paths, entries))
-            })
-        };
-        !has_conflict
+        for (input, path_from_global_entry) in nested_goals.iter() {
+            let Some(entries) = self.provisional_cache.get(&input) else {
+                continue;
+            };
+
+            debug!(?input, ?path_from_global_entry, ?entries, "candidate_is_applicable");
+            // A provisional cache entry is applicable if the path to
+            // its highest cycle head is equal to the expected path.
+            for &ProvisionalCacheEntry {
+                encountered_overflow,
+                ref heads,
+                path_from_head: head_to_provisional,
+                result: _,
+            } in entries.iter()
+            {
+                // We don't have to worry about provisional cache entries which encountered
+                // overflow, see the relevant comment in `lookup_provisional_cache`.
+                if encountered_overflow {
+                    continue;
+                }
+
+                // A provisional cache entry only applies if the path from its highest head
+                // matches the path when encountering the goal.
+                //
+                // We check if any of the paths taken while computing the global goal
+                // would end up with an applicable provisional cache entry.
+                let head_index = heads.highest_cycle_head_index();
+                let head_to_curr =
+                    Self::cycle_path_kind(&self.stack, step_kind_from_parent, head_index);
+                let full_paths = path_from_global_entry.extend_with(head_to_curr);
+                if full_paths.contains(head_to_provisional.into()) {
+                    debug!(
+                        ?full_paths,
+                        ?head_to_provisional,
+                        "cache entry not applicable due to matching paths"
+                    );
+                    return false;
+                }
+            }
+        }
+
+        true
     }
 
     /// Used when fuzzing the global cache. Accesses the global cache without
@@ -1408,11 +1385,6 @@ impl<D: Delegate<Cx = X>, X: Cx> SearchGraph<D, X> {
             //
             // See tests/ui/traits/next-solver/cycles/fixpoint-rerun-all-cycle-heads.rs
             // for an example.
-            //
-            // FIXME: We should assert that region constraints match when both results
-            // have certainty `Yes` but the weakened leak check means there
-            // may be additional constraints involving leaked placeholders.
-            // See `tests/ui/traits/next-solver/cycles/leak-check-coinductive-cycle.rs`.
             //
             // Check whether we reached a fixpoint, either because the final result
             // is equal to the provisional result of the previous iteration, or because

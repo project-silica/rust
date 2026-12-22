@@ -1,5 +1,5 @@
 fn foo() {
-    k#asm(
+    builtin#asm(
         label crashy = { return; }
     );
 }

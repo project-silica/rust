@@ -31,16 +31,15 @@ impl AssocItem {
         match self.kind {
             ty::AssocKind::Type { data: AssocTypeData::Normal(name) } => Some(name),
             ty::AssocKind::Type { data: AssocTypeData::Rpitit(_) } => None,
-            ty::AssocKind::Const { data: AssocConstData::Named(name), .. } => Some(name),
-            ty::AssocKind::Const { data: AssocConstData::Anonymous, .. } => None,
+            ty::AssocKind::Const { name, .. } => Some(name),
             ty::AssocKind::Fn { name, .. } => Some(name),
         }
     }
 
-    // Gets the identifier name. Aborts if it lacks one, e.g. for an RPITIT
-    // associated type or an anonymous associated const.
+    // Gets the identifier name. Aborts if it lacks one, i.e. is an RPITIT
+    // associated type.
     pub fn name(&self) -> Symbol {
-        self.opt_name().expect("name of anonymous associated item")
+        self.opt_name().expect("name of non-Rpitit assoc item")
     }
 
     pub fn ident(&self, tcx: TyCtxt<'_>) -> Ident {
@@ -121,11 +120,7 @@ impl AssocItem {
                 tcx.fn_sig(self.def_id).instantiate_identity().skip_binder().to_string()
             }
             ty::AssocKind::Type { .. } => format!("type {};", self.name()),
-            ty::AssocKind::Const { data, .. } => {
-                let name = match data {
-                    AssocConstData::Named(name) => name,
-                    AssocConstData::Anonymous => rustc_span::symbol::kw::Underscore,
-                };
+            ty::AssocKind::Const { name, .. } => {
                 format!("const {}: {:?};", name, tcx.type_of(self.def_id).instantiate_identity())
             }
         }
@@ -152,10 +147,6 @@ impl AssocItem {
             }
             ty::AssocKind::Fn { .. } => false,
         }
-    }
-
-    pub fn is_anon_const(&self) -> bool {
-        matches!(self.kind, ty::AssocKind::Const { data: AssocConstData::Anonymous, .. })
     }
 
     pub fn is_fn(&self) -> bool {
@@ -189,15 +180,8 @@ pub enum AssocTypeData {
 }
 
 #[derive(Copy, Clone, PartialEq, Debug, StableHash, Eq, Hash, Encodable, Decodable)]
-pub enum AssocConstData {
-    Named(Symbol),
-    /// An associated constant named `_`, which *semantically* has no name.
-    Anonymous,
-}
-
-#[derive(Copy, Clone, PartialEq, Debug, StableHash, Eq, Hash, Encodable, Decodable)]
 pub enum AssocKind {
-    Const { data: AssocConstData },
+    Const { name: Symbol },
     Fn { name: Symbol, has_self: bool },
     Type { data: AssocTypeData },
 }
@@ -282,14 +266,6 @@ impl AssocItems {
     /// for a known trait, make that trait a lang item instead of indexing this array.
     pub fn in_definition_order(&self) -> impl '_ + Iterator<Item = &ty::AssocItem> {
         self.items.iter().map(|(_, v)| v)
-    }
-
-    /// Returns named associated items in definition order.
-    ///
-    /// New code should avoid relying on definition order. If you need a particular associated item
-    /// for a known trait, make that trait a lang item instead of indexing this array.
-    pub fn named_items_in_definition_order(&self) -> impl '_ + Iterator<Item = &ty::AssocItem> {
-        self.items.iter().filter_map(|(name, v)| name.is_some().then(|| v))
     }
 
     pub fn len(&self) -> usize {

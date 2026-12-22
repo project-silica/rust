@@ -1,4 +1,4 @@
-//@ compile-flags: -Zoffload=Host -Zunstable-options -C opt-level=1 -Clto=fat
+//@ compile-flags: -Zoffload=Test -Zunstable-options -C opt-level=1 -Clto=fat
 //@ no-prefer-dynamic
 //@ needs-offload
 
@@ -12,7 +12,7 @@
 
 // CHECK: define{{( dso_local)?}} void @main()
 // CHECK-NOT: define
-// CHECK: %addr = alloca [8 x i8], align 8
+// CHECK: %addr = alloca i64, align 8
 // CHECK: store float 4.200000e+01, ptr [[TMP:%[^,]+]], align 4
 // CHECK: [[VAL:%[0-9]+]] = load i32, ptr [[TMP]], align 4
 // CHECK: [[VAL_I64:%[0-9]+]] = zext i32 [[VAL]] to i64

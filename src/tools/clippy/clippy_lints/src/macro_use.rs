@@ -6,8 +6,8 @@ use rustc_errors::Applicability;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::{self as hir, AmbigArg, UseTree};
 use rustc_lint::{LateContext, LateLintPass, LintContext as _, impl_lint_pass};
+use rustc_span::Span;
 use rustc_span::edition::Edition;
-use rustc_span::{OrdSpan, Span};
 use std::collections::BTreeMap;
 
 declare_clippy_lint! {
@@ -148,10 +148,10 @@ impl LateLintPass<'_> for MacroUseImports {
                     // a path should always consist of 2 or more segments
                     [] | [_] => return,
                     [root, item] => {
-                        if check_dup.iter().all(|i| i != *item) {
+                        if !check_dup.contains(&(*item).to_string()) {
                             used.entry((
                                 (*root).to_string(),
-                                OrdSpan(*span),
+                                span,
                                 hir_id.local_id,
                                 cx.tcx.def_path_hash(hir_id.owner.def_id.into()),
                             ))
@@ -162,11 +162,11 @@ impl LateLintPass<'_> for MacroUseImports {
                         }
                     },
                     [root, rest @ ..] => {
-                        if rest.iter().all(|item| check_dup.iter().all(|f| f != item)) {
+                        if rest.iter().all(|item| !check_dup.contains(&(*item).to_string())) {
                             let filtered = rest
                                 .iter()
                                 .filter_map(|item| {
-                                    if check_dup.iter().any(|f| f == item) {
+                                    if check_dup.contains(&(*item).to_string()) {
                                         None
                                     } else {
                                         Some((*item).to_string())
@@ -175,7 +175,7 @@ impl LateLintPass<'_> for MacroUseImports {
                                 .collect::<Vec<_>>();
                             used.entry((
                                 (*root).to_string(),
-                                OrdSpan(*span),
+                                span,
                                 hir_id.local_id,
                                 cx.tcx.def_path_hash(hir_id.owner.def_id.into()),
                             ))
@@ -187,7 +187,7 @@ impl LateLintPass<'_> for MacroUseImports {
                             let rest = rest.to_vec();
                             used.entry((
                                 (*root).to_string(),
-                                OrdSpan(*span),
+                                span,
                                 hir_id.local_id,
                                 cx.tcx.def_path_hash(hir_id.owner.def_id.into()),
                             ))
@@ -215,11 +215,11 @@ impl LateLintPass<'_> for MacroUseImports {
                     cx,
                     MACRO_USE_IMPORTS,
                     *hir_id,
-                    span.0,
+                    *span,
                     "`macro_use` attributes are no longer needed in the Rust 2018 edition",
                     |diag| {
                         diag.span_suggestion(
-                            span.0,
+                            *span,
                             "remove the attribute and import the macro directly, try",
                             format!("use {import};"),
                             Applicability::MaybeIncorrect,

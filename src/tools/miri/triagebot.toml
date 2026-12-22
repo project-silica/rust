@@ -18,10 +18,6 @@ allow-unauthenticated = [
 warn_non_default_branch = true
 contributing_url = "https://github.com/rust-lang/miri/blob/master/CONTRIBUTING.md#pr-review-process"
 llm_policy_url = "https://github.com/rust-lang/miri/blob/master/CONTRIBUTING.md#ai-policy"
-[assign.custom_messages]
-auto-assign-no-one-welcome = """
-Welcome, and thank you for contributing to Miri! A reviewer will take a look at your PR, typically within a week or two.
-"""
 
 [no-merges]
 exclude_titles = ["Rustup"]
@@ -49,9 +45,6 @@ new_pr = true
 [autolabel."S-waiting-on-author"]
 new_draft = true
 
-# Post a comment when a PR gets un-drafted.
-[undraft-comment]
-
 # Canonicalize issue numbers to avoid closing the wrong issue when upstreaming this subtree.
 [canonicalize-issue-links]
 
@@ -60,7 +53,3 @@ new_draft = true
 
 # Add link to the review body to review changes since posting it.
 [review-changes-since]
-
-# Allow 'rustbot merge'.
-[merge]
-type = "merge-queue"

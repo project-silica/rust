@@ -40,8 +40,8 @@ declare_lint! {
     @future_incompatible = FutureIncompatibleInfo {
         reason: fcw!(EditionSemanticsChange 2021 "panic-macro-consistency"),
         explain_reason: false,
-    },
-    report_in_external_macro,
+    };
+    report_in_external_macro
 }
 
 declare_lint_pass!(NonPanicFmt => [NON_FMT_PANICS]);
@@ -49,7 +49,7 @@ declare_lint_pass!(NonPanicFmt => [NON_FMT_PANICS]);
 impl<'tcx> LateLintPass<'tcx> for NonPanicFmt {
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx hir::Expr<'tcx>) {
         if let hir::ExprKind::Call(f, [arg]) = &expr.kind
-            && let ty::FnDef(def_id, _) = cx.typeck_results().expr_ty(f).kind()
+            && let &ty::FnDef(def_id, _) = cx.typeck_results().expr_ty(f).kind()
         {
             let f_diagnostic_name = cx.tcx.get_diagnostic_name(def_id);
 
@@ -367,5 +367,5 @@ fn is_arg_inside_call(arg: Span, call: Span) -> bool {
     // panic call in the source file, to avoid invalid suggestions when macros are involved.
     // We specifically check for the spans to not be identical, as that happens sometimes when
     // proc_macros lie about spans and apply the same span to all the tokens they produce.
-    call.contains(arg) && call.lo_hi() != arg.lo_hi()
+    call.contains(arg) && !call.source_equal(arg)
 }

@@ -10,6 +10,7 @@
 //! defined directly on the `f32` type.
 
 #![stable(feature = "rust1", since = "1.0.0")]
+#![allow(missing_docs)]
 
 #[stable(feature = "rust1", since = "1.0.0")]
 #[allow(deprecated, clippy::legacy_numeric_constants)]
@@ -358,7 +359,7 @@ impl f32 {
     #[stable(feature = "rust1", since = "1.0.0")]
     #[inline]
     pub fn powf(self, n: f32) -> f32 {
-        intrinsics::powf(self, n)
+        intrinsics::powf32(self, n)
     }
 
     /// Returns the square root of a number.

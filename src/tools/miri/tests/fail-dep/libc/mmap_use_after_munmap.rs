@@ -1,6 +1,8 @@
 //@compile-flags: -Zmiri-disable-isolation
 //@ignore-target: windows # No mmap on Windows
 
+#![feature(rustc_private)]
+
 fn main() {
     unsafe {
         let ptr = libc::mmap(

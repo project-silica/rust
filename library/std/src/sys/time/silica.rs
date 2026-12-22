@@ -1,7 +1,5 @@
-use core::num::niche_types::Nanoseconds;
-
 use crate::sys::pal::abi;
-use crate::time::{Duration, Instant};
+use crate::time::Duration;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -67,9 +65,27 @@ impl Timespec {
     }
 }
 
-pub fn now() -> Instant {
-    let t = Timespec::now(abi::CLOCK_MONOTONIC);
-    Instant { secs: t.secs, nanos: Nanoseconds::new(t.nanos).unwrap() }
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Instant {
+    t: Timespec,
+}
+
+impl Instant {
+    pub fn now() -> Instant {
+        Instant { t: Timespec::now(abi::CLOCK_MONOTONIC) }
+    }
+
+    pub fn checked_sub_instant(&self, other: &Instant) -> Option<Duration> {
+        self.t.sub_timespec(&other.t).ok()
+    }
+
+    pub fn checked_add_duration(&self, other: &Duration) -> Option<Instant> {
+        Some(Instant { t: self.t.checked_add_duration(other)? })
+    }
+
+    pub fn checked_sub_duration(&self, other: &Duration) -> Option<Instant> {
+        Some(Instant { t: self.t.checked_sub_duration(other)? })
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

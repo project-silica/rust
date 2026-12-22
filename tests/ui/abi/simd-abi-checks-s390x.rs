@@ -15,6 +15,7 @@
 #![feature(no_core)]
 #![no_core]
 #![crate_type = "lib"]
+#![expect(improper_ctypes_definitions)]
 
 extern crate minicore;
 use minicore::simd::*;

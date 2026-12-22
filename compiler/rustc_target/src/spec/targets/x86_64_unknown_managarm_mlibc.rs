@@ -1,6 +1,4 @@
-use crate::spec::{
-    Arch, Cc, LinkerFlavor, Lld, StackProbeType, StdCrate, StdSupport, Target, base,
-};
+use crate::spec::{Arch, Cc, LinkerFlavor, Lld, StackProbeType, Target, base};
 
 pub(crate) fn target() -> Target {
     let mut base = base::managarm_mlibc::opts();
@@ -16,7 +14,6 @@ pub(crate) fn target() -> Target {
             tier: Some(3),
             host_tools: Some(false),
             std: Some(false),
-            standard_library_support: StdSupport::from_crate(StdCrate::Core),
         },
         pointer_width: 64,
         data_layout:

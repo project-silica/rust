@@ -1,17 +1,15 @@
-use clippy_config::Conf;
 use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::macros::{find_assert_args, root_macro_call_first_node};
-use clippy_utils::msrvs::{self, Msrv};
 use clippy_utils::res::MaybeDef as _;
 use clippy_utils::source::walk_span_to_context;
 use clippy_utils::sugg::Sugg;
+use clippy_utils::sym;
 use clippy_utils::ty::implements_trait;
-use clippy_utils::{is_in_const_context, sym};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::Applicability;
 use rustc_hir::{Expr, ExprKind, UnOp};
-use rustc_lint::{LateContext, LateLintPass, LintContext as _, impl_lint_pass};
-use rustc_middle::ty::{self, IsSuggestable as _, Ty};
+use rustc_lint::{LateContext, LateLintPass, LintContext as _, declare_lint_pass};
+use rustc_middle::ty::{self, Ty};
 use rustc_span::Span;
 
 declare_clippy_lint! {
@@ -19,8 +17,7 @@ declare_clippy_lint! {
     ///
     /// Checks assertions that only test whether a supported value is empty.
     ///
-    /// The lint handles `assert!` and `debug_assert!` calls on strings, slices, arrays, `Vec`, `VecDeque` and
-    /// `BinaryHeap`.
+    /// The lint handles `assert!` and `debug_assert!` calls on strings, slices, arrays, and `Vec`.
     ///
     /// ### Why is this bad?
     ///
@@ -68,23 +65,13 @@ declare_clippy_lint! {
     /// assert_eq!(items, [] as [i32; 0]);
     /// assert_ne!(items, [] as [i32; 0]);
     /// ```
-    #[clippy::version = "1.99.0"]
+    #[clippy::version = "1.98.0"]
     pub ASSERT_IS_EMPTY,
     pedantic,
     "asserting on emptiness without showing the asserted value on failure"
 }
 
-impl_lint_pass!(AssertIsEmpty => [ASSERT_IS_EMPTY]);
-
-pub struct AssertIsEmpty {
-    msrv: Msrv,
-}
-
-impl AssertIsEmpty {
-    pub fn new(conf: &Conf) -> Self {
-        Self { msrv: conf.msrv.into() }
-    }
-}
+declare_lint_pass!(AssertIsEmpty => [ASSERT_IS_EMPTY]);
 
 impl<'tcx> LateLintPass<'tcx> for AssertIsEmpty {
     /// Finds assertion conditions that only test emptiness.
@@ -94,22 +81,29 @@ impl<'tcx> LateLintPass<'tcx> for AssertIsEmpty {
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
         // `assert!` and `debug_assert!` expand to `if`; skip other expressions before walking the
         // macro backtrace.
-        if matches!(expr.kind, ExprKind::If(..))
-            && !is_in_const_context(cx)
-            && let Some((macro_name, condition, assert_span)) = assert_call(cx, expr)
-            && let Some((assertion_kind, receiver)) = emptiness_assertion(condition)
-            && let Some((receiver_suffix, empty_value)) = assertion_suggestion(cx, receiver, self.msrv)
-        {
-            emit_assertion_suggestion(
-                cx,
-                macro_name,
-                assert_span,
-                condition,
-                assertion_kind,
-                receiver,
-                (receiver_suffix, &empty_value),
-            );
+        if !matches!(expr.kind, ExprKind::If(..)) {
+            return;
         }
+
+        let Some((macro_name, condition, assert_span)) = assert_call(cx, expr) else {
+            return;
+        };
+        let Some((assertion_kind, receiver)) = emptiness_assertion(condition) else {
+            return;
+        };
+        let Some((receiver_suffix, empty_value)) = assertion_suggestion(cx, receiver) else {
+            return;
+        };
+
+        emit_assertion_suggestion(
+            cx,
+            macro_name,
+            assert_span,
+            condition,
+            assertion_kind,
+            receiver,
+            (receiver_suffix, &empty_value),
+        );
     }
 }
 
@@ -202,15 +196,8 @@ impl AssertionKind {
 /// The replacement assertion must compile, compare the same value, and print useful failure
 /// output. Returns `None` for unsupported collection types and for element types that cannot be
 /// printed and compared by the replacement assertion.
-fn assertion_suggestion<'tcx>(
-    cx: &LateContext<'tcx>,
-    receiver: &'tcx Expr<'tcx>,
-    msrv: Msrv,
-) -> Option<(&'static str, String)> {
+fn assertion_suggestion<'tcx>(cx: &LateContext<'tcx>, receiver: &'tcx Expr<'tcx>) -> Option<(&'static str, String)> {
     let receiver_ty = cx.typeck_results().expr_ty(receiver);
-    if receiver_ty.peel_refs().is_diag_item(cx, sym::BinaryHeap) && !msrv.meets(cx, msrvs::BINARY_HEAP_AS_SLICE) {
-        return None;
-    }
     let suggestion = suggestion_for_type(cx, receiver_ty)?;
     if type_is_printable_and_comparable(cx, receiver_ty.peel_refs()) {
         Some(suggestion)
@@ -221,8 +208,8 @@ fn assertion_suggestion<'tcx>(
 
 /// Returns the receiver suffix and empty value for this receiver type.
 ///
-/// Arrays and borrowed vectors are compared through slices because direct comparison with `[]`
-/// does not compile for those receiver types. Returns `None` when the receiver has no compact
+/// Arrays and borrowed vectors are compared through slices because direct comparison with `[]` does
+/// not compile for those receiver types. Returns `None` when the receiver has no compact
 /// empty-literal comparison.
 fn suggestion_for_type<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> Option<(&'static str, String)> {
     match ty.kind() {
@@ -236,26 +223,17 @@ fn suggestion_for_type<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> Option<(&'
 /// Returns the empty value for receivers that compare directly after peeling references.
 ///
 /// `String` and `str` compare against `""`. Slices compare against `[]`. `Vec<T>` compares
-/// against `[] as [T; 0]` so the empty value carries the element type. Binary heaps are compared
-/// through `as_slice()` because they do not implement `PartialEq`. `VecDeque<T>` compares
-/// against `VecDeque::new()`. Returns `None` for other receiver types.
+/// against `[] as [T; 0]` so the empty value carries the element type. Returns `None` for other
+/// receiver types.
 fn suggestion_for_peeled_type<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> Option<(&'static str, String)> {
-    if ty.is_str() || ty.is_lang_item(cx.tcx, LangItem::String) {
+    if ty.is_str() || ty.is_lang_item(cx, LangItem::String) {
         Some(("", "\"\"".to_string()))
     } else if matches!(ty.kind(), ty::Slice(..)) {
         Some(("", "[]".to_string()))
+    } else if ty.is_diag_item(cx, sym::Vec) {
+        Some(("", format!("[] as [{}; 0]", element_type(cx, ty)?)))
     } else {
-        match ty.opt_diag_name(cx) {
-            Some(sym::Vec) => Some(("", format!("[] as [{}; 0]", collection_element_type(cx, ty)?))),
-            Some(sym::VecDeque) => Some(("", "VecDeque::new()".to_string())),
-            Some(sym::BinaryHeap) => {
-                let element_ty = collection_element_type(cx, ty)?;
-                element_ty
-                    .is_suggestable(cx.tcx, false)
-                    .then(|| (".as_slice()", format!("[] as [{element_ty}; 0]")))
-            },
-            _ => None,
-        }
+        None
     }
 }
 
@@ -265,11 +243,11 @@ fn suggestion_for_peeled_type<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> Opt
 /// print it on failure. Strings satisfy this directly; sequence-like values require printable,
 /// self-comparable elements. Returns `false` when either trait bound is missing.
 fn type_is_printable_and_comparable<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> bool {
-    if ty.is_str() || ty.is_lang_item(cx.tcx, LangItem::String) {
+    if ty.is_str() || ty.is_lang_item(cx, LangItem::String) {
         return true;
     }
 
-    if let Some(element_ty) = collection_element_type(cx, ty)
+    if let Some(element_ty) = element_type(cx, ty)
         && let Some(debug_trait) = cx.tcx.get_diagnostic_item(sym::Debug)
         && let Some(partial_eq_trait) = cx.tcx.get_diagnostic_item(sym::PartialEq)
     {
@@ -280,17 +258,14 @@ fn type_is_printable_and_comparable<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) 
     }
 }
 
-/// Extracts the element type from supported sequences and heaps.
+/// Extracts the element type from supported sequence-like values.
 ///
-///
-/// The element type is used for trait checks and for typed empty-array suggestions. Returns `None`
-/// for unsupported receiver types.
-fn collection_element_type<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+/// The element type is used both for trait checks and for the typed empty-array suggestion required
+/// by `Vec<T>` suggestions. Returns `None` for non-sequence receiver types.
+fn element_type<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     match ty.kind() {
-        ty::Array(ty, _) | ty::Slice(ty) => Some(ty),
-        ty::Adt(_, args) if matches!(ty.opt_diag_name(cx), Some(sym::Vec | sym::VecDeque | sym::BinaryHeap)) => {
-            args.types().next()
-        },
+        ty::Array(ty, _) | ty::Slice(ty) => Some(*ty),
+        ty::Adt(_, args) if ty.is_diag_item(cx, sym::Vec) => args.types().next(),
         _ => None,
     }
 }

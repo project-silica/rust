@@ -18,10 +18,9 @@ use common::utils::{
 use expect_test::expect;
 use proc_macro_api::{
     ProtocolFormat::JsonLegacy,
-    flat::SpanDataIndexMap,
     legacy_protocol::msg::{
         ExpandMacro, ExpandMacroData, ExpnGlobals, PanicMessage, Request, Response, ServerConfig,
-        SpanMode,
+        SpanDataIndexMap, SpanMode,
     },
     version::CURRENT_API_VERSION,
 };

@@ -195,7 +195,9 @@ impl ParseSess {
     }
 
     pub(crate) fn span_to_file_contents(&self, span: Span) -> Arc<rustc_span::SourceFile> {
-        self.raw_psess.source_map().lookup_source_file(span.lo())
+        self.raw_psess
+            .source_map()
+            .lookup_source_file(span.data().lo)
     }
 
     pub(crate) fn span_to_first_line_string(&self, span: Span) -> String {
@@ -422,6 +424,7 @@ mod tests {
             assert_eq!(can_reset_errors.load(Ordering::Acquire), true);
         }
 
+        #[nightly_only_test]
         #[test]
         fn handles_recoverable_parse_error_in_non_ignored_file() {
             let num_emitted_errors = Arc::new(AtomicU32::new(0));

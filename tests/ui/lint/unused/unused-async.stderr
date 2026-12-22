@@ -17,10 +17,10 @@ error: unused return value of `foo` that must be used
 LL |     foo();
    |     ^^^^^
    |
-help: if you wish to disregard this recommendation, use `let _unused = ...` to ignore the resulting value without dropping it immediately
+help: use `let _ = ...` to ignore the resulting value
    |
-LL |     let _unused = foo();
-   |     +++++++++++++
+LL |     let _ = foo();
+   |     +++++++
 
 error: unused output of future returned by `foo` that must be used
   --> $DIR/unused-async.rs:33:5
@@ -28,7 +28,7 @@ error: unused output of future returned by `foo` that must be used
 LL |     foo().await;
    |     ^^^^^^^^^^^
    |
-help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
+help: use `let _ = ...` to ignore the resulting value
    |
 LL |     let _ = foo().await;
    |     +++++++
@@ -47,10 +47,10 @@ error: unused return value of `bar` that must be used
 LL |     bar();
    |     ^^^^^
    |
-help: if you wish to disregard this recommendation, use `let _unused = ...` to ignore the resulting value without dropping it immediately
+help: use `let _ = ...` to ignore the resulting value
    |
-LL |     let _unused = bar();
-   |     +++++++++++++
+LL |     let _ = bar();
+   |     +++++++
 
 error: unused implementer of `Future` that must be used
   --> $DIR/unused-async.rs:37:5

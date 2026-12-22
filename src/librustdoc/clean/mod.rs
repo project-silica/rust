@@ -34,19 +34,21 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::mem;
 
-use rustc_attr_ir::lang_items::LangItem;
-use rustc_attr_ir::{AttributeKind, DocAttribute, DocInline, find_attr};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet, IndexEntry};
 use rustc_data_structures::thin_vec::ThinVec;
 use rustc_errors::codes::*;
 use rustc_errors::{FatalError, struct_span_code_err};
+use rustc_hir::attrs::lang_items::LangItem;
+use rustc_hir::attrs::{AttributeKind, DocAttribute, DocInline};
 use rustc_hir::def::{CtorKind, DefKind, MacroKinds, PerNS, Res};
 use rustc_hir::def_id::{DefId, DefIdMap, DefIdSet, LOCAL_CRATE, LocalDefId};
-use rustc_hir::{self as hir, HirId, PredicateOrigin};
+use rustc_hir::{self as hir, HirId, PredicateOrigin, find_attr};
 use rustc_hir_analysis::{lower_const_arg_for_rustdoc, lower_ty};
 use rustc_middle::middle::resolve::Reexport;
 use rustc_middle::middle::resolve_bound_vars as rbv;
-use rustc_middle::ty::{self, AdtKind, Ty, TyCtxt, TypeVisitableExt, TypingMode, Unnormalized};
+use rustc_middle::ty::{
+    self, AdtKind, GenericArgsRef, Ty, TyCtxt, TypeVisitableExt, TypingMode, Unnormalized,
+};
 use rustc_span::hygiene::{AstPass, MacroKind};
 use rustc_span::symbol::{Ident, Symbol, kw};
 use rustc_span::{ExpnKind, bug, span_bug};
@@ -186,7 +188,7 @@ pub(crate) fn clean_doc_module<'tcx>(
         }
     });
 
-    let kind = ItemKind::Module(Module { items, span });
+    let kind = ModuleItem(Module { items, span });
     generate_item_with_correct_attrs(
         cx,
         kind,
@@ -222,7 +224,7 @@ pub(crate) fn macro_reexport_is_inline(
         let is_inline = find_attr!(
             inline::load_attrs(tcx, reexport_def_id),
             Doc(d)
-            if d.inline.is_some_and(|(inline, _)| inline == DocInline::Inline)
+            if d.inline.first().is_some_and(|(inline, _)| *inline == DocInline::Inline)
         );
 
         // hidden takes absolute priority over inline on the same node
@@ -259,14 +261,14 @@ fn generate_item_with_correct_attrs(
             let import_is_inline = find_attr!(
                 inline::load_attrs(tcx, import_id.to_def_id()),
                 Doc(d)
-                if d.inline.is_some_and(|(inline, _)| inline == DocInline::Inline)
+                if d.inline.first().is_some_and(|(inline, _)| *inline == DocInline::Inline)
             ) || (is_glob_import(tcx, import_id)
                 && (cx.document_hidden() || !tcx.is_doc_hidden(def_id)))
                 || macro_reexport_is_inline(tcx, import_id, def_id);
             is_inline = is_inline || import_is_inline;
             attrs.extend(get_all_import_attributes(cx, import_id, def_id, is_inline));
         }
-        let keep_target_cfg = is_inline || matches!(kind, ItemKind::TypeAlias(..));
+        let keep_target_cfg = is_inline || matches!(kind, ItemKind::TypeAliasItem(..));
         add_without_unwanted_attributes(&mut attrs, target_attrs, keep_target_cfg, None);
         attrs
     } else {
@@ -369,45 +371,45 @@ pub(crate) fn clean_precise_capturing_arg(
 pub(crate) fn clean_const_item_rhs<'tcx>(
     ct_rhs: hir::ConstItemRhs<'tcx>,
     parent: DefId,
-) -> ConstantExpr {
+) -> ConstantKind {
     match ct_rhs {
-        hir::ConstItemRhs::Body(body) => ConstantExpr::Local { def_id: parent, body },
+        hir::ConstItemRhs::Body(body) => ConstantKind::Local { def_id: parent, body },
         hir::ConstItemRhs::Direct(ct) => clean_const(ct),
     }
 }
 
-pub(crate) fn clean_const<'tcx>(constant: &hir::ConstArg<'tcx>) -> ConstantExpr {
+pub(crate) fn clean_const<'tcx>(constant: &hir::ConstArg<'tcx>) -> ConstantKind {
     match &constant.kind {
         hir::ConstArgKind::Path(qpath) => {
-            ConstantExpr::Path { path: qpath_to_string(qpath).into() }
+            ConstantKind::Path { path: qpath_to_string(qpath).into() }
         }
         hir::ConstArgKind::Struct(..) => {
             // FIXME(mgca): proper printing :3
-            ConstantExpr::Path { path: "/* STRUCT EXPR */".to_string().into() }
+            ConstantKind::Path { path: "/* STRUCT EXPR */".to_string().into() }
         }
         hir::ConstArgKind::TupleCall(..) => {
-            ConstantExpr::Path { path: "/* TUPLE CALL */".to_string().into() }
+            ConstantKind::Path { path: "/* TUPLE CALL */".to_string().into() }
         }
         hir::ConstArgKind::Tup(..) => {
             // FIXME(mgca): proper printing :3
-            ConstantExpr::Path { path: "/* TUPLE EXPR */".to_string().into() }
+            ConstantKind::Path { path: "/* TUPLE EXPR */".to_string().into() }
         }
         hir::ConstArgKind::Array(..) => {
-            ConstantExpr::Path { path: "/* ARRAY EXPR */".to_string().into() }
+            ConstantKind::Path { path: "/* ARRAY EXPR */".to_string().into() }
         }
-        hir::ConstArgKind::Anon(anon) => ConstantExpr::Anonymous { body: anon.body },
-        hir::ConstArgKind::Infer(..) | hir::ConstArgKind::Error(..) => ConstantExpr::Infer,
+        hir::ConstArgKind::Anon(anon) => ConstantKind::Anonymous { body: anon.body },
+        hir::ConstArgKind::Infer(..) | hir::ConstArgKind::Error(..) => ConstantKind::Infer,
         hir::ConstArgKind::Literal { .. } => {
-            ConstantExpr::Path { path: "/* LITERAL */".to_string().into() }
+            ConstantKind::Path { path: "/* LITERAL */".to_string().into() }
         }
     }
 }
 
 pub(crate) fn clean_middle_const<'tcx>(
     constant: ty::Binder<'tcx, ty::Const<'tcx>>,
-) -> ConstantExpr {
+) -> ConstantKind {
     // FIXME: instead of storing the stringified expression, store `self` directly instead.
-    ConstantExpr::TypeSystem { expr: constant.skip_binder().to_string().into() }
+    ConstantKind::TyConst { expr: constant.skip_binder().to_string().into() }
 }
 
 pub(crate) fn clean_middle_region<'tcx>(
@@ -445,9 +447,10 @@ fn clean_where_predicate<'tcx>(
 }
 
 pub(crate) fn clean_clause<'tcx>(
-    bound_clause: ty::Binder<'tcx, ty::ClauseKind<'tcx>>,
+    clause: ty::Clause<'tcx>,
     cx: &mut DocContext<'tcx>,
 ) -> Option<WherePredicate> {
+    let bound_clause = clause.kind();
     match bound_clause.skip_binder() {
         ty::ClauseKind::Trait(pred) => clean_poly_trait_predicate(bound_clause.rebind(pred), cx),
         ty::ClauseKind::RegionOutlives(pred) => Some(clean_region_outlives_clause(pred, cx.tcx)),
@@ -464,7 +467,6 @@ pub(crate) fn clean_clause<'tcx>(
         | ty::ClauseKind::UnstableFeature(..)
         // FIXME(const_trait_impl): We can probably use this `HostEffect` pred to render `~const`.
         | ty::ClauseKind::HostEffect(_) => None,
-        ty::ClauseKind::CompressedTrait(_) => unreachable!(),
     }
 }
 
@@ -535,7 +537,6 @@ fn clean_hir_term<'tcx>(
         hir::Term::Const(c) => {
             // FIXME(generic_const_items): this should instantiate with the alias item's args
             let ty = cx.tcx.type_of(assoc_item.unwrap()).instantiate_identity().skip_norm_wip();
-            // FIXME: Avoid re-HIR-ty-lowering.
             let ct = lower_const_arg_for_rustdoc(cx.tcx, c, ty);
             Term::Constant(clean_middle_const(ty::Binder::dummy(ct)))
         }
@@ -595,7 +596,7 @@ fn projection_to_path_segment<'tcx>(
         args: GenericArgs::AngleBracketed {
             args: clean_middle_generic_args(
                 cx,
-                proj.map_bound(|ty| cx.tcx.mk_args(&ty.args.as_slice()[generics.parent_count..])),
+                proj.map_bound(|ty| &ty.args[generics.parent_count..]),
                 false,
                 def_id,
             ),
@@ -637,7 +638,7 @@ fn clean_generic_param_def(
                 },
             )
         }
-        ty::GenericParamDefKind::Const { has_default, arg_pos: _ } => (
+        ty::GenericParamDefKind::Const { has_default } => (
             def.name,
             GenericParamDefKind::Const {
                 ty: Box::new(clean_middle_ty(
@@ -716,17 +717,13 @@ fn clean_generic_param<'tcx>(
                 },
             )
         }
-        hir::GenericParamKind::Const { ty, default, arg_pos: _ } => (
+        hir::GenericParamKind::Const { ty, default } => (
             param.name.ident().name,
             GenericParamDefKind::Const {
                 ty: Box::new(clean_ty(ty, cx)),
-                default: default.map(|_| {
+                default: default.map(|ct| {
                     Box::new(
-                        cx.tcx
-                            .const_param_default(param.def_id)
-                            .instantiate_identity()
-                            .skip_norm_wip()
-                            .to_string(),
+                        lower_const_arg_for_rustdoc(cx.tcx, ct, lower_ty(cx.tcx, ty)).to_string(),
                     )
                 }),
             },
@@ -945,7 +942,7 @@ fn clean_ty_generics_inner<'tcx>(
             if let Some(param_idx) = param_idx
                 && let Some(bounds) = impl_trait.get_mut(&param_idx)
             {
-                let clause = clean_clause(clause.kind(), cx)?;
+                let clause = clean_clause(*clause, cx)?;
 
                 bounds.extend(clause.get_bounds().into_iter().flatten().cloned());
 
@@ -1004,8 +1001,7 @@ fn clean_ty_generics_inner<'tcx>(
 
     // Now that `cx.impl_trait_bounds` is populated, we can process
     // remaining predicates which could contain `impl Trait`.
-    let where_predicates =
-        where_clauses.into_iter().flat_map(|c| clean_clause(c.kind(), cx)).collect();
+    let where_predicates = where_clauses.into_iter().flat_map(|c| clean_clause(*c, cx)).collect();
 
     let mut generics = Generics { params, where_predicates };
     simplify::sizedness_bounds(cx, &mut generics);
@@ -1074,17 +1070,17 @@ fn clean_proc_macro<'tcx>(
     tcx: TyCtxt<'tcx>,
 ) -> ItemKind {
     if kind != MacroKind::Derive {
-        return ItemKind::ProcMacro(ProcMacro { kind, helpers: vec![] });
+        return ProcMacroItem(ProcMacro { kind, helpers: vec![] });
     }
     let attrs = tcx.hir_attrs(item.hir_id());
     let Some((trait_name, helper_attrs)) = find_attr!(attrs, ProcMacroDerive { trait_name, helper_attrs, ..} => (*trait_name, helper_attrs))
     else {
-        return ItemKind::ProcMacro(ProcMacro { kind, helpers: vec![] });
+        return ProcMacroItem(ProcMacro { kind, helpers: vec![] });
     };
     *name = trait_name;
     let helpers = helper_attrs.iter().copied().collect();
 
-    ItemKind::ProcMacro(ProcMacro { kind, helpers })
+    ProcMacroItem(ProcMacro { kind, helpers })
 }
 
 fn clean_fn_or_proc_macro<'tcx>(
@@ -1109,16 +1105,15 @@ fn clean_fn_or_proc_macro<'tcx>(
     match macro_kind {
         Some(kind) => clean_proc_macro(item, name, kind, cx.tcx),
         None => {
-            let (generics, decl) = clean_function(
+            let mut func = clean_function(
                 cx,
                 sig,
                 generics,
-                cx.tcx.hir_body(body_id).params,
+                ParamsSrc::Body(body_id),
                 item.owner_id.to_def_id(),
             );
-            let mut func = Function { generics, decl };
             clean_fn_decl_legacy_const_generics(&mut func, attrs);
-            ItemKind::Function(Box::new(func))
+            FunctionItem(func)
         }
     }
 }
@@ -1126,7 +1121,7 @@ fn clean_fn_or_proc_macro<'tcx>(
 /// This is needed to make it more "readable" when documenting functions using
 /// `rustc_legacy_const_generics`. More information in
 /// <https://github.com/rust-lang/rust/issues/83167>.
-fn clean_fn_decl_legacy_const_generics(func: &mut Function, attrs: &[rustc_attr_ir::Attribute]) {
+fn clean_fn_decl_legacy_const_generics(func: &mut Function, attrs: &[hir::Attribute]) {
     let Some(indexes) = find_attr!(attrs, RustcLegacyConstGenerics{fn_indexes,..} => fn_indexes)
     else {
         return;
@@ -1145,14 +1140,19 @@ fn clean_fn_decl_legacy_const_generics(func: &mut Function, attrs: &[rustc_attr_
     }
 }
 
+enum ParamsSrc<'tcx> {
+    Body(hir::BodyId),
+    Idents(&'tcx [Option<Ident>]),
+}
+
 fn clean_function<'tcx>(
     cx: &mut DocContext<'tcx>,
     sig: &hir::FnSig<'tcx>,
     generics: &hir::Generics<'tcx>,
-    params: &'tcx [hir::Param<'tcx>],
+    params: ParamsSrc<'tcx>,
     def_id: DefId,
-) -> (Generics, FnDecl) {
-    enter_impl_trait(cx, |cx| {
+) -> Box<Function> {
+    let (generics, decl) = enter_impl_trait(cx, |cx| {
         // NOTE: Generics must be cleaned before params.
         let generics = clean_generics(generics, cx);
         let decl = if sig.decl.opt_delegation_sig_id().is_some() {
@@ -1165,14 +1165,21 @@ fn clean_function<'tcx>(
             let sig = cx.tcx.fn_sig(def_id).instantiate_identity().skip_norm_wip();
             clean_poly_fn_sig(cx, Some(def_id), sig)
         } else {
-            let params = clean_params(cx, sig.decl, params);
+            let params = match params {
+                ParamsSrc::Body(body_id) => clean_params_via_body(cx, sig.decl, body_id),
+                // Let's not perpetuate anon params from Rust 2015; use `_` for them.
+                ParamsSrc::Idents(idents) => clean_params(cx, sig.decl, idents, |ident| {
+                    Some(ident.map_or(kw::Underscore, |ident| ident.name))
+                }),
+            };
             clean_fn_decl_with_params(cx, sig.decl, Some(&sig.header), params)
         };
         (generics, decl)
-    })
+    });
+    Box::new(Function { decl, generics })
 }
 
-fn clean_params_from_idents<'tcx>(
+fn clean_params<'tcx>(
     cx: &mut DocContext<'tcx>,
     decl: &hir::FnDecl<'_>,
     idents: &[Option<Ident>],
@@ -1190,14 +1197,14 @@ fn clean_params_from_idents<'tcx>(
         .collect()
 }
 
-fn clean_params<'tcx>(
+fn clean_params_via_body<'tcx>(
     cx: &mut DocContext<'tcx>,
     decl: &hir::FnDecl<'tcx>,
-    params: &'tcx [hir::Param<'tcx>],
+    body_id: hir::BodyId,
 ) -> Vec<Parameter> {
     decl.inputs
         .iter()
-        .zip(params)
+        .zip(cx.tcx.hir_body(body_id).params)
         .enumerate()
         .map(|(i, (ty, param))| Parameter {
             name: Some(name_from_pat(param.pat)),
@@ -1291,39 +1298,51 @@ fn clean_trait_item<'tcx>(trait_item: &hir::TraitItem<'tcx>, cx: &mut DocContext
     let local_did = trait_item.owner_id.to_def_id();
     cx.with_param_env(local_did, |cx| {
         let inner = match trait_item.kind {
-            hir::TraitItemKind::Const(ty, default) => {
-                ItemKind::AssocConstant(Box::new(AssocConstant {
+            hir::TraitItemKind::Const(ty, Some(default)) => {
+                ProvidedAssocConstItem(Box::new(Constant {
                     generics: enter_impl_trait(cx, |cx| clean_generics(trait_item.generics, cx)),
+                    kind: clean_const_item_rhs(default, local_did),
                     type_: clean_ty(ty, cx),
-                    body: default.map(|default| clean_const_item_rhs(default, local_did)),
                 }))
             }
-            hir::TraitItemKind::Fn(ref sig, body) => {
-                let (params, body) = match body {
-                    hir::TraitFn::Provided(body) => (
-                        cx.tcx.hir_body(body).params,
-                        Some(Defaultness::from_trait_item(trait_item.defaultness)),
-                    ),
-                    hir::TraitFn::Required(params) => (params, None),
-                };
-                let (generics, decl) =
-                    clean_function(cx, sig, trait_item.generics, params, local_did);
-                ItemKind::AssocFunction(Box::new(AssocFunction { generics, decl, body }))
+            hir::TraitItemKind::Const(ty, None) => {
+                let generics = enter_impl_trait(cx, |cx| clean_generics(trait_item.generics, cx));
+                RequiredAssocConstItem(generics, Box::new(clean_ty(ty, cx)))
             }
-            hir::TraitItemKind::Type(bounds, ty) => {
+            hir::TraitItemKind::Fn(ref sig, hir::TraitFn::Provided(body)) => {
+                let m =
+                    clean_function(cx, sig, trait_item.generics, ParamsSrc::Body(body), local_did);
+                MethodItem(m, Defaultness::from_trait_item(trait_item.defaultness))
+            }
+            hir::TraitItemKind::Fn(ref sig, hir::TraitFn::Required(idents)) => {
+                let m = clean_function(
+                    cx,
+                    sig,
+                    trait_item.generics,
+                    ParamsSrc::Idents(idents),
+                    local_did,
+                );
+                RequiredMethodItem(m, Defaultness::from_trait_item(trait_item.defaultness))
+            }
+            hir::TraitItemKind::Type(bounds, Some(default)) => {
                 let generics = enter_impl_trait(cx, |cx| clean_generics(trait_item.generics, cx));
                 let bounds = bounds.iter().filter_map(|x| clean_generic_bound(x, cx)).collect();
-                ItemKind::AssocType(Box::new(AssocType {
-                    generics,
-                    bounds,
-                    type_: ty.map(|ty| {
-                        let middle_ty =
-                            cx.tcx.type_of(local_did).instantiate_identity().skip_norm_wip();
-                        let middle_type =
-                            Some(clean_middle_ty(ty::Binder::dummy(middle_ty), cx, None, None));
-                        AliasedType { type_: clean_ty(ty, cx), middle_type }
+                let item_type =
+                    clean_middle_ty(ty::Binder::dummy(lower_ty(cx.tcx, default)), cx, None, None);
+                AssocTypeItem(
+                    Box::new(TypeAlias {
+                        type_: clean_ty(default, cx),
+                        generics,
+                        inner_type: None,
+                        item_type: Some(item_type),
                     }),
-                }))
+                    bounds,
+                )
+            }
+            hir::TraitItemKind::Type(bounds, None) => {
+                let generics = enter_impl_trait(cx, |cx| clean_generics(trait_item.generics, cx));
+                let bounds = bounds.iter().filter_map(|x| clean_generic_bound(x, cx)).collect();
+                RequiredAssocTypeItem(generics, bounds)
             }
         };
         Item::from_def_id_and_parts(local_did, Some(trait_item.ident.name), inner, cx.tcx)
@@ -1337,40 +1356,33 @@ pub(crate) fn clean_impl_item<'tcx>(
     let local_did = impl_.owner_id.to_def_id();
     cx.with_param_env(local_did, |cx| {
         let inner = match impl_.kind {
-            hir::ImplItemKind::Const(ty, expr) => {
-                ItemKind::AssocConstant(Box::new(AssocConstant {
-                    generics: clean_generics(impl_.generics, cx),
-                    type_: clean_ty(ty, cx),
-                    body: Some(clean_const_item_rhs(expr, local_did)),
-                }))
-            }
+            hir::ImplItemKind::Const(ty, expr) => ImplAssocConstItem(Box::new(Constant {
+                generics: clean_generics(impl_.generics, cx),
+                kind: clean_const_item_rhs(expr, local_did),
+                type_: clean_ty(ty, cx),
+            })),
             hir::ImplItemKind::Fn(ref sig, body) => {
-                let (generics, decl) = clean_function(
-                    cx,
-                    sig,
-                    impl_.generics,
-                    cx.tcx.hir_body(body).params,
-                    local_did,
-                );
-                ItemKind::AssocFunction(Box::new(AssocFunction {
-                    generics,
-                    decl,
-                    body: Some(Defaultness::from_impl_item(match impl_.impl_kind {
-                        hir::ImplItemImplKind::Inherent { .. } => hir::Defaultness::Final,
-                        hir::ImplItemImplKind::Trait { defaultness, .. } => defaultness,
-                    })),
-                }))
+                let m = clean_function(cx, sig, impl_.generics, ParamsSrc::Body(body), local_did);
+                let defaultness = match impl_.impl_kind {
+                    hir::ImplItemImplKind::Inherent { .. } => hir::Defaultness::Final,
+                    hir::ImplItemImplKind::Trait { defaultness, .. } => defaultness,
+                };
+                MethodItem(m, Defaultness::from_impl_item(defaultness))
             }
-            hir::ImplItemKind::Type(ty) => {
+            hir::ImplItemKind::Type(hir_ty) => {
+                let type_ = clean_ty(hir_ty, cx);
                 let generics = clean_generics(impl_.generics, cx);
-                let type_ = clean_ty(ty, cx);
-                let middle_ty = cx.tcx.type_of(local_did).instantiate_identity().skip_norm_wip();
-                let middle_type = clean_middle_ty(ty::Binder::dummy(middle_ty), cx, None, None);
-                ItemKind::AssocType(Box::new(AssocType {
-                    generics,
-                    bounds: Vec::new(),
-                    type_: Some(AliasedType { type_, middle_type: Some(middle_type) }),
-                }))
+                let item_type =
+                    clean_middle_ty(ty::Binder::dummy(lower_ty(cx.tcx, hir_ty)), cx, None, None);
+                AssocTypeItem(
+                    Box::new(TypeAlias {
+                        type_,
+                        generics,
+                        inner_type: None,
+                        item_type: Some(item_type),
+                    }),
+                    Vec::new(),
+                )
             }
         };
 
@@ -1380,9 +1392,9 @@ pub(crate) fn clean_impl_item<'tcx>(
 
 pub(crate) fn clean_middle_assoc_item(assoc_item: &ty::AssocItem, cx: &mut DocContext<'_>) -> Item {
     let tcx = cx.tcx;
-    let kind = cx.with_param_env(assoc_item.def_id, |cx| match assoc_item.kind {
+    let kind = match assoc_item.kind {
         ty::AssocKind::Const { .. } => {
-            let type_ = clean_middle_ty(
+            let ty = clean_middle_ty(
                 ty::Binder::dummy(
                     tcx.type_of(assoc_item.def_id).instantiate_identity().skip_norm_wip(),
                 ),
@@ -1394,17 +1406,29 @@ pub(crate) fn clean_middle_assoc_item(assoc_item: &ty::AssocItem, cx: &mut DocCo
             let mut generics = clean_ty_generics(cx, assoc_item.def_id);
             simplify::move_bounds_to_generic_parameters(&mut generics);
 
-            ItemKind::AssocConstant(Box::new(AssocConstant {
-                generics,
-                type_,
-                body: assoc_item
-                    .defaultness(tcx)
-                    .has_value()
-                    .then_some(ConstantExpr::Extern { def_id: assoc_item.def_id }),
-            }))
+            match assoc_item.container {
+                ty::AssocContainer::InherentImpl | ty::AssocContainer::TraitImpl(_) => {
+                    ImplAssocConstItem(Box::new(Constant {
+                        generics,
+                        kind: ConstantKind::Extern { def_id: assoc_item.def_id },
+                        type_: ty,
+                    }))
+                }
+                ty::AssocContainer::Trait => {
+                    if tcx.defaultness(assoc_item.def_id).has_value() {
+                        ProvidedAssocConstItem(Box::new(Constant {
+                            generics,
+                            kind: ConstantKind::Extern { def_id: assoc_item.def_id },
+                            type_: ty,
+                        }))
+                    } else {
+                        RequiredAssocConstItem(generics, Box::new(ty))
+                    }
+                }
+            }
         }
         ty::AssocKind::Fn { has_self, .. } => {
-            let (generics, mut decl) = inline::build_function(cx, assoc_item.def_id);
+            let mut item = inline::build_function(cx, assoc_item.def_id);
 
             if has_self {
                 let self_ty = match assoc_item.container {
@@ -1421,11 +1445,11 @@ pub(crate) fn clean_middle_assoc_item(assoc_item: &ty::AssocItem, cx: &mut DocCo
                     .input(0)
                     .skip_binder();
                 if self_param_ty == self_ty {
-                    decl.inputs[0].type_ = SelfTy;
-                } else if let ty::Ref(_, ty, _) = self_param_ty.kind()
+                    item.decl.inputs[0].type_ = SelfTy;
+                } else if let ty::Ref(_, ty, _) = *self_param_ty.kind()
                     && ty == self_ty
                 {
-                    match decl.inputs[0].type_ {
+                    match item.decl.inputs[0].type_ {
                         BorrowedRef { ref mut type_, .. } => **type_ = SelfTy,
                         _ => unreachable!(),
                     }
@@ -1433,14 +1457,20 @@ pub(crate) fn clean_middle_assoc_item(assoc_item: &ty::AssocItem, cx: &mut DocCo
             }
 
             let defaultness = assoc_item.defaultness(tcx);
-            let body = match assoc_item.container {
-                ty::AssocContainer::Trait if !defaultness.has_value() => None,
-                ty::AssocContainer::Trait => Some(Defaultness::from_trait_item(defaultness)),
+            let (provided, defaultness) = match assoc_item.container {
+                ty::AssocContainer::Trait => {
+                    (defaultness.has_value(), Defaultness::from_trait_item(defaultness))
+                }
                 ty::AssocContainer::InherentImpl | ty::AssocContainer::TraitImpl(_) => {
-                    Some(Defaultness::from_impl_item(defaultness))
+                    (true, Defaultness::from_impl_item(defaultness))
                 }
             };
-            ItemKind::AssocFunction(Box::new(AssocFunction { generics, decl, body }))
+
+            if provided {
+                MethodItem(item, defaultness)
+            } else {
+                RequiredMethodItem(item, defaultness)
+            }
         }
         ty::AssocKind::Type { .. } => {
             let my_name = assoc_item.name();
@@ -1458,7 +1488,7 @@ pub(crate) fn clean_middle_assoc_item(assoc_item: &ty::AssocItem, cx: &mut DocCo
                         true
                     }
                     (GenericParamDefKind::Const { .. }, GenericArg::Const(c)) => match &**c {
-                        ConstantExpr::TypeSystem { expr } => **expr == *param.name.as_str(),
+                        ConstantKind::TyConst { expr } => **expr == *param.name.as_str(),
                         _ => false,
                     },
                     _ => false,
@@ -1480,7 +1510,7 @@ pub(crate) fn clean_middle_assoc_item(assoc_item: &ty::AssocItem, cx: &mut DocCo
             );
             simplify::move_bounds_to_generic_parameters(&mut generics);
 
-            let (bounds, type_) = if let ty::AssocContainer::Trait = assoc_item.container {
+            if let ty::AssocContainer::Trait = assoc_item.container {
                 // Move bounds that are (likely) directly attached to the associated type
                 // from the where-clause to the associated type.
                 // There is no guarantee that this is what the user actually wrote but we have
@@ -1548,27 +1578,52 @@ pub(crate) fn clean_middle_assoc_item(assoc_item: &ty::AssocItem, cx: &mut DocCo
                     None => bounds.push(GenericBound::maybe_sized(cx)),
                 }
 
-                let type_ = tcx.defaultness(assoc_item.def_id).has_value().then(|| {
-                    let ty = tcx.type_of(assoc_item.def_id).instantiate_identity().skip_norm_wip();
-                    clean_middle_ty(ty::Binder::dummy(ty), cx, Some(assoc_item.def_id), None)
-                });
-
-                (bounds, type_)
+                if tcx.defaultness(assoc_item.def_id).has_value() {
+                    AssocTypeItem(
+                        Box::new(TypeAlias {
+                            type_: clean_middle_ty(
+                                ty::Binder::dummy(
+                                    tcx.type_of(assoc_item.def_id)
+                                        .instantiate_identity()
+                                        .skip_norm_wip(),
+                                ),
+                                cx,
+                                Some(assoc_item.def_id),
+                                None,
+                            ),
+                            generics,
+                            inner_type: None,
+                            item_type: None,
+                        }),
+                        bounds,
+                    )
+                } else {
+                    RequiredAssocTypeItem(generics, bounds)
+                }
             } else {
-                let ty = tcx.type_of(assoc_item.def_id).instantiate_identity().skip_norm_wip();
-                let type_ =
-                    clean_middle_ty(ty::Binder::dummy(ty), cx, Some(assoc_item.def_id), None);
-                // Associated types inside impls aren't allowed to have item bounds,
-                // thus we don't attempt to move any bounds there.
-                (Vec::new(), Some(type_))
-            };
-            ItemKind::AssocType(Box::new(AssocType {
-                generics,
-                bounds,
-                type_: type_.map(|type_| AliasedType { type_, middle_type: None }),
-            }))
+                AssocTypeItem(
+                    Box::new(TypeAlias {
+                        type_: clean_middle_ty(
+                            ty::Binder::dummy(
+                                tcx.type_of(assoc_item.def_id)
+                                    .instantiate_identity()
+                                    .skip_norm_wip(),
+                            ),
+                            cx,
+                            Some(assoc_item.def_id),
+                            None,
+                        ),
+                        generics,
+                        inner_type: None,
+                        item_type: None,
+                    }),
+                    // Associated types inside trait or inherent impls are not allowed to have
+                    // item bounds. Thus we don't attempt to move any bounds there.
+                    Vec::new(),
+                )
+            }
         }
-    });
+    };
 
     Item::from_def_id_and_parts(assoc_item.def_id, Some(assoc_item.name()), kind, tcx)
 }
@@ -1737,13 +1792,13 @@ fn clean_qpath<'tcx>(hir_ty: &hir::Ty<'_>, cx: &mut DocContext<'tcx>) -> Type {
             }
         }
         hir::QPath::Resolved(Some(qself), p) => {
-            if cx.tcx.sess.opts.unstable_opts.normalize_docs
-                // FIXME: Avoid re-HIR-ty-lowering.
-                && let ty = lower_ty(cx.tcx, hir_ty)
-                && !ty.has_escaping_bound_vars()
-                && let Some(ty) = normalize(cx, ty::Binder::dummy(ty))
+            // Try to normalize `<X as Y>::T` to a type
+            let ty = lower_ty(cx.tcx, hir_ty);
+            // `hir_to_ty` can return projection types with escaping vars for GATs, e.g. `<() as Trait>::Gat<'_>`
+            if !ty.has_escaping_bound_vars()
+                && let Some(normalized_value) = normalize(cx, ty::Binder::dummy(ty))
             {
-                return clean_middle_ty(ty, cx, None, None);
+                return clean_middle_ty(normalized_value, cx, None, None);
             }
 
             let trait_segments = &p.segments[..p.segments.len() - 1];
@@ -1765,11 +1820,10 @@ fn clean_qpath<'tcx>(hir_ty: &hir::Ty<'_>, cx: &mut DocContext<'tcx>) -> Type {
             }))
         }
         hir::QPath::TypeRelative(qself, segment) => {
+            let ty = lower_ty(cx.tcx, hir_ty);
             let self_type = clean_ty(qself, cx);
 
-            // FIXME(#156711): Instead of re-HIR-ty-lowering the path, obtain the type dependent
-            //                 resolution instead.
-            let (trait_, should_fully_qualify) = match lower_ty(cx.tcx, hir_ty).kind() {
+            let (trait_, should_fully_qualify) = match ty.kind() {
                 ty::Alias(_, proj @ ty::AliasTy { kind: ty::Projection { .. }, .. }) => {
                     let res = Res::Def(DefKind::Trait, proj.trait_ref(cx.tcx).def_id);
                     let trait_ = clean_path(&hir::Path { span, res, segments: &[] }, cx);
@@ -1783,7 +1837,7 @@ fn clean_qpath<'tcx>(hir_ty: &hir::Ty<'_>, cx: &mut DocContext<'tcx>) -> Type {
                 ty::Alias(_, ty::AliasTy { kind: ty::Inherent { .. }, .. }) => (None, false),
                 // Rustdoc handles `ty::Error`s by turning them into `Type::Infer`s.
                 ty::Error(_) => return Type::Infer,
-                ty => bug!("clean: expected associated type, found `{ty:?}`"),
+                _ => bug!("clean: expected associated type, found `{ty:?}`"),
             };
 
             Type::QPath(Box::new(QPathData {
@@ -1873,16 +1927,15 @@ pub(crate) fn clean_ty<'tcx>(ty: &hir::Ty<'_>, cx: &mut DocContext<'tcx>) -> Typ
 
     match ty.kind {
         TyKind::Never => Primitive(PrimitiveType::Never),
-        TyKind::Ptr(inner_ty, mutbl) => RawPointer(mutbl, Box::new(clean_ty(inner_ty, cx))),
-        TyKind::Ref(l, inner_ty, mutbl) => {
+        TyKind::Ptr(ref m) => RawPointer(m.mutbl, Box::new(clean_ty(m.ty, cx))),
+        TyKind::Ref(l, ref m) => {
             let lifetime = if l.is_anonymous() { None } else { Some(clean_lifetime(l, cx)) };
-            BorrowedRef { lifetime, mutability: mutbl, type_: Box::new(clean_ty(inner_ty, cx)) }
+            BorrowedRef { lifetime, mutability: m.mutbl, type_: Box::new(clean_ty(m.ty, cx)) }
         }
         TyKind::Slice(ty) => Slice(Box::new(clean_ty(ty, cx))),
         TyKind::Pat(inner_ty, pat) => {
             // Local HIR pattern types should print the same way as cross-crate inlined ones,
             // so lower to the canonical `rustc_middle::ty::Pattern` representation first.
-            // FIXME: Avoid re-HIR-ty-lowering.
             let pat = match lower_ty(cx.tcx, ty).kind() {
                 ty::Pat(_, pat) => format!("{pat:?}").into_boxed_str(),
                 _ => format!("{pat:?}").into(),
@@ -1908,9 +1961,8 @@ pub(crate) fn clean_ty<'tcx>(ty: &hir::Ty<'_>, cx: &mut DocContext<'tcx>) -> Typ
             let length = match const_arg.kind {
                 hir::ConstArgKind::Infer(..) | hir::ConstArgKind::Error(..) => "_".to_string(),
                 hir::ConstArgKind::Anon(hir::AnonConst { def_id, .. }) => {
-                    // FIXME: Avoid re-HIR-ty-lowering.
                     let ct = lower_const_arg_for_rustdoc(cx.tcx, const_arg, cx.tcx.types.usize);
-                    let typing_env = ty::TypingEnv::post_analysis_no_rigid_aliases(cx.tcx, *def_id);
+                    let typing_env = ty::TypingEnv::post_analysis(cx.tcx, *def_id);
                     let ct =
                         cx.tcx.normalize_erasing_regions(typing_env, Unnormalized::new_wip(ct));
                     print_const(cx.tcx, ct)
@@ -1921,7 +1973,6 @@ pub(crate) fn clean_ty<'tcx>(ty: &hir::Ty<'_>, cx: &mut DocContext<'tcx>) -> Typ
                 | hir::ConstArgKind::Tup(..)
                 | hir::ConstArgKind::Array(..)
                 | hir::ConstArgKind::Literal { .. } => {
-                    // FIXME: Avoid re-HIR-ty-lowering.
                     let ct = lower_const_arg_for_rustdoc(cx.tcx, const_arg, cx.tcx.types.usize);
                     print_const(cx.tcx, ct)
                 }
@@ -2135,7 +2186,7 @@ pub(crate) fn clean_middle_ty<'tcx>(
     container: Option<ContainerTy<'_, 'tcx>>,
 ) -> Type {
     let bound_ty = normalize(cx, bound_ty).unwrap_or(bound_ty);
-    match bound_ty.skip_binder().kind() {
+    match *bound_ty.skip_binder().kind() {
         ty::Never => Primitive(PrimitiveType::Never),
         ty::Bool => Primitive(PrimitiveType::Bool),
         ty::Char => Primitive(PrimitiveType::Char),
@@ -2184,8 +2235,8 @@ pub(crate) fn clean_middle_ty<'tcx>(
         }
         ty::UnsafeBinder(inner) => {
             let generic_params = clean_bound_vars(inner.bound_vars(), cx.tcx);
-            let type_ = clean_middle_ty(inner.into(), cx, None, None);
-            UnsafeBinder(Box::new(UnsafeBinderTy { generic_params, type_ }))
+            let ty = clean_middle_ty(inner.into(), cx, None, None);
+            UnsafeBinder(Box::new(UnsafeBinderTy { generic_params, ty }))
         }
         ty::Adt(def, args) => {
             let did = def.did();
@@ -2301,7 +2352,7 @@ pub(crate) fn clean_middle_ty<'tcx>(
                     args: GenericArgs::AngleBracketed {
                         args: clean_middle_generic_args(
                             cx,
-                            alias_ty.map_bound(|ty| ty.args),
+                            alias_ty.map_bound(|ty| ty.args.as_slice()),
                             true,
                             def_id,
                         ),
@@ -2362,19 +2413,6 @@ pub(crate) fn clean_middle_ty<'tcx>(
                 ty
             }
         }
-        ty::View(def, args, fields) => {
-            let did = def.did();
-            let kind = match def.adt_kind() {
-                AdtKind::Struct => ItemType::Struct,
-                AdtKind::Union => ItemType::Union,
-                AdtKind::Enum => ItemType::Enum,
-            };
-            inline::record_extern_fqn(cx, did, kind);
-            let path =
-                Box::new(clean_middle_path(cx, did, false, ThinVec::new(), bound_ty.rebind(args)));
-            let fields = format!("{fields:?}").into_boxed_str();
-            Type::View(path, fields)
-        }
 
         ty::Closure(..) => panic!("Closure"),
         ty::CoroutineClosure(..) => panic!("CoroutineClosure"),
@@ -2390,7 +2428,7 @@ pub(crate) fn clean_middle_ty<'tcx>(
 fn clean_middle_opaque_bounds<'tcx>(
     cx: &mut DocContext<'tcx>,
     impl_trait_def_id: DefId,
-    args: ty::GenericArgs<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
 ) -> Type {
     let mut has_sized = false;
 
@@ -2487,7 +2525,6 @@ pub(crate) fn clean_field<'tcx>(field: &hir::FieldDef<'tcx>, cx: &mut DocContext
         field.def_id.to_def_id(),
         field.ident.name,
         clean_ty(field.ty, cx),
-        field.safety,
         cx.tcx,
     )
 }
@@ -2502,7 +2539,6 @@ pub(crate) fn clean_middle_field(field: &ty::FieldDef, cx: &mut DocContext<'_>) 
             Some(field.did),
             None,
         ),
-        field.safety,
         cx.tcx,
     )
 }
@@ -2510,16 +2546,10 @@ pub(crate) fn clean_middle_field(field: &ty::FieldDef, cx: &mut DocContext<'_>) 
 pub(crate) fn clean_field_with_def_id(
     def_id: DefId,
     name: Symbol,
-    type_: Type,
-    safety: hir::Safety,
+    ty: Type,
     tcx: TyCtxt<'_>,
 ) -> Item {
-    Item::from_def_id_and_parts(
-        def_id,
-        Some(name),
-        ItemKind::StructField(StructField { type_, safety }),
-        tcx,
-    )
+    Item::from_def_id_and_parts(def_id, Some(name), StructFieldItem(ty), tcx)
 }
 
 pub(crate) fn clean_variant_def(variant: &ty::VariantDef, cx: &mut DocContext<'_>) -> Item {
@@ -2541,14 +2571,14 @@ pub(crate) fn clean_variant_def(variant: &ty::VariantDef, cx: &mut DocContext<'_
     Item::from_def_id_and_parts(
         variant.def_id,
         Some(variant.name),
-        ItemKind::Variant(Variant { kind, discriminant }),
+        VariantItem(Variant { kind, discriminant }),
         cx.tcx,
     )
 }
 
 pub(crate) fn clean_variant_def_with_args<'tcx>(
     variant: &ty::VariantDef,
-    args: ty::GenericArgs<'tcx>,
+    args: &GenericArgsRef<'tcx>,
     cx: &mut DocContext<'tcx>,
 ) -> Item {
     let discriminant = match variant.discr {
@@ -2583,7 +2613,6 @@ pub(crate) fn clean_variant_def_with_args<'tcx>(
                         field.did,
                         field.name,
                         clean_middle_ty(ty::Binder::dummy(ty), cx, Some(field.did), None),
-                        field.safety,
                         cx.tcx,
                     )
                 })
@@ -2609,7 +2638,6 @@ pub(crate) fn clean_variant_def_with_args<'tcx>(
                         field.did,
                         field.name,
                         clean_middle_ty(ty::Binder::dummy(ty), cx, Some(field.did), None),
-                        field.safety,
                         cx.tcx,
                     )
                 })
@@ -2620,7 +2648,7 @@ pub(crate) fn clean_variant_def_with_args<'tcx>(
     Item::from_def_id_and_parts(
         variant.def_id,
         Some(variant.name),
-        ItemKind::Variant(Variant { kind, discriminant }),
+        VariantItem(Variant { kind, discriminant }),
         cx.tcx,
     )
 }
@@ -2647,24 +2675,10 @@ fn clean_variant_data<'tcx>(
 }
 
 fn clean_path<'tcx>(path: &hir::Path<'_>, cx: &mut DocContext<'tcx>) -> Path {
-    let mut path = Path {
+    Path {
         res: path.res,
         segments: path.segments.iter().map(|x| clean_path_segment(x, cx)).collect(),
-    };
-    // It's possible to have `use x::self;`. To prevent rustdoc to display "self" as the name,
-    // we need to check if the path ends with `self` and remove it. To be noted: if the path is
-    // `x::self`, the first item is always removed and only the `self` is present. In such cases,
-    // we need to replace `self` with the resolution name instead.
-    if path.segments.last().is_some_and(|last| last.name == kw::SelfLower) {
-        if path.segments.len() > 1 {
-            path.segments.pop();
-        } else if let Some(def_id) = path.res.opt_def_id()
-            && let Some(name) = cx.tcx.opt_item_name(def_id)
-        {
-            path.segments.last_mut().unwrap().name = name;
-        }
     }
-    path
 }
 
 fn clean_generic_args<'tcx>(
@@ -2745,7 +2759,7 @@ fn clean_bare_fn_ty<'tcx>(
         };
         let fallback =
             bare_fn.param_idents.iter().copied().find_map(filter).map(|_| kw::Underscore);
-        let params = clean_params_from_idents(cx, bare_fn.decl, bare_fn.param_idents, |ident| {
+        let params = clean_params(cx, bare_fn.decl, bare_fn.param_idents, |ident| {
             filter(ident).or(fallback)
         });
         let decl = clean_fn_decl_with_params(cx, bare_fn.decl, None, params);
@@ -2765,7 +2779,7 @@ fn clean_unsafe_binder_ty<'tcx>(
         .map(|x| clean_generic_param(cx, None, x))
         .collect();
     let ty = clean_ty(unsafe_binder_ty.inner_ty, cx);
-    UnsafeBinderTy { generic_params, type_: ty }
+    UnsafeBinderTy { generic_params, ty }
 }
 
 #[instrument(level = "trace", skip(tcx), ret)]
@@ -2797,7 +2811,7 @@ fn get_all_import_attributes<'hir>(
     import_def_id: LocalDefId,
     target_def_id: DefId,
     is_inline: bool,
-) -> Vec<(Cow<'hir, rustc_attr_ir::Attribute>, Option<DefId>)> {
+) -> Vec<(Cow<'hir, hir::Attribute>, Option<DefId>)> {
     let mut attrs = Vec::new();
     let mut first = true;
     for def_id in reexport_chain(cx.tcx, import_def_id, target_def_id)
@@ -2843,17 +2857,17 @@ fn get_all_import_attributes<'hir>(
 /// * `doc(no_inline)`
 /// * `doc(hidden)`
 fn add_without_unwanted_attributes<'hir>(
-    attrs: &mut Vec<(Cow<'hir, rustc_attr_ir::Attribute>, Option<DefId>)>,
-    new_attrs: &'hir [rustc_attr_ir::Attribute],
+    attrs: &mut Vec<(Cow<'hir, hir::Attribute>, Option<DefId>)>,
+    new_attrs: &'hir [hir::Attribute],
     is_inline: bool,
     import_parent: Option<DefId>,
 ) {
     for attr in new_attrs {
         match attr {
-            rustc_attr_ir::Attribute::Parsed(AttributeKind::DocComment { .. }) => {
+            hir::Attribute::Parsed(AttributeKind::DocComment { .. }) => {
                 attrs.push((Cow::Borrowed(attr), import_parent));
             }
-            rustc_attr_ir::Attribute::Parsed(AttributeKind::Doc(d)) => {
+            hir::Attribute::Parsed(AttributeKind::Doc(d)) => {
                 // Remove attributes from `normal` that should not be inherited by `use` re-export.
                 let DocAttribute {
                     first_span: _,
@@ -2883,20 +2897,18 @@ fn add_without_unwanted_attributes<'hir>(
                 if is_inline {
                     attr.cfg = cfg.clone();
                 } else {
-                    attr.inline = *inline;
+                    attr.inline = inline.clone();
                     attr.hidden = hidden.clone();
                 }
                 attr.aliases = aliases.clone();
                 attrs.push((
-                    Cow::Owned(rustc_attr_ir::Attribute::Parsed(AttributeKind::Doc(Box::new(
-                        attr,
-                    )))),
+                    Cow::Owned(hir::Attribute::Parsed(AttributeKind::Doc(Box::new(attr)))),
                     import_parent,
                 ));
             }
 
             // We discard `#[cfg(...)]` attributes unless we're inlining
-            rustc_attr_ir::Attribute::Parsed(AttributeKind::CfgTrace(..)) if !is_inline => {}
+            hir::Attribute::Parsed(AttributeKind::CfgTrace(..)) if !is_inline => {}
             // We keep all other attributes
             _ => {
                 attrs.push((Cow::Borrowed(attr), import_parent));
@@ -2911,6 +2923,7 @@ fn clean_maybe_renamed_item<'tcx>(
     renamed: Option<Symbol>,
     import_ids: &[LocalDefId],
 ) -> Vec<Item> {
+    use hir::ItemKind;
     fn get_name(tcx: TyCtxt<'_>, item: &hir::Item<'_>, renamed: Option<Symbol>) -> Option<Symbol> {
         renamed.or_else(|| tcx.hir_opt_name(item.hir_id()))
     }
@@ -2920,13 +2933,13 @@ fn clean_maybe_renamed_item<'tcx>(
         // These kinds of item either don't need a `name` or accept a `None` one so we handle them
         // before.
         match item.kind {
-            hir::ItemKind::Impl(ref impl_) => {
+            ItemKind::Impl(ref impl_) => {
                 // If `renamed` is `Some()` for an `impl`, it means it's been inlined because we use
                 // it as a marker to indicate that this is an inlined impl and that we should
                 // generate an impl placeholder and not a "real" impl item.
                 return clean_impl(impl_, item.owner_id.def_id, cx, renamed.is_some());
             }
-            hir::ItemKind::Use(tree) => {
+            ItemKind::Use(tree) => {
                 return clean_use_statement(
                     item.owner_id.def_id,
                     item.hir_id(),
@@ -2945,22 +2958,22 @@ fn clean_maybe_renamed_item<'tcx>(
         let mut name = get_name(cx.tcx, item, renamed).unwrap();
 
         let kind = match item.kind {
-            hir::ItemKind::Static(mutability, _, ty, body_id) => ItemKind::Static(Static {
+            ItemKind::Static(mutability, _, ty, body_id) => StaticItem(Static {
                 type_: Box::new(clean_ty(ty, cx)),
                 mutability,
                 expr: Some(body_id),
             }),
-            hir::ItemKind::Const(_, generics, ty, rhs) => ItemKind::Constant(Box::new(Constant {
+            ItemKind::Const(_, generics, ty, rhs) => ConstantItem(Box::new(Constant {
                 generics: clean_generics(generics, cx),
                 type_: clean_ty(ty, cx),
-                body: clean_const_item_rhs(rhs, def_id),
+                kind: clean_const_item_rhs(rhs, def_id),
             })),
-            hir::ItemKind::TyAlias(_, generics, hir_ty) => {
+            ItemKind::TyAlias(_, generics, ty) => {
                 *cx.current_type_aliases.entry(def_id).or_insert(0) += 1;
-
+                let rustdoc_ty = clean_ty(ty, cx);
+                let type_ =
+                    clean_middle_ty(ty::Binder::dummy(lower_ty(cx.tcx, ty)), cx, None, None);
                 let generics = clean_generics(generics, cx);
-                let type_ = clean_ty(hir_ty, cx);
-
                 if let Some(count) = cx.current_type_aliases.get_mut(&def_id) {
                     *count -= 1;
                     if *count == 0 {
@@ -2968,13 +2981,19 @@ fn clean_maybe_renamed_item<'tcx>(
                     }
                 }
 
-                let middle_ty = cx.tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+                let ty = cx.tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+
                 let mut ret = Vec::new();
-                let inner_type = clean_ty_alias_inner_type(middle_ty, cx, &mut ret);
+                let inner_type = clean_ty_alias_inner_type(ty, cx, &mut ret);
 
                 ret.push(generate_item_with_correct_attrs(
                     cx,
-                    ItemKind::TypeAlias(Box::new(TypeAlias { generics, inner_type, type_ })),
+                    TypeAliasItem(Box::new(TypeAlias {
+                        generics,
+                        inner_type,
+                        type_: rustdoc_ty,
+                        item_type: Some(type_),
+                    })),
                     item.owner_id.def_id.to_def_id(),
                     name,
                     import_ids,
@@ -2982,28 +3001,28 @@ fn clean_maybe_renamed_item<'tcx>(
                 ));
                 return ret;
             }
-            hir::ItemKind::Enum(_, generics, def) => ItemKind::Enum(Enum {
+            ItemKind::Enum(_, generics, def) => EnumItem(Enum {
                 variants: def.variants.iter().map(|v| clean_variant(v, cx)).collect(),
                 generics: clean_generics(generics, cx),
             }),
-            hir::ItemKind::TraitAlias(_, _, generics, bounds) => ItemKind::TraitAlias(TraitAlias {
+            ItemKind::TraitAlias(_, _, generics, bounds) => TraitAliasItem(TraitAlias {
                 generics: clean_generics(generics, cx),
                 bounds: bounds.iter().filter_map(|x| clean_generic_bound(x, cx)).collect(),
             }),
-            hir::ItemKind::Union(_, generics, variant_data) => ItemKind::Union(Union {
+            ItemKind::Union(_, generics, variant_data) => UnionItem(Union {
                 generics: clean_generics(generics, cx),
                 fields: variant_data.fields().iter().map(|x| clean_field(x, cx)).collect(),
             }),
-            hir::ItemKind::Struct(_, generics, variant_data) => ItemKind::Struct(Struct {
+            ItemKind::Struct(_, generics, variant_data) => StructItem(Struct {
                 ctor_kind: variant_data.ctor_kind(),
                 generics: clean_generics(generics, cx),
                 fields: variant_data.fields().iter().map(|x| clean_field(x, cx)).collect(),
             }),
-            hir::ItemKind::Macro(_, macro_def, kinds) => match kinds {
+            ItemKind::Macro(_, macro_def, kinds) => match kinds {
                 MacroKinds::ATTR => clean_proc_macro(item, &mut name, MacroKind::Attr, cx.tcx),
                 MacroKinds::DERIVE => clean_proc_macro(item, &mut name, MacroKind::Derive, cx.tcx),
-                _ => ItemKind::DeclMacro(
-                    DeclMacro {
+                _ => MacroItem(
+                    Macro {
                         source: display_macro_source(cx.tcx, name, macro_def),
                         macro_rules: macro_def.macro_rules,
                     },
@@ -3011,23 +3030,24 @@ fn clean_maybe_renamed_item<'tcx>(
                 ),
             },
             // proc macros can have a name set by attributes
-            hir::ItemKind::Fn { ref sig, generics, body: body_id, .. } => {
+            ItemKind::Fn { ref sig, generics, body: body_id, .. } => {
                 clean_fn_or_proc_macro(item, sig, generics, body_id, &mut name, cx)
             }
-            hir::ItemKind::Trait { generics, bounds, items: item_ids, .. } => {
+            // FIXME: rustdoc will need to handle `impl` restrictions at some point
+            ItemKind::Trait { generics, bounds, items: item_ids, .. } => {
                 let items = item_ids
                     .iter()
                     .map(|&ti| clean_trait_item(cx.tcx.hir_trait_item(ti), cx))
                     .collect();
 
-                ItemKind::Trait(Box::new(Trait {
+                TraitItem(Box::new(Trait {
                     def_id,
                     items,
                     generics: clean_generics(generics, cx),
                     bounds: bounds.iter().filter_map(|x| clean_generic_bound(x, cx)).collect(),
                 }))
             }
-            hir::ItemKind::ExternCrate(orig_name, _) => {
+            ItemKind::ExternCrate(orig_name, _) => {
                 return clean_extern_crate(item, name, orig_name, cx);
             }
             _ => span_bug!(item.span, "not yet converted"),
@@ -3045,7 +3065,7 @@ fn clean_maybe_renamed_item<'tcx>(
 }
 
 fn clean_variant<'tcx>(variant: &hir::Variant<'tcx>, cx: &mut DocContext<'tcx>) -> Item {
-    let kind = ItemKind::Variant(clean_variant_data(&variant.data, &variant.disr_expr, cx));
+    let kind = VariantItem(clean_variant_data(&variant.data, &variant.disr_expr, cx));
     Item::from_def_id_and_parts(variant.def_id.to_def_id(), Some(variant.ident.name), kind, cx.tcx)
 }
 
@@ -3066,7 +3086,7 @@ fn clean_impl<'tcx>(
                 return vec![Item::from_def_id_and_parts(
                     def_id.to_def_id(),
                     None,
-                    ItemKind::PlaceholderImpl,
+                    PlaceholderImplItem,
                     tcx,
                 )];
             }
@@ -3077,14 +3097,12 @@ fn clean_impl<'tcx>(
     let items = impl_
         .items
         .iter()
-        .map(|&ii| tcx.hir_impl_item(ii))
-        .filter(|item| !item.is_anon_const())
-        .map(|item| clean_impl_item(item, cx))
+        .map(|&ii| clean_impl_item(tcx.hir_impl_item(ii), cx))
         .collect::<Vec<_>>();
 
     // If this impl block is a positive implementation of the Deref trait, then we
     // need to try inlining the target's inherent impl blocks as well.
-    if trait_.as_ref().is_some_and(|t| t.is_deref_trait(tcx))
+    if trait_.as_ref().is_some_and(|t| tcx.lang_items().deref_trait() == Some(t.def_id()))
         && tcx.impl_polarity(def_id) != ty::ImplPolarity::Negative
     {
         build_deref_target_impls(cx, &items, &mut ret);
@@ -3105,7 +3123,7 @@ fn clean_impl<'tcx>(
         .lookup_deprecation(def_id.to_def_id())
         .is_some_and(|deprecation| deprecation.is_in_effect());
     let mut make_item = |trait_: Option<Path>, for_: Type, items: Vec<Item>| {
-        let kind = ItemKind::Impl(Box::new(Impl {
+        let kind = ImplItem(Box::new(Impl {
             safety: match impl_.of_trait {
                 Some(of_trait) => of_trait.safety,
                 None => hir::Safety::Safe,
@@ -3151,8 +3169,8 @@ fn clean_extern_crate<'tcx>(
         && attrs.iter().any(|a| {
             matches!(
             a,
-            rustc_attr_ir::Attribute::Parsed(AttributeKind::Doc(d))
-            if d.inline.is_some_and(|(i, _)| i == DocInline::Inline))
+            hir::Attribute::Parsed(AttributeKind::Doc(d))
+            if d.inline.first().is_some_and(|(i, _)| *i == DocInline::Inline))
         })
         && !cx.is_json_output();
 
@@ -3173,7 +3191,7 @@ fn clean_extern_crate<'tcx>(
     vec![Item::from_def_id_and_parts(
         krate_owner_def_id.to_def_id(),
         Some(name),
-        ItemKind::ExternCrate { src: orig_name },
+        ExternCrateItem { src: orig_name },
         cx.tcx,
     )]
 }
@@ -3201,6 +3219,9 @@ fn clean_use_statement<'tcx>(
             for (tree, hir_id, def_id) in items {
                 let mut segments = path.segments.to_vec();
                 segments.extend(tree.prefix.segments.iter());
+                if segments.last().is_some_and(|seg| seg.ident.name == kw::SelfLower) {
+                    segments.pop();
+                }
                 let path = hir::UsePath {
                     segments: &segments,
                     res: tree.prefix.res,
@@ -3263,9 +3284,9 @@ fn clean_use_statement_leaf<'tcx>(
     let attrs = cx.tcx.hir_attrs(import_hir_id);
     let inline_attr = find_attr!(
         attrs,
-        Doc(d) if d.inline.is_some_and(|(i, _)| i == DocInline::Inline) => d
+        Doc(d) if d.inline.first().is_some_and(|(i, _)| *i == DocInline::Inline) => d
     )
-    .and_then(|d| d.inline);
+    .and_then(|d| d.inline.first());
     let pub_underscore = visibility.is_public() && name == Some(kw::Underscore);
     let current_mod = cx.tcx.parent_module_from_def_id(import_id);
     let import_def_id = import_id;
@@ -3286,7 +3307,7 @@ fn clean_use_statement_leaf<'tcx>(
     if pub_underscore && let Some((_, inline_span)) = inline_attr {
         struct_span_code_err!(
             cx.tcx.dcx(),
-            inline_span,
+            *inline_span,
             E0780,
             "anonymous imports cannot be inlined"
         )
@@ -3301,13 +3322,11 @@ fn clean_use_statement_leaf<'tcx>(
     let mut denied = cx.is_json_output()
         || !(visibility.is_public() || (cx.document_private() && is_visible_from_parent_mod))
         || pub_underscore
-        || attrs.iter().any(|a| {
-            matches!(
-                a,
-                rustc_attr_ir::Attribute::Parsed(AttributeKind::Doc(d))
-                if d.hidden.is_some() || d.inline.is_some_and(|(i, _)| i == DocInline::NoInline)
-            )
-        });
+        || attrs.iter().any(|a| matches!(
+            a,
+            hir::Attribute::Parsed(AttributeKind::Doc(d))
+            if d.hidden.is_some() || d.inline.first().is_some_and(|(i, _)| *i == DocInline::NoInline)
+        ));
 
     // Also check whether imports were asked to be inlined, in case we're trying to re-export a
     // crate in Rust 2018+
@@ -3353,7 +3372,7 @@ fn clean_use_statement_leaf<'tcx>(
             items.push(Item::from_def_id_and_parts(
                 import_def_id.to_def_id(),
                 None,
-                ItemKind::Import(Import::new_simple(name, resolve_use_source(cx, path), false)),
+                ImportItem(Import::new_simple(name, resolve_use_source(cx, path), false)),
                 cx.tcx,
             ));
             return items;
@@ -3361,12 +3380,7 @@ fn clean_use_statement_leaf<'tcx>(
         Import::new_simple(name, resolve_use_source(cx, path), true)
     };
 
-    vec![Item::from_def_id_and_parts(
-        import_def_id.to_def_id(),
-        None,
-        ItemKind::Import(inner),
-        cx.tcx,
-    )]
+    vec![Item::from_def_id_and_parts(import_def_id.to_def_id(), None, ImportItem(inner), cx.tcx)]
 }
 
 fn clean_maybe_renamed_foreign_item<'tcx>(
@@ -3378,18 +3392,15 @@ fn clean_maybe_renamed_foreign_item<'tcx>(
     let def_id = item.owner_id.to_def_id();
     cx.with_param_env(def_id, |cx| {
         let kind = match item.kind {
-            hir::ForeignItemKind::Fn(sig, params, generics) => {
-                let (generics, decl) = clean_function(cx, &sig, generics, params, def_id);
-                ItemKind::ForeignFunction(
-                    Box::new(Function { generics, decl }),
-                    sig.header.safety(),
-                )
-            }
-            hir::ForeignItemKind::Static(ty, mutability, safety) => ItemKind::ForeignStatic(
+            hir::ForeignItemKind::Fn(sig, idents, generics) => ForeignFunctionItem(
+                clean_function(cx, &sig, generics, ParamsSrc::Idents(idents), def_id),
+                sig.header.safety(),
+            ),
+            hir::ForeignItemKind::Static(ty, mutability, safety) => ForeignStaticItem(
                 Static { type_: Box::new(clean_ty(ty, cx)), mutability, expr: None },
                 safety,
             ),
-            hir::ForeignItemKind::Type => ItemKind::ForeignType,
+            hir::ForeignItemKind::Type => ForeignTypeItem,
         };
 
         let mut clean_item = generate_item_with_correct_attrs(

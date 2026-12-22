@@ -18,13 +18,16 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -n 's/^compiler_version=//p' src/stage0)
-          date=$(sed -n 's/^compiler_date=//p' src/stage0)
-          rustup toolchain install "$version-$date" --profile minimal
+          # A release's number names it. A beta is one of a day's.
+          if [ "$version" = beta ]; then
+            version=$version-$(sed -n 's/^compiler_date=//p' src/stage0)
+          fi
+          rustup toolchain install "$version" --profile minimal
           CFG_RELEASE="$(cat src/version)"
           export CFG_RELEASE
           export RUSTC_BOOTSTRAP=1
           export RUSTFLAGS='--cfg bootstrap --check-cfg=cfg(bootstrap)'
-          cargo +"$version-$date" test --locked -p rustc_target | tee "$RUNNER_TEMP/targets"
+          cargo +"$version" test --locked -p rustc_target | tee "$RUNNER_TEMP/targets"
           for arch in amd64 aarch64 riscv64; do
             grep -Fx "test spec::tests::${arch}_projectsilica_silica ... ok" "$RUNNER_TEMP/targets"
           done

@@ -1,4 +1,5 @@
-#![feature(view_types)]
+#![feature(view_types, view_type_macro)]
+#![allow(unused)]
 
 use std::view::view_type;
 

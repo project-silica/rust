@@ -4,11 +4,11 @@
 // differ from the time of `rustc` even if the name stays the same.
 
 use crate::msrvs::{self, Msrv};
+use rustc_attr_ir::RustcVersion;
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_attr_ir::{RustcVersion, StableSince};
 use rustc_const_eval::check_consts::ConstCx;
 use rustc_hir::def_id::DefId;
-use rustc_hir::{self as hir, HirId};
+use rustc_hir::{self as hir, HirId, StableSince};
 use rustc_infer::infer::TyCtxtInferExt as _;
 use rustc_infer::traits::Obligation;
 use rustc_lint::LateContext;
@@ -18,7 +18,7 @@ use rustc_middle::mir::{
 };
 use rustc_middle::traits::{BuiltinImplSource, ImplSource, ObligationCause};
 use rustc_middle::ty::adjustment::PointerCoercion;
-use rustc_middle::ty::{self, CallerBoundsIterator as _, GenericArgKind, Instance, TraitRef, Ty, TyCtxt};
+use rustc_middle::ty::{self, GenericArgKind, Instance, TraitRef, Ty, TyCtxt};
 use rustc_span::Span;
 use rustc_span::symbol::sym;
 use rustc_trait_selection::traits::{ObligationCtxt, SelectionContext};
@@ -35,19 +35,12 @@ pub fn is_min_const_fn<'tcx>(cx: &LateContext<'tcx>, body: &Body<'tcx>, msrv: Ms
     if !msrv.meets(cx, msrvs::CONST_FN_TRAIT_BOUND)
         && let Some(sized_did) = cx.tcx.lang_items().sized_trait()
         && let Some(meta_sized_did) = cx.tcx.lang_items().meta_sized_trait()
-        && cx
-            .tcx
-            .param_env(def_id)
-            .caller_bounds()
-            .all_clauses(cx.tcx)
-            .iter()
-            .any(|bound| match bound.skip_binder() {
-                ty::ClauseKind::Trait(clause) => {
-                    let did = clause.def_id();
-                    did != sized_did && did != meta_sized_did
-                },
-                _ => false,
+        && cx.tcx.param_env(def_id).caller_bounds().any(|bound| {
+            bound.as_trait_clause().is_some_and(|clause| {
+                let did = clause.def_id();
+                did != sized_did && did != meta_sized_did
             })
+        })
     {
         return Err((
             body.span,
@@ -71,7 +64,7 @@ pub fn is_min_const_fn<'tcx>(cx: &LateContext<'tcx>, body: &Body<'tcx>, msrv: Ms
         // Cleanup blocks are ignored entirely by const eval, so we can too:
         // https://github.com/rust-lang/rust/blob/1dea922ea6e74f99a0e97de5cdb8174e4dea0444/compiler/rustc_const_eval/src/transform/check_consts/check.rs#L382
         if !bb.is_cleanup {
-            check_terminator(cx, body, &bb.terminator, msrv)?;
+            check_terminator(cx, body, bb.terminator(), msrv)?;
             for stmt in &bb.statements {
                 check_statement(cx, body, def_id, stmt, msrv)?;
             }
@@ -105,7 +98,7 @@ fn check_ty<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>, span: Span, msrv: Msrv) 
                 return Err((span, "function pointers in const fn are unstable".into()));
             },
             ty::Dynamic(preds, _) => {
-                for pred in preds {
+                for pred in *preds {
                     match pred.skip_binder() {
                         ty::ExistentialPredicate::AutoTrait(_) | ty::ExistentialPredicate::Projection(_) => {
                             return Err((
@@ -181,10 +174,9 @@ fn check_rvalue<'tcx>(
                 // We cannot allow this for now.
                 return Err((span, "unsizing casts are only allowed for references right now".into()));
             };
-            let unsized_ty = cx.tcx.struct_tail_for_codegen(
-                pointee_ty,
-                ty::TypingEnv::post_analysis_no_rigid_aliases(cx.tcx, def_id),
-            );
+            let unsized_ty = cx
+                .tcx
+                .struct_tail_for_codegen(pointee_ty, ty::TypingEnv::post_analysis(cx.tcx, def_id));
             if let ty::Slice(_) | ty::Str = unsized_ty.kind() {
                 check_operand(cx, op, span, body, msrv)?;
                 // Casting/coercing things to slices is fine.
@@ -263,8 +255,7 @@ fn check_statement<'tcx>(
             check_operand(cx, count, span, body, msrv)
         },
         // These are all NOPs
-        StatementKind::StorageAlloc(_)
-        | StatementKind::StorageLive(_)
+        StatementKind::StorageLive(_)
         | StatementKind::StorageDead(_)
         | StatementKind::AscribeUserType(..)
         | StatementKind::PlaceMention(..)
@@ -333,8 +324,7 @@ fn check_place<'tcx>(
             | ProjectionElem::Subslice { .. }
             | ProjectionElem::Index(_)
             | ProjectionElem::UnwrapUnsafeBinder(_)
-            | ProjectionElem::PhantomDeref
-            | ProjectionElem::Wrap(_) => {},
+            | ProjectionElem::PhantomDeref => {},
         }
     }
 
@@ -387,7 +377,7 @@ fn check_terminator<'tcx>(
                 let fn_def_id = match Instance::try_resolve(
                     cx.tcx,
                     cx.typing_env(),
-                    fn_def_id,
+                    *fn_def_id,
                     fn_substs.no_bound_vars().unwrap(),
                 ) {
                     Ok(Some(fn_inst)) => fn_inst.def_id(),
@@ -409,7 +399,7 @@ fn check_terminator<'tcx>(
                 // within const fns. `transmute` is allowed in all other const contexts.
                 // This won't really scale to more intrinsics or functions. Let's allow const
                 // transmutes in const fn before we add more hacks to this.
-                if cx.tcx.is_rustc_intrinsic(fn_def_id, sym::transmute) {
+                if cx.tcx.is_intrinsic(fn_def_id, sym::transmute) {
                     return Err((
                         span,
                         "can only call `transmute` from const items, not `const fn`".into(),

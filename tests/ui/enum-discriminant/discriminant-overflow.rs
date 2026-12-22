@@ -11,6 +11,8 @@ fn f_i8() {
         Ok2,
         OhNo, //~ ERROR enum discriminant overflowed [E0370]
     }
+
+    let x = A::Ok;
 }
 
 fn f_u8() {
@@ -20,6 +22,8 @@ fn f_u8() {
         Ok2,
         OhNo, //~ ERROR enum discriminant overflowed [E0370]
     }
+
+    let x = A::Ok;
 }
 
 fn f_i16() {
@@ -29,6 +33,8 @@ fn f_i16() {
         Ok2,
         OhNo, //~ ERROR enum discriminant overflowed [E0370]
     }
+
+    let x = A::Ok;
 }
 
 fn f_u16() {
@@ -39,6 +45,8 @@ fn f_u16() {
         OhNo, //~ ERROR enum discriminant overflowed [E0370]
               //~| NOTE overflowed on value after 65535
     }
+
+    let x = A::Ok;
 }
 
 fn f_i32() {
@@ -49,6 +57,8 @@ fn f_i32() {
         OhNo, //~ ERROR enum discriminant overflowed [E0370]
               //~| NOTE overflowed on value after 2147483647
     }
+
+    let x = A::Ok;
 }
 
 fn f_u32() {
@@ -59,6 +69,8 @@ fn f_u32() {
         OhNo, //~ ERROR enum discriminant overflowed [E0370]
               //~| NOTE overflowed on value after 4294967295
     }
+
+    let x = A::Ok;
 }
 
 fn f_i64() {
@@ -69,6 +81,8 @@ fn f_i64() {
         OhNo, //~ ERROR enum discriminant overflowed [E0370]
               //~| NOTE overflowed on value after 9223372036854775807
     }
+
+    let x = A::Ok;
 }
 
 fn f_u64() {
@@ -79,6 +93,8 @@ fn f_u64() {
         OhNo, //~ ERROR enum discriminant overflowed [E0370]
               //~| NOTE overflowed on value after 18446744073709551615
     }
+
+    let x = A::Ok;
 }
 
 fn main() { }

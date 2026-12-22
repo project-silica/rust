@@ -71,6 +71,51 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         })
     }
 
+    /// Returns whether the given type has trivial ABI.
+    fn has_trivial_abi(&self, layout: TyAndLayout<'tcx>) -> InterpResult<'tcx, bool> {
+        if !layout.is_1zst() {
+            return interp_ok(false);
+        }
+        match *layout.ty.kind() {
+            // Trivially trivial-ABI types (because Rust makes no promises about their ABI).
+            ty::Tuple(..)
+            | ty::Never
+            | ty::FnDef(..)
+            | ty::Closure(..)
+            | ty::Coroutine(..)
+            | ty::CoroutineClosure(..) => interp_ok(true),
+
+            ty::Array(elem, _len) => {
+                // 0-length arrays are in general *not* okay, but arrays of trivial-ABI types are.
+                self.has_trivial_abi(self.layout_of(elem)?)
+            }
+            ty::Adt(adt_def, _args) => {
+                if adt_def.repr().transparent() {
+                    // All fields must have trivial ABI.
+                    (0..layout.fields.count()).try_fold(true, |acc, idx| {
+                        interp_ok(acc && self.has_trivial_abi(layout.field(self, idx))?)
+                    })
+                } else if adt_def.repr().c() {
+                    interp_ok(false)
+                } else {
+                    // Can't be SIMD or Scalable (since this is a 1-ZST); only Rust is left.
+                    assert!(adt_def.repr().rust());
+                    interp_ok(true)
+                }
+            }
+            // Types that are considered transparent in `unfold_transparent` should also act
+            // like transparent types here.
+            ty::Pat(base, _) => self.has_trivial_abi(self.layout_of(base)?),
+            ty::UnsafeBinder(bound_ty) => {
+                let ty = self.tcx.instantiate_bound_regions_with_erased(bound_ty.into());
+                self.has_trivial_abi(self.layout_of(ty)?)
+            }
+
+            ty::Alias(..) => panic!("non-normalized type"),
+            _ => interp_ok(false),
+        }
+    }
+
     /// Find the wrapped inner type of a transparent wrapper by going for the unique
     /// non-trivial-ABI field.
     ///
@@ -80,14 +125,14 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         layout: TyAndLayout<'tcx>,
         may_unfold: impl Fn(AdtDef<'tcx>) -> bool,
     ) -> InterpResult<'tcx, TyAndLayout<'tcx>> {
-        match layout.ty.kind() {
+        match *layout.ty.kind() {
             ty::Adt(adt_def, _) if adt_def.repr().transparent() && may_unfold(adt_def) => {
                 assert_matches!(layout.variants, rustc_abi::Variants::Single { .. });
                 // Look for non-trivial-ABI field(s).
                 let mut found = None;
                 for idx in 0..layout.fields.count() {
                     let field = layout.field(self, idx);
-                    if field.has_trivial_abi() {
+                    if self.has_trivial_abi(field)? {
                         continue;
                     }
                     // Found a non-trivial ABI field!
@@ -173,7 +218,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 // Option<&T> behaves like &T, and same for fn()
                 inner
             }
-            ty::Adt(def, _) if is_npo(def) => {
+            ty::Adt(def, _) if is_npo(*def) => {
                 // Once we found a `nonnull_optimization_guaranteed` type, further strip off
                 // newtype structs from it to find the underlying ABI type.
                 self.unfold_transparent(inner, /* may_unfold */ |def| def.is_struct())?
@@ -186,37 +231,16 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
     }
 
     /// Determine whether the given types are identical types from the perspective of C.
-    pub(super) fn identical_c_types(
-        &self,
-        caller_type: Ty<'tcx>,
-        callee_type: Ty<'tcx>,
-    ) -> InterpResult<'tcx, bool> {
+    pub(super) fn identical_c_types(&self, caller_type: Ty<'tcx>, callee_type: Ty<'tcx>) -> bool {
         if caller_type == callee_type {
-            return interp_ok(true);
+            return true;
         }
 
         // C considers two structs to be the same if they have the same name and the same
         // fields. We need a similar rules that that e.g. if caller and callee use the "same"
         // type from two different versions of the same crate, that call is accepted.
-        let ty::Adt(caller_adt, caller_args) = caller_type.kind() else { return interp_ok(false) };
-        let ty::Adt(callee_adt, callee_args) = callee_type.kind() else { return interp_ok(false) };
-
-        // We want to reject compatibility between structs with and without `#[cfi_encoding]` attr,
-        // see https://github.com/rust-lang/rust/pull/164739#discussion_r4360457828
-        #[derive(PartialEq, Eq)]
-        enum AbiNameClass {
-            CfiEncoded,
-            Normal,
-        }
-
-        let abi_name = |adt: AdtDef<'tcx>| {
-            find_attr!(
-                self.tcx,
-                adt.did(),
-                CfiEncoding { encoding } => (AbiNameClass::CfiEncoded, *encoding)
-            )
-            .unwrap_or_else(|| (AbiNameClass::Normal, self.tcx.item_name(adt.did())))
-        };
+        let ty::Adt(caller_adt, caller_args) = caller_type.kind() else { return false };
+        let ty::Adt(callee_adt, callee_args) = callee_type.kind() else { return false };
 
         if !(
             // They must both be structs.
@@ -224,42 +248,28 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             // They must have equal `repr`, and it must be `repr(C)`.
             && (caller_adt.repr().c() && caller_adt.repr().equal_up_to_seed(&callee_adt.repr()))
             // They must have the same name.
-            && abi_name(caller_adt) == abi_name(callee_adt)
+            && self.tcx.item_name(caller_adt.did()) == self.tcx.item_name(callee_adt.did())
         ) {
-            return interp_ok(false);
+            return false;
         }
 
         // All fields must have the same names and types as well, where "same type" recursively
         // uses this check.
         let caller_fields = &caller_adt.non_enum_variant().fields;
         let callee_fields = &callee_adt.non_enum_variant().fields;
-        interp_ok(
-            caller_fields.len() == callee_fields.len()
-                && caller_fields.iter().zip(callee_fields).try_fold(
-                    /* accumulator */ true,
-                    |acc, (caller_field, callee_field)| {
-                        // We implement `all` via `try_fold` as there is no `try_all`.
-
-                        // Bail if we already accumulated a `false`, and on different name.
-                        if !acc || caller_field.name != callee_field.name {
-                            return interp_ok(false);
-                        }
-                        // Ensure the normalized type is the same.
-                        // We also unfold repr(transparent) wrappers as part of that.
-                        let normalized_field_ty =
-                            |field: &FieldDef, args| -> InterpResult<'tcx, _> {
-                                // `layout_of` performs normalization, so we're not really skipping.
-                                let field =
-                                    self.layout_of(field.ty(*self.tcx, args).skip_norm_wip())?;
-                                // `unfold_transparent` returns a normalized type
-                                interp_ok(self.unfold_transparent(field, |adt| adt.is_struct())?.ty)
-                            };
-                        let caller_ty = normalized_field_ty(caller_field, caller_args)?;
-                        let callee_ty = normalized_field_ty(callee_field, callee_args)?;
-                        self.identical_c_types(caller_ty, callee_ty)
-                    },
-                )?,
-        )
+        caller_fields.len() == callee_fields.len()
+            && caller_fields.iter().zip(callee_fields).all(|(caller_field, callee_field)| {
+                if caller_field.name != callee_field.name {
+                    return false; // Bail on different name.
+                }
+                // Ensure the normalized type is the same.
+                let normalized_field_ty = |field: &FieldDef, args| {
+                    self.tcx.normalize_erasing_regions(self.typing_env, field.ty(*self.tcx, args))
+                };
+                let caller_ty = normalized_field_ty(caller_field, caller_args);
+                let callee_ty = normalized_field_ty(callee_field, callee_args);
+                self.identical_c_types(caller_ty, callee_ty)
+            })
     }
 
     /// Check if these two layouts look like they are fn-ABI-compatible.
@@ -275,7 +285,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             return interp_ok(true);
         }
         // Handle trivial-ABI types.
-        if caller.has_trivial_abi() && callee.has_trivial_abi() {
+        if self.has_trivial_abi(caller)? && self.has_trivial_abi(callee)? {
             return interp_ok(true);
         }
         // Unfold newtypes and NPO optimizations.
@@ -289,7 +299,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         // FIXME: This is *not* currently guaranteed by our ABI compatibility docs, but it is needed
         // for Miri itself when it checks whether shims were called with the right arguments.
         // We should eventually put this into the docs as well.
-        if self.identical_c_types(caller.ty, callee.ty)? {
+        if self.identical_c_types(caller.ty, callee.ty) {
             return interp_ok(true);
         }
         // Now see if these inner types are compatible.
@@ -313,8 +323,8 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         let pointee_ty = |ty: Ty<'tcx>| -> InterpResult<'tcx, Option<Ty<'tcx>>> {
             // We cannot use `builtin_deref` here since we need to reject `Box<T, MyAlloc>`.
             interp_ok(Some(match ty.kind() {
-                ty::Ref(_, ty, _) => ty,
-                ty::RawPtr(ty, _) => ty,
+                ty::Ref(_, ty, _) => *ty,
+                ty::RawPtr(ty, _) => *ty,
                 // We only accept `Box` with the default allocator.
                 _ if ty.is_box_global(*self.tcx) => ty.expect_boxed_ty(),
                 _ => return interp_ok(None),
@@ -336,8 +346,8 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         // `char` counts as `u32.`
         let int_ty = |ty: Ty<'tcx>| {
             Some(match ty.kind() {
-                ty::Int(ity) => (Integer::from_int_ty(&self.tcx, ity), /* signed */ true),
-                ty::Uint(uty) => (Integer::from_uint_ty(&self.tcx, uty), /* signed */ false),
+                ty::Int(ity) => (Integer::from_int_ty(&self.tcx, *ity), /* signed */ true),
+                ty::Uint(uty) => (Integer::from_uint_ty(&self.tcx, *uty), /* signed */ false),
                 ty::Char => (Integer::I32, /* signed */ false),
                 _ => return None,
             })
@@ -362,10 +372,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         if self.layout_compat(caller_abi.layout, callee_abi.layout)? {
             // Ensure that our checks imply actual ABI compatibility for this concrete call.
             // (This can fail e.g. if `#[rustc_nonnull_optimization_guaranteed]` is used incorrectly.)
-            assert!(
-                caller_abi.eq_abi(callee_abi),
-                "these types were deemed ABI-compatible but do not actually have compatible `FnAbi`:\ncaller: {caller_abi:#?}\ncallee: {callee_abi:#?}"
-            );
+            assert!(caller_abi.eq_abi(callee_abi));
             interp_ok(true)
         } else {
             trace!(
@@ -455,27 +462,18 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         let _trace = enter_trace_span!(M, step::init_stack_frame, %instance, tracing_separate_thread = Empty);
         let def_id = instance.def_id();
 
-        match (instance.def.requires_caller_location(*self.tcx), with_caller_location) {
-            (false, true) => {
-                throw_ub_format!(
-                    "calling a non-`#[track_caller]` function from a `#[track_caller]` declaration"
-                )
-            }
-            (true, false) => {
-                throw_ub_format!(
-                    "calling a `#[track_caller]` function from a non-`#[track_caller]` declaration"
-                )
-            }
-            _ => {}
-        }
-        let caller_location = with_caller_location.then(|| self.caller_location());
-
         // The first order of business is to figure out the callee signature.
-        // We leave the list of extra c-variadic args empty because the callee cannot know about
-        // them, and we don't need them in the `FnAbi`. This also avoids ICEs if the callee is
-        // not actually c-variadic.
-        let extra_args = ty::List::empty();
-        let callee_fn_abi = self.fn_abi_of_instance_no_deduced_attrs(instance, extra_args)?;
+        // However, that requires the list of variadic arguments.
+        // We use the *caller* information to determine where to split the list of arguments,
+        // and then later check that the callee indeed has the same number of fixed arguments.
+        let extra_tys = if caller_fn_abi.c_variadic {
+            let fixed_count = usize::try_from(caller_fn_abi.fixed_count).unwrap();
+            let extra_tys = args[fixed_count..].iter().map(|arg| arg.layout().ty);
+            self.tcx.mk_type_list_from_iter(extra_tys)
+        } else {
+            ty::List::empty()
+        };
+        let callee_fn_abi = self.fn_abi_of_instance_no_deduced_attrs(instance, extra_tys)?;
 
         if caller_fn_abi.conv != callee_fn_abi.conv {
             throw_ub_format!(
@@ -544,9 +542,6 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 .collect::<Vec<_>>()
         );
 
-        // Initialize special caller_location "local", if this function has it.
-        self.frame_mut().track_caller_arg = caller_location;
-
         // Determine whether there is a special VaList argument. This is always the
         // last argument, and since arguments start at index 1 that's `arg_count`.
         let va_list_arg = callee_fn_abi.c_variadic.then(|| mir::Local::from_usize(body.arg_count));
@@ -568,8 +563,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         // The "where they come from" part is easy, we expect the caller to do any special handling
         // that might be required here (e.g. for untupling).
         // If `with_caller_location` is set we pretend there is an extra argument (that
-        // we will not pass normally; our `caller_location` intrinsic implementation handles
-        // that separately).
+        // we will not pass; our `caller_location` intrinsic implementation walks the stack instead).
         assert_eq!(
             args.len() + if with_caller_location { 1 } else { 0 },
             caller_fn_abi.args.len(),
@@ -628,13 +622,11 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                         ecx.eval_place(dest, /* skip_validity_for_simple_deref */ false)?;
                     let mplace = ecx.force_allocation(&place)?;
 
-                    // There should be no more callee ABI arguments.
-                    assert!(callee_args_abis.next().is_none());
                     // Consume the remaining arguments by putting them into the variable argument
                     // list. We disable retagging to avoid creating protected tags. Protection should
                     // only use callee-side information, and the varargs have no static callee-side type.
                     let varargs = M::with_retag_mode(ecx, RetagMode::None, |ecx| {
-                        ecx.allocate_varargs(&mut caller_args)
+                        ecx.allocate_varargs(&mut caller_args, &mut callee_args_abis)
                     })?;
 
                     // When the frame is dropped, these variable arguments are deallocated.
@@ -713,9 +705,6 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             throw_ub_format!("calling a function with more arguments than it expected");
         }
 
-        // All function arguments have gotten initialized, call corresponding hook.
-        M::after_stack_frame_init(self)?;
-
         // Done!
         self.push_stack_frame_done()
     }
@@ -768,7 +757,6 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         match instance.def {
             ty::InstanceKind::Intrinsic(def_id) => {
                 assert!(self.tcx.intrinsic(def_id).is_some());
-                assert!(!with_caller_location);
                 // FIXME: Should `InPlace` arguments be reset to uninit?
                 if let Some(fallback) = M::call_intrinsic(
                     self,
@@ -780,16 +768,11 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 )? {
                     assert!(!self.tcx.intrinsic(fallback.def_id()).unwrap().must_be_overridden);
                     assert_matches!(fallback.def, ty::InstanceKind::Item(_));
-                    // For `#[rustc_intrinsic] fn`, two `Instance`s are involved:
-                    // the original `InstanceKind::Intrinsic` (no caller location arg), and
-                    // the fallback `InstanceKind::Item` (has caller location arg if
-                    // it's `#[track_caller]`).
-                    // We replace the former with the latter.
                     return self.init_fn_call(
                         FnVal::Instance(fallback),
                         (caller_abi, caller_fn_abi),
                         args,
-                        fallback.def.requires_caller_location(*self.tcx),
+                        with_caller_location,
                         destination,
                         target,
                         unwind,
@@ -815,9 +798,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             | ty::InstanceKind::Shim(ty::ShimKind::FnPtr(..))
             | ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..))
             | ty::InstanceKind::Shim(ty::ShimKind::Clone(..))
-            | ty::InstanceKind::Shim(ty::ShimKind::FnAddrAsPtr(..))
-            | ty::InstanceKind::Shim(ty::ShimKind::FnStaticInstance(..))
-            | ty::InstanceKind::Shim(ty::ShimKind::FnStaticAsPtr(..))
+            | ty::InstanceKind::Shim(ty::ShimKind::FnPtrAsPtr(..))
             | ty::InstanceKind::Shim(ty::ShimKind::FnPtrFromPtr(..))
             | ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(..))
             | ty::InstanceKind::Shim(ty::ShimKind::AsyncDropGlueCtor(..))

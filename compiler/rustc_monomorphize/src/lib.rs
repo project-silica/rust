@@ -2,8 +2,6 @@
 #![feature(file_buffered)]
 #![feature(impl_trait_in_assoc_type)]
 #![feature(once_cell_get_mut)]
-#![feature(register_tool)]
-#![register_tool(lint)]
 // tidy-alphabetical-end
 
 use rustc_attr_ir::lang_items::LangItem;
@@ -22,8 +20,9 @@ mod offload;
 mod partitioning;
 mod util;
 
-// Exposed so the offload manifest write can be triggered during codegen.
-pub use offload::manifest::pick_kernels_and_write_manifest;
+// Exposed so `rustc_codegen_ssa::base::codegen_crate` can trigger the
+// host-metadata manifest write.
+pub use offload::manifest::write_host_metadata_offload_manifest;
 
 fn custom_coerce_unsize_info<'tcx>(
     tcx: TyCtxtAt<'tcx>,

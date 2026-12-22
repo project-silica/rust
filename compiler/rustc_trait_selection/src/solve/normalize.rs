@@ -2,8 +2,7 @@ use rustc_infer::infer::InferCtxt;
 use rustc_infer::infer::at::At;
 use rustc_infer::traits::solve::Goal;
 use rustc_infer::traits::{
-    FromSolverError, Normalized, Obligation, PredicateObligation, PredicateObligations,
-    TraitEngine, TraitErrors,
+    FromSolverError, Normalized, Obligation, PredicateObligations, TraitEngine, TraitErrors,
 };
 use rustc_middle::traits::ObligationCause;
 use rustc_middle::ty::{
@@ -12,32 +11,23 @@ use rustc_middle::ty::{
 };
 use rustc_next_trait_solver::normalize::{NormalizationFolder, NormalizationWasAmbiguous};
 use rustc_next_trait_solver::solve::SolverDelegateEvalExt;
-use thin_vec::{ThinVec, thin_vec};
+use thin_vec::ThinVec;
 
 use super::{FulfillmentCtxt, NextSolverError};
 use crate::solve::{Certainty, SolverDelegate};
 use crate::traits::{BoundVarReplacer, ScrubbedTraitError};
 
-/// Normalize a value, deferring ambiguity and errors to fulfillment.
+/// see `normalize_with_universes`.
 pub fn normalize<'tcx, T>(at: At<'_, 'tcx>, value: Unnormalized<'tcx, T>) -> Normalized<'tcx, T>
 where
     T: TypeFoldable<TyCtxt<'tcx>>,
 {
-    match normalize_with_universes(at, value.clone(), vec![]) {
-        Ok(normalized) => normalized,
-        Err(_) => {
-            let mut replacer =
-                ReplaceAliasWithInfer { at, obligations: Default::default(), universes: vec![] };
-            let value = at.infcx.deeply_resolve_ignoring_regions(value.skip_normalization());
-            let value = value.fold_with(&mut replacer);
-            Normalized { value, obligations: replacer.obligations }
-        }
-    }
+    normalize_with_universes(at, value, vec![])
 }
 
 /// Like `deeply_normalize`, but we handle ambiguity and inference variables in this routine.
 /// The behavior should be same as the old solver.
-/// On error, return the failed obligation.
+/// For error, we return an infer var plus the failed obligation.
 /// For ambiguity, we have two cases:
 ///   - has_escaping_bound_vars: return the original alias.
 ///   - otherwise: return the normalized result. It can be (partially) inferred
@@ -46,7 +36,7 @@ fn normalize_with_universes<'tcx, T>(
     at: At<'_, 'tcx>,
     value: Unnormalized<'tcx, T>,
     universes: Vec<Option<UniverseIndex>>,
-) -> Result<Normalized<'tcx, T>, PredicateObligation<'tcx>>
+) -> Normalized<'tcx, T>
 where
     T: TypeFoldable<TyCtxt<'tcx>>,
 {
@@ -55,25 +45,19 @@ where
     let value = infcx.deeply_resolve_ignoring_regions(value);
 
     if !infcx.tcx.renormalize_rigid_aliases() && !value.has_non_rigid_aliases() {
-        return Ok(Normalized { value, obligations: Default::default() });
+        return Normalized { value, obligations: Default::default() };
     }
 
+    let original_value = value.clone();
     let mut stalled_goals = vec![];
-    let mut folder = NormalizationFolder::new(infcx, universes, |alias_term| {
+    let mut folder = NormalizationFolder::new(infcx, universes.clone(), |alias_term| {
         let delegate = <&SolverDelegate<'tcx>>::from(infcx);
         let infer_term = delegate.next_term_var_of_alias_kind(alias_term, at.cause.span);
         let predicate = ty::ProjectionClause { projection_term: alias_term, term: infer_term };
         let goal = Goal::new(infcx.tcx, at.param_env, predicate);
         let result = match delegate.evaluate_root_goal(goal, at.cause.span, None) {
             Ok(result) => result,
-            Err(_) => {
-                return Err(Obligation::new(
-                    infcx.tcx,
-                    at.cause.clone(),
-                    goal.param_env,
-                    goal.predicate,
-                ));
-            }
+            Err(err) => return Err(err),
         };
         let normalized = infcx.deeply_resolve_ignoring_regions(infer_term);
         let normalization_was_ambiguous = match result.certainty {
@@ -85,12 +69,19 @@ where
         };
         Ok((normalized, normalization_was_ambiguous))
     });
-    let value = value.try_fold_with(&mut folder)?;
-    let obligations = stalled_goals
-        .into_iter()
-        .map(|goal| Obligation::new(infcx.tcx, at.cause.clone(), goal.param_env, goal.predicate))
-        .collect();
-    Ok(Normalized { value, obligations })
+    if let Ok(value) = value.try_fold_with(&mut folder) {
+        let obligations = stalled_goals
+            .into_iter()
+            .map(|goal| {
+                Obligation::new(infcx.tcx, at.cause.clone(), goal.param_env, goal.predicate)
+            })
+            .collect();
+        Normalized { value, obligations }
+    } else {
+        let mut replacer = ReplaceAliasWithInfer { at, obligations: Default::default(), universes };
+        let value = original_value.fold_with(&mut replacer);
+        Normalized { value, obligations: replacer.obligations }
+    }
 }
 
 struct ReplaceAliasWithInfer<'me, 'tcx> {
@@ -135,7 +126,7 @@ impl<'me, 'tcx> TypeFolder<TyCtxt<'tcx>> for ReplaceAliasWithInfer<'me, 'tcx> {
         }
 
         let ty = ty.super_fold_with(self);
-        let ty::Alias(orig_is_rigid, alias) = ty.kind() else { return ty };
+        let ty::Alias(orig_is_rigid, alias) = *ty.kind() else { return ty };
         if !self.cx().renormalize_rigid_aliases() && orig_is_rigid == ty::IsRigid::Yes {
             return ty;
         }
@@ -143,8 +134,6 @@ impl<'me, 'tcx> TypeFolder<TyCtxt<'tcx>> for ReplaceAliasWithInfer<'me, 'tcx> {
         if ty.has_escaping_bound_vars() {
             let (replaced, ..) =
                 BoundVarReplacer::replace_bound_vars(self.at.infcx, &mut self.universes, alias);
-            // Keep the higher-ranked alias in the folded value; the fresh term is only
-            // used to register its projection obligation.
             let _ = self.term_to_infer(replaced.into());
             ty
         } else {
@@ -169,8 +158,6 @@ impl<'me, 'tcx> TypeFolder<TyCtxt<'tcx>> for ReplaceAliasWithInfer<'me, 'tcx> {
                 &mut self.universes,
                 alias_const,
             );
-            // Keep the higher-ranked alias in the folded value; the fresh term is only
-            // used to register its projection obligation.
             let _ = self.term_to_infer(replaced.into());
             ct
         } else {
@@ -235,37 +222,30 @@ where
     T: TypeFoldable<TyCtxt<'tcx>>,
     E: FromSolverError<'tcx, NextSolverError<'tcx>>,
 {
-    let Normalized { value, obligations } = normalize_with_universes(at, value, universes)
-        .map_err(|obligation| {
-            thin_vec![E::from_solver_error(at.infcx, NextSolverError::TrueError(obligation))]
-        })?;
+    let Normalized { value, obligations } = normalize_with_universes(at, value, universes);
 
-    if obligations.is_empty() {
-        Ok((value, vec![]))
-    } else {
-        let mut fulfill_cx = FulfillmentCtxt::new(at.infcx);
-        for pred in obligations {
-            fulfill_cx.register_predicate_obligation(at.infcx, pred);
-        }
-
-        let errors = fulfill_cx.try_evaluate_obligations(at.infcx);
-        if let TraitErrors::HasErrors(errors) = errors {
-            return Err(errors);
-        }
-
-        let stalled_coroutine_goals = fulfill_cx
-            .drain_stalled_obligations_for_coroutines(at.infcx)
-            .into_iter()
-            .map(|obl| obl.as_goal())
-            .collect();
-
-        let errors = fulfill_cx.collect_remaining_errors(at.infcx);
-        if let TraitErrors::HasErrors(errors) = errors {
-            return Err(errors);
-        }
-
-        Ok((value, stalled_coroutine_goals))
+    let mut fulfill_cx = FulfillmentCtxt::new(at.infcx);
+    for pred in obligations {
+        fulfill_cx.register_predicate_obligation(at.infcx, pred);
     }
+
+    let errors = fulfill_cx.try_evaluate_obligations(at.infcx);
+    if let TraitErrors::HasErrors(errors) = errors {
+        return Err(errors);
+    }
+
+    let stalled_coroutine_goals = fulfill_cx
+        .drain_stalled_obligations_for_coroutines(at.infcx)
+        .into_iter()
+        .map(|obl| obl.as_goal())
+        .collect();
+
+    let errors = fulfill_cx.collect_remaining_errors(at.infcx);
+    if let TraitErrors::HasErrors(errors) = errors {
+        return Err(errors);
+    }
+
+    Ok((value, stalled_coroutine_goals))
 }
 
 // Deeply normalize a value and return it

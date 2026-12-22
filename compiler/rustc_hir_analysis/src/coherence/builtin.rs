@@ -115,11 +115,7 @@ fn visit_implementation_of_copy(checker: &Checker<'_>) -> Result<(), ErrorGuaran
         Err(CopyImplementationError::HasDestructor(did)) => {
             let span = tcx.hir_expect_item(impl_did).expect_impl().self_ty.span;
             let impl_ = tcx.def_span(did);
-            Err(tcx.dcx().emit_err(diagnostics::TraitImplOnTypeWithDtor {
-                span,
-                impl_,
-                trait_name: sym::Copy,
-            }))
+            Err(tcx.dcx().emit_err(diagnostics::CopyImplOnTypeWithDtor { span, impl_ }))
         }
         Err(CopyImplementationError::HasUnsafeFields) => {
             let span = tcx.hir_expect_item(impl_did).expect_impl().self_ty.span;
@@ -185,7 +181,7 @@ fn visit_implementation_of_const_param_ty(checker: &Checker<'_>) -> Result<(), E
     }
 
     if !tcx.features().adt_const_params() {
-        match self_type.kind() {
+        match *self_type.kind() {
             ty::Adt(adt, _) if adt.is_struct() => {
                 let struct_vis = tcx.visibility(adt.did());
                 for variant in adt.variants() {
@@ -303,7 +299,7 @@ fn visit_implementation_of_dispatch_from_dyn(checker: &Checker<'_>) -> Result<()
     // Check `CoercePointee` impl is WF -- if not, then there's no reason to report
     // redundant errors for `DispatchFromDyn`. This is best effort, though.
     let mut res = Ok(());
-    tcx.for_each_impl_reject_via_simplified_self_ty(
+    tcx.for_each_relevant_impl(
         tcx.require_lang_item(LangItem::CoerceUnsized, span),
         source,
         |impl_def_id| {
@@ -328,7 +324,7 @@ fn visit_implementation_of_dispatch_from_dyn(checker: &Checker<'_>) -> Result<()
     // in the compiler (in particular, all the call ABI logic) will treat them as repr(transparent)
     // even if they do not carry that attribute.
     match (source.kind(), target.kind()) {
-        (ty::Pat(_, pat_a), ty::Pat(_, pat_b)) => {
+        (&ty::Pat(_, pat_a), &ty::Pat(_, pat_b)) => {
             if pat_a != pat_b {
                 return Err(tcx.dcx().emit_err(diagnostics::CoerceSamePatKind {
                     span,
@@ -340,13 +336,13 @@ fn visit_implementation_of_dispatch_from_dyn(checker: &Checker<'_>) -> Result<()
             Ok(())
         }
 
-        (ty::Ref(r_a, _, mutbl_a), ty::Ref(r_b, _, mutbl_b))
-            if r_a == r_b && mutbl_a == mutbl_b =>
+        (&ty::Ref(r_a, _, mutbl_a), ty::Ref(r_b, _, mutbl_b))
+            if r_a == *r_b && mutbl_a == *mutbl_b =>
         {
             Ok(())
         }
-        (ty::RawPtr(_, a_mutbl), ty::RawPtr(_, b_mutbl)) if a_mutbl == b_mutbl => Ok(()),
-        (ty::Adt(def_a, args_a), ty::Adt(def_b, args_b))
+        (&ty::RawPtr(_, a_mutbl), &ty::RawPtr(_, b_mutbl)) if a_mutbl == b_mutbl => Ok(()),
+        (&ty::Adt(def_a, args_a), &ty::Adt(def_b, args_b))
             if def_a.is_struct() && def_b.is_struct() =>
         {
             if def_a != def_b {
@@ -476,8 +472,10 @@ pub(crate) fn reborrow_info<'tcx>(
     let source = tcx.type_of(impl_did).instantiate_identity().skip_norm_wip();
     let trait_ref = tcx.impl_trait_ref(impl_did).instantiate_identity().skip_norm_wip();
 
-    if trait_impl_lifetime_params_count(tcx, impl_did) == 0 {
-        return Err(tcx.dcx().emit_err(diagnostics::ReborrowNoLifetimes { span, trait_name }));
+    if trait_impl_lifetime_params_count(tcx, impl_did) != 1 {
+        return Err(tcx
+            .dcx()
+            .emit_err(diagnostics::CoerceSharedNotSingleLifetimeParam { span, trait_name }));
     }
 
     assert_eq!(trait_ref.def_id, reborrow_trait);
@@ -485,7 +483,7 @@ pub(crate) fn reborrow_info<'tcx>(
     assert!(!source.has_escaping_bound_vars());
 
     let (def, args) = match source.kind() {
-        ty::Adt(def, args) if def.is_struct() => (def, args),
+        &ty::Adt(def, args) if def.is_struct() => (def, args),
         _ => {
             // Note: reusing error here as it takes trait_name as argument.
             return Err(tcx
@@ -494,12 +492,20 @@ pub(crate) fn reborrow_info<'tcx>(
         }
     };
 
+    let lifetimes_count = generic_lifetime_params_count(args);
     let data_fields = collect_reborrow_data_fields(tcx, def, args);
 
-    let lifetimes_count = generic_lifetime_params_count(args.as_slice());
-    if lifetimes_count == 0 {
-        return Err(tcx.dcx().emit_err(diagnostics::ReborrowNoLifetimes { span, trait_name }));
+    if lifetimes_count != 1 {
+        let item = tcx.hir_expect_item(impl_did);
+        let _span = if let ItemKind::Impl(hir::Impl { of_trait: Some(of_trait), .. }) = &item.kind {
+            of_trait.trait_ref.path.span
+        } else {
+            tcx.def_span(impl_did)
+        };
+
+        return Err(tcx.dcx().emit_err(diagnostics::CoerceSharedMulti { span, trait_name }));
     }
+
     if data_fields.is_empty() {
         return Ok(());
     }
@@ -507,7 +513,6 @@ pub(crate) fn reborrow_info<'tcx>(
     let ocx = ObligationCtxt::new_with_diagnostics(&infcx);
     // We've found some data fields. They must all be either be Copy or Reborrow.
     for mut field in data_fields {
-        field.ty.error_reported()?;
         field.ty = ocx
             .deeply_normalize(
                 &traits::ObligationCause::misc(field.span, impl_did),
@@ -515,32 +520,21 @@ pub(crate) fn reborrow_info<'tcx>(
                 Unnormalized::new_wip(field.ty),
             )
             .map_err(|errors| infcx.err_ctxt().report_fulfillment_errors(errors))?;
-        if !field_is_static_mut_ref(field.declared_ty)
-            && field_type_is_reborrow(
-                tcx,
-                &infcx,
-                reborrow_trait,
-                impl_did,
-                param_env,
-                field.ty,
-                field.span,
-            )
-        {
+        if field_type_is_reborrow(
+            tcx,
+            &infcx,
+            reborrow_trait,
+            impl_did,
+            param_env,
+            field.ty,
+            field.span,
+        ) {
             // Field implements Reborrow, check remaining fields.
             continue;
         }
 
         // Field does not implement Reborrow: it must be Copy.
         assert_field_type_is_copy(tcx, &infcx, impl_did, param_env, field.ty, field.span)?;
-    }
-
-    if let Some(did) = def.destructor(tcx).map(|dtor| dtor.did) {
-        let impl_ = tcx.def_span(did);
-        return Err(tcx.dcx().emit_err(diagnostics::TraitImplOnTypeWithDtor {
-            span,
-            impl_,
-            trait_name: sym::Reborrow,
-        }));
     }
 
     Ok(())
@@ -563,14 +557,13 @@ struct ReborrowDataField<'tcx> {
     ident: Ident,
     name: Symbol,
     ty: Ty<'tcx>,
-    declared_ty: Ty<'tcx>,
     span: Span,
 }
 
 fn collect_reborrow_data_fields<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: ty::AdtDef<'tcx>,
-    args: ty::GenericArgs<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
 ) -> Vec<ReborrowDataField<'tcx>> {
     def.non_enum_variant()
         .fields
@@ -581,29 +574,12 @@ fn collect_reborrow_data_fields<'tcx>(
                 ident: field.ident(tcx),
                 name: field.name,
                 ty,
-                declared_ty: tcx.type_of(field.did).instantiate_identity().skip_norm_wip(),
                 span: tcx.def_span(field.did),
             })
         })
         .collect()
 }
 
-/// Whether the declared field type is literally `&'static mut T`.
-///
-/// This is an early diagnostic improvement, not a soundness requirement.
-/// We deliberately inspect the declared type without normalization or
-/// substitution, so projections and effectively static lifetime parameters
-/// are not necessarily rejected here. Borrow checking must handle those
-/// cases independently.
-//
-// FIXME(#145612): Determine the desired coherence rules for effectively
-// static mutable reference fields.
-fn field_is_static_mut_ref(declared_ty: Ty<'_>) -> bool {
-    matches!(
-        declared_ty.kind(),
-        ty::Ref(region, _, ty::Mutability::Mut) if region.is_static()
-    )
-}
 fn field_type_is_reborrow<'tcx>(
     tcx: TyCtxt<'tcx>,
     infcx: &InferCtxt<'tcx>,
@@ -715,7 +691,7 @@ pub(crate) fn coerce_unsized_info<'tcx>(
         (mt_a.ty, mt_b.ty, unsize_trait, None, span)
     };
     let (source, target, trait_def_id, kind, field_span) = match (source.kind(), target.kind()) {
-        (ty::Pat(ty_a, pat_a), ty::Pat(ty_b, pat_b)) => {
+        (&ty::Pat(ty_a, pat_a), &ty::Pat(ty_b, pat_b)) => {
             if pat_a != pat_b {
                 return Err(tcx.dcx().emit_err(diagnostics::CoerceSamePatKind {
                     span,
@@ -727,7 +703,7 @@ pub(crate) fn coerce_unsized_info<'tcx>(
             (ty_a, ty_b, coerce_unsized_trait, None, span)
         }
 
-        (ty::Ref(r_a, ty_a, mutbl_a), ty::Ref(r_b, ty_b, mutbl_b)) => {
+        (&ty::Ref(r_a, ty_a, mutbl_a), &ty::Ref(r_b, ty_b, mutbl_b)) => {
             infcx.sub_regions(
                 SubregionOrigin::RelateObjectBound(span),
                 r_b,
@@ -739,14 +715,14 @@ pub(crate) fn coerce_unsized_info<'tcx>(
             check_mutbl(mt_a, mt_b, &|ty| Ty::new_imm_ref(tcx, r_b, ty))
         }
 
-        (ty::Ref(_, ty_a, mutbl_a), ty::RawPtr(ty_b, mutbl_b))
-        | (ty::RawPtr(ty_a, mutbl_a), ty::RawPtr(ty_b, mutbl_b)) => {
+        (&ty::Ref(_, ty_a, mutbl_a), &ty::RawPtr(ty_b, mutbl_b))
+        | (&ty::RawPtr(ty_a, mutbl_a), &ty::RawPtr(ty_b, mutbl_b)) => {
             let mt_a = ty::TypeAndMut { ty: ty_a, mutbl: mutbl_a };
             let mt_b = ty::TypeAndMut { ty: ty_b, mutbl: mutbl_b };
             check_mutbl(mt_a, mt_b, &|ty| Ty::new_imm_ptr(tcx, ty))
         }
 
-        (ty::Adt(def_a, args_a), ty::Adt(def_b, args_b))
+        (&ty::Adt(def_a, args_a), &ty::Adt(def_b, args_b))
             if def_a.is_struct() && def_b.is_struct() =>
         {
             if def_a != def_b {

@@ -27,16 +27,17 @@ use crate::{
     FieldType, GenericDefaultsRef, GenericPredicates, ImplTraitId, InferBodyId, TyDefId,
     TyLoweringDiagnostic, TyLoweringResult, ValueTyDefId,
     consteval::ConstEvalError,
-    dyn_compatibility::DynCompatibilityViolations,
+    dyn_compatibility::DynCompatibilityViolation,
     layout::{Layout, LayoutError},
     lower::{
-        ConstParamTypes, FieldTypes, GenericDefaults, SelfAndAssocBounds, TrackedStructToken,
+        ConstParamTypes, FieldTypes, GenericDefaults, TrackedStructToken, TypeAliasBounds,
         WithDefinedOpaques,
     },
     mir::{MirBody, MirLowerError},
     next_solver::{
-        Allocation, Clause, EarlyBinder, GenericArgs, ParamEnv, PolyFnSig, StoredEarlyBinder,
-        StoredGenericArgs, StoredPolyFnSig, StoredTraitRef, StoredTy, TraitRef, Ty, VariancesOf,
+        Allocation, Clause, EarlyBinder, GenericArgs, ParamEnv, PolyFnSig, StoredClauses,
+        StoredEarlyBinder, StoredGenericArgs, StoredPolyFnSig, StoredTraitRef, StoredTy, TraitRef,
+        Ty, VariancesOf,
     },
     traits::{ParamEnvAndCrate, StoredParamEnvAndCrate},
 };
@@ -170,9 +171,9 @@ pub trait HirDatabase: SourceDatabase + 'static {
         crate::layout::target_data_layout_query(db, krate).unwrap_or_else(|_| &*DEFAULT)
     }
 
-    fn dyn_compatibility_of_trait(&self, trait_: TraitId) -> &Option<DynCompatibilityViolations> {
+    fn dyn_compatibility_of_trait(&self, trait_: TraitId) -> Option<DynCompatibilityViolation> {
         let db = self.as_dyn();
-        crate::dyn_compatibility::dyn_compatibility_violations(db, trait_)
+        crate::dyn_compatibility::dyn_compatibility_of_trait_query(db, trait_)
     }
 
     fn ty<'db>(&'db self, def: TyDefId) -> EarlyBinder<'db, Ty<'db>> {
@@ -318,7 +319,7 @@ pub trait HirDatabase: SourceDatabase + 'static {
     fn type_alias_bounds_with_diagnostics<'db>(
         &'db self,
         type_alias: TypeAliasId,
-    ) -> &'db TyLoweringResult<'db, SelfAndAssocBounds> {
+    ) -> &'db TyLoweringResult<'db, TypeAliasBounds<StoredEarlyBinder<StoredClauses>>> {
         let db = self.as_dyn();
         crate::lower::type_alias_bounds_with_diagnostics(db, type_alias)
     }
@@ -343,9 +344,13 @@ pub trait HirDatabase: SourceDatabase + 'static {
         let db = self.as_dyn();
         crate::variance::variances_of(db, def)
     }
+}
 
-    // HACK: We need this for MIR intrinsic `type_name()`, and it can't access the display infra because it is inside `hir-ide`.
-    fn type_name<'db>(&'db self, ty: Ty<'db>, module: ModuleId) -> String;
+#[salsa::db]
+impl<T: SourceDatabase> HirDatabase for T {
+    fn as_dyn(&self) -> &dyn HirDatabase {
+        self
+    }
 }
 
 #[test]

@@ -1,6 +1,5 @@
 use rustc_arena::{DroplessArena, TypedArena};
 use rustc_ast::Mutability;
-use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::FxIndexSet;
 use rustc_errors::codes::*;
 use rustc_errors::{Applicability, ErrorGuaranteed, MultiSpan, msg, struct_span_code_err};
@@ -38,7 +37,7 @@ pub(crate) fn check_match(tcx: TyCtxt<'_>, def_id: LocalDefId) -> Result<(), Err
         tcx,
         thir: &*thir,
         typeck_results,
-        typing_env: ty::TypingEnv::post_typeck_through_borrowck_for_mir_build(tcx, def_id),
+        typing_env: ty::TypingEnv::post_typeck_until_borrowck_for_mir_build(tcx, def_id),
         hir_source: tcx.local_def_id_to_hir_id(def_id),
         let_source: LetSource::None,
         pattern_arena: &pattern_arena,
@@ -413,7 +412,7 @@ impl<'p, 'tcx> MatchVisitor<'p, 'tcx> {
             {
                 let mut redundant_subpats = redundant_subpats.clone();
                 // Emit lints in the order in which they occur in the file.
-                redundant_subpats.sort_unstable_by_key(|(pat, _)| pat.data().span.lo_hi());
+                redundant_subpats.sort_unstable_by_key(|(pat, _)| pat.data().span);
                 for (pat, explanation) in redundant_subpats {
                     report_unreachable_pattern(cx, arm.arm_data, pat, &explanation, None)
                 }
@@ -983,7 +982,6 @@ fn report_unreachable_pattern<'p, 'tcx>(
         inaccessible_constant: None,
         pattern_let_binding: None,
         suggest_remove: None,
-        non_exhaustive_attr: None,
     };
     let mut covered_by_many_n_more_count = None;
     match explanation.covered_by.as_slice() {
@@ -1033,16 +1031,6 @@ fn report_unreachable_pattern<'p, 'tcx>(
             lint.covered_by_many = Some(multispan);
         }
     }
-
-    if let Constructor::Wildcard = pat.ctor()
-        && let ty::Adt(adt, _) = pat.ty().peel_refs().kind()
-        && adt.is_enum()
-        && let Some(did) = adt.did().as_local()
-        && let Some(span) = find_attr!(cx.tcx, did, NonExhaustive(span) => span)
-    {
-        lint.non_exhaustive_attr = Some(*span);
-    }
-
     cx.tcx.emit_node_span_lint(
         UNREACHABLE_PATTERNS,
         hir_id,
@@ -1420,7 +1408,7 @@ fn report_non_exhaustive_match<'p, 'tcx>(
             };
             let only_body = &thir[only.body];
             let comma = if matches!(only_body.kind, ExprKind::Block { .. })
-                && only.span.ctxt() == only_body.span.ctxt()
+                && only.span.eq_ctxt(only_body.span)
                 && is_multiline
             {
                 ""
@@ -1435,10 +1423,10 @@ fn report_non_exhaustive_match<'p, 'tcx>(
         [.., prev, last] => {
             let prev = &thir[*prev];
             let last = &thir[*last];
-            if prev.span.ctxt() == last.span.ctxt() {
+            if prev.span.eq_ctxt(last.span) {
                 let last_body = &thir[last.body];
                 let comma = if matches!(last_body.kind, ExprKind::Block { .. })
-                    && last.span.ctxt() == last_body.span.ctxt()
+                    && last.span.eq_ctxt(last_body.span)
                 {
                     ""
                 } else {
@@ -1549,7 +1537,7 @@ fn report_adt_defined_here<'tcx>(
     };
 
     let mut variants = vec![];
-    for span in maybe_point_at_variant(tcx, def, witnesses.iter().take(5)) {
+    for span in maybe_point_at_variant(tcx, *def, witnesses.iter().take(5)) {
         variants.push(Variant { span });
     }
     Some(AdtDefinedHere { adt_def_span, ty, variants })

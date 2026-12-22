@@ -16,12 +16,14 @@ use std::{assert_matches, cmp, iter, mem};
 use either::{Left, Right};
 use rustc_const_eval::check_consts::{ConstCx, qualifs};
 use rustc_data_structures::fx::FxHashSet;
+use rustc_data_structures::thin_vec::ThinVec;
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
 use rustc_index::{IndexSlice, IndexVec};
 use rustc_middle::mir;
 use rustc_middle::mir::visit::{MutVisitor, MutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::*;
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, GenericArgs, List, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::{Span, Spanned, bug, span_bug};
 use tracing::{debug, instrument};
@@ -295,8 +297,7 @@ impl<'tcx> Validator<'_, 'tcx> {
             // Recurse directly.
             ProjectionElem::ConstantIndex { .. }
             | ProjectionElem::Subslice { .. }
-            | ProjectionElem::UnwrapUnsafeBinder(_)
-            | ProjectionElem::Wrap(_) => {}
+            | ProjectionElem::UnwrapUnsafeBinder(_) => {}
 
             // Never recurse.
             ProjectionElem::PhantomDeref
@@ -609,8 +610,8 @@ impl<'tcx> Validator<'_, 'tcx> {
         loop {
             safe_blocks.insert(safe_block);
             // Let's see if we can find another safe block.
-            safe_block = match body.basic_blocks[safe_block].terminator.kind {
-                TerminatorKind::Goto { target, .. } => target,
+            safe_block = match body.basic_blocks[safe_block].terminator().kind {
+                TerminatorKind::Goto { target } => target,
                 TerminatorKind::Call { target: Some(target), .. }
                 | TerminatorKind::Drop { target, .. } => {
                     // This calls a function or the destructor. `target` does not get executed if
@@ -655,7 +656,7 @@ impl<'tcx> Validator<'_, 'tcx> {
         // Functions marked `#[rustc_promotable]` are explicitly allowed to be promoted, so we can
         // accept them at this point.
         let fn_ty = callee.ty(self.body, self.tcx);
-        if let ty::FnDef(def_id, _) = fn_ty.kind() {
+        if let ty::FnDef(def_id, _) = *fn_ty.kind() {
             if self.tcx.is_promotable_const_fn(def_id) {
                 return Ok(());
             }
@@ -676,7 +677,7 @@ impl<'tcx> Validator<'_, 'tcx> {
             return Err(Unpromotable);
         }
         // Make sure the callee is a `const fn`.
-        let is_const_fn = match fn_ty.kind() {
+        let is_const_fn = match *fn_ty.kind() {
             ty::FnDef(def_id, _) => self.tcx.is_const_fn(def_id),
             _ => false,
         };
@@ -753,7 +754,11 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
     fn new_block(&mut self) -> BasicBlock {
         let span = self.promoted.span;
         self.promoted.basic_blocks_mut().push(BasicBlockData::new(
-            Terminator { source_info: SourceInfo::outermost(span), kind: TerminatorKind::Return },
+            Some(Terminator {
+                source_info: SourceInfo::outermost(span),
+                kind: TerminatorKind::Return,
+                attributes: ThinVec::new(),
+            }),
             false,
         ))
     }
@@ -812,10 +817,11 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
                         rhs.clone()
                     } else {
                         let unit = Rvalue::Use(
-                            Operand::zero_sized_constant(
-                                self.tcx.types.unit,
-                                statement.source_info.span,
-                            ),
+                            Operand::Constant(Box::new(ConstOperand {
+                                span: statement.source_info.span,
+                                user_ty: None,
+                                const_: Const::zero_sized(self.tcx.types.unit),
+                            })),
                             WithRetag::Yes,
                         );
                         mem::replace(rhs, unit)
@@ -828,9 +834,9 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
             self.assign(new_temp, rvalue, source_info.span);
         } else {
             let terminator = if self.keep_original {
-                self.source[loc.block].terminator.clone()
+                self.source[loc.block].terminator().clone()
             } else {
-                let terminator = &mut self.source[loc.block].terminator;
+                let terminator = self.source[loc.block].terminator_mut();
                 let target = match &terminator.kind {
                     TerminatorKind::Call { target: Some(target), .. } => *target,
                     kind => {
@@ -839,7 +845,8 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
                 };
                 Terminator {
                     source_info: terminator.source_info,
-                    kind: mem::replace(&mut terminator.kind, TerminatorKind::goto(target)),
+                    kind: mem::replace(&mut terminator.kind, TerminatorKind::Goto { target }),
+                    attributes: ThinVec::new(),
                 }
             };
 
@@ -859,7 +866,7 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
                     let last = self.promoted.basic_blocks.last_index().unwrap();
                     let new_target = self.new_block();
 
-                    self.promoted[last].terminator = Terminator {
+                    *self.promoted[last].terminator_mut() = Terminator {
                         kind: TerminatorKind::Call {
                             func,
                             args,
@@ -1087,12 +1094,12 @@ fn promote_candidates<'tcx>(
             }
             _ => true,
         });
-        let terminator = &mut block.terminator;
+        let terminator = block.terminator_mut();
         if let TerminatorKind::Drop { place, target, .. } = &terminator.kind
             && let Some(index) = place.as_local()
         {
             if promoted(index) {
-                terminator.kind = TerminatorKind::goto(*target);
+                terminator.kind = TerminatorKind::Goto { target: *target };
             }
         }
     }

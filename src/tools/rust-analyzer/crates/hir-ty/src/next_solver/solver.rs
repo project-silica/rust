@@ -97,7 +97,7 @@ impl<'db> SolverDelegate for SolverContext<'db> {
         >,
     > {
         // FIXME(next-solver):
-        Some(Vec::new())
+        None
     }
 
     fn make_deduplicated_region_constraints(

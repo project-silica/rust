@@ -25,7 +25,6 @@ use rustc_index::{Idx, IndexSlice, IndexVec};
 use rustc_macros::{StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisitable};
 use rustc_serialize::{Decodable, Encodable};
 use rustc_span::{DUMMY_SP, Span, Spanned, Symbol, bug};
-use thin_vec::ThinVec;
 use tracing::{debug, trace};
 
 pub use self::query::*;
@@ -33,17 +32,15 @@ use crate::mir::interpret::{AllocRange, Scalar};
 use crate::ty::codec::{TyDecoder, TyEncoder};
 use crate::ty::print::{FmtPrinter, Printer, pretty_print_const, with_no_trimmed_paths};
 use crate::ty::{
-    self, GenericArg, GenericArgs, Instance, InstanceKind, List, ShimKind, Ty, TyCtxt,
+    self, GenericArg, GenericArgsRef, Instance, InstanceKind, List, ShimKind, Ty, TyCtxt,
     TypeVisitableExt, TypingEnv, UserTypeAnnotationIndex,
 };
 
-#[cfg(test)]
-mod tests;
-
-pub mod basic_blocks;
+mod basic_blocks;
 mod consts;
 pub mod coverage;
 mod generic_graph;
+pub mod generic_graphviz;
 pub mod graphviz;
 pub mod interpret;
 pub mod pretty;
@@ -416,34 +413,35 @@ impl<'tcx> Body<'tcx> {
     }
 
     pub fn typing_env(&self, tcx: TyCtxt<'tcx>) -> TypingEnv<'tcx> {
-        if tcx.use_typing_mode_post_typeck_through_borrowck() {
+        if tcx.use_typing_mode_post_typeck_until_borrowck() {
             match self.phase {
-                // `analysis_cleanup_passes` should use `PostBorrowck`, but doing so would
-                // complicate the code, and none of those passes seems to care.
-                MirPhase::Built | MirPhase::Analysis(AnalysisPhase::Initial) => {
-                    let local_def_id = self
-                        .source
-                        .def_id()
-                        .as_local()
-                        .expect("We only build MIR for local bodies");
+                MirPhase::Built if let Some(def_id) = self.source.def_id().as_local() => {
                     TypingEnv::new(
                         tcx.param_env(self.source.def_id()),
-                        ty::TypingMode::borrowck(tcx, local_def_id),
+                        ty::TypingMode::borrowck(tcx, def_id),
                     )
                 }
-                MirPhase::Analysis(AnalysisPhase::PostCleanup) | MirPhase::Runtime(_) => {
-                    TypingEnv::post_analysis_no_rigid_aliases(tcx, self.source.def_id())
+                MirPhase::Analysis(_) if let Some(def_id) = self.source.def_id().as_local() => {
+                    TypingEnv::new(
+                        tcx.param_env(self.source.def_id()),
+                        ty::TypingMode::post_borrowck_analysis(tcx, def_id),
+                    )
                 }
+                MirPhase::Built | MirPhase::Analysis(_) => {
+                    // This branch happens for drop glue and fn ptr shims.
+                    // FIXME: why do we do any of this analysis on drop glue etc?
+                    // This should ideally all be skipped.
+                    TypingEnv::post_analysis(tcx, self.source.def_id())
+                }
+                MirPhase::Runtime(_) => TypingEnv::post_analysis(tcx, self.source.def_id()),
             }
         } else {
             match self.phase {
-                MirPhase::Built | MirPhase::Analysis(AnalysisPhase::Initial) => TypingEnv::new(
+                MirPhase::Built | MirPhase::Analysis(_) => TypingEnv::new(
                     tcx.param_env(self.source.def_id()),
                     ty::TypingMode::non_body_analysis(),
                 ),
-                MirPhase::Analysis(AnalysisPhase::PostCleanup) | MirPhase::Runtime(_) => {
-                    TypingEnv::post_analysis_no_rigid_aliases(tcx, self.source.def_id())
-                }
+                MirPhase::Runtime(_) => TypingEnv::post_analysis(tcx, self.source.def_id()),
             }
         }
     }
@@ -520,7 +518,7 @@ impl<'tcx> Body<'tcx> {
             &stmts[idx].source_info
         } else {
             assert_eq!(idx, stmts.len());
-            &block.terminator.source_info
+            &block.terminator().source_info
         }
     }
 
@@ -549,7 +547,7 @@ impl<'tcx> Body<'tcx> {
             .statements
             .get(statement_index)
             .map(Either::Left)
-            .unwrap_or_else(|| Either::Right(&block_data.terminator))
+            .unwrap_or_else(|| Either::Right(block_data.terminator()))
     }
 
     #[inline]
@@ -631,7 +629,7 @@ impl<'tcx> Body<'tcx> {
             mono_literal.try_eval_bits(tcx, typing_env)
         };
 
-        let TerminatorKind::SwitchInt { discr, targets } = &block.terminator.kind else {
+        let TerminatorKind::SwitchInt { discr, targets } = &block.terminator().kind else {
             return None;
         };
 
@@ -1305,7 +1303,6 @@ rustc_index::newtype_index! {
 }
 
 impl BasicBlock {
-    #[inline]
     pub fn start_location(self) -> Location {
         Location { block: self, statement_index: 0 }
     }
@@ -1321,14 +1318,21 @@ impl BasicBlock {
 #[non_exhaustive]
 pub struct BasicBlockData<'tcx> {
     /// List of statements in this block.
-    pub statements: ThinVec<Statement<'tcx>>,
+    pub statements: Vec<Statement<'tcx>>,
 
     /// All debuginfos happen before the statement.
     /// Put debuginfos here when the last statement is eliminated.
     pub after_last_stmt_debuginfos: StmtDebugInfos<'tcx>,
 
     /// Terminator for this block.
-    pub terminator: Terminator<'tcx>,
+    ///
+    /// N.B., this should generally ONLY be `None` during construction.
+    /// Therefore, you should generally access it via the
+    /// `terminator()` or `terminator_mut()` methods. The only
+    /// exception is that certain passes, such as `simplify_cfg`, swap
+    /// out the terminator temporarily with `None` while they continue
+    /// to recurse over the set of basic blocks.
+    pub terminator: Option<Terminator<'tcx>>,
 
     /// If true, this block lies on an unwind path. This is used
     /// during codegen where distinct kinds of basic blocks may be
@@ -1338,13 +1342,13 @@ pub struct BasicBlockData<'tcx> {
 }
 
 impl<'tcx> BasicBlockData<'tcx> {
-    pub fn new(terminator: Terminator<'tcx>, is_cleanup: bool) -> BasicBlockData<'tcx> {
-        BasicBlockData::new_stmts(ThinVec::new(), terminator, is_cleanup)
+    pub fn new(terminator: Option<Terminator<'tcx>>, is_cleanup: bool) -> BasicBlockData<'tcx> {
+        BasicBlockData::new_stmts(Vec::new(), terminator, is_cleanup)
     }
 
     pub fn new_stmts(
-        statements: ThinVec<Statement<'tcx>>,
-        terminator: Terminator<'tcx>,
+        statements: Vec<Statement<'tcx>>,
+        terminator: Option<Terminator<'tcx>>,
         is_cleanup: bool,
     ) -> BasicBlockData<'tcx> {
         BasicBlockData {
@@ -1355,10 +1359,24 @@ impl<'tcx> BasicBlockData<'tcx> {
         }
     }
 
+    /// Accessor for terminator.
+    ///
+    /// Terminator may not be None after construction of the basic block is complete. This accessor
+    /// provides a convenient way to reach the terminator.
+    #[inline]
+    pub fn terminator(&self) -> &Terminator<'tcx> {
+        self.terminator.as_ref().expect("invalid terminator state")
+    }
+
+    #[inline]
+    pub fn terminator_mut(&mut self) -> &mut Terminator<'tcx> {
+        self.terminator.as_mut().expect("invalid terminator state")
+    }
+
     /// Does the block have no statements and an unreachable terminator?
     #[inline]
     pub fn is_empty_unreachable(&self) -> bool {
-        self.statements.is_empty() && matches!(self.terminator.kind, TerminatorKind::Unreachable)
+        self.statements.is_empty() && matches!(self.terminator().kind, TerminatorKind::Unreachable)
     }
 
     /// Like [`Terminator::successors`] but tries to use information available from the [`Instance`]
@@ -1370,7 +1388,7 @@ impl<'tcx> BasicBlockData<'tcx> {
         if let Some((bits, targets)) = Body::try_const_mono_switchint(tcx, instance, self) {
             targets.successors_for_value(bits)
         } else {
-            self.terminator.successors()
+            self.terminator().successors()
         }
     }
 
@@ -1627,7 +1645,7 @@ impl Location {
 
     #[inline]
     pub fn strictly_dominates(&self, other: Location, dominators: &Dominators<BasicBlock>) -> bool {
-        self != &other && self.dominates(other, dominators)
+        self.block != other.block && dominators.strictly_dominates(self.block, other.block)
     }
 }
 
@@ -1672,12 +1690,12 @@ pub fn find_self_call<'tcx>(
     body: &Body<'tcx>,
     local: Local,
     block: BasicBlock,
-) -> Option<(DefId, GenericArgs<'tcx>)> {
+) -> Option<(DefId, GenericArgsRef<'tcx>)> {
     debug!("find_self_call(local={:?}): terminator={:?}", local, body[block].terminator);
-    if let Terminator { kind: TerminatorKind::Call { func, args, .. }, .. } =
+    if let Some(Terminator { kind: TerminatorKind::Call { func, args, .. }, .. }) =
         &body[block].terminator
         && let Operand::Constant(ConstOperand { const_, .. }) = func
-        && let ty::FnDef(def_id, fn_args) = const_.ty().kind()
+        && let ty::FnDef(def_id, fn_args) = *const_.ty().kind()
         && let Some(item) = tcx.opt_associated_item(def_id)
         && item.is_method()
         && let [Spanned { node: Operand::Move(self_place) | Operand::Copy(self_place), .. }, ..] =
@@ -1714,11 +1732,11 @@ mod size_asserts {
 
     use super::*;
     // tidy-alphabetical-start
-    static_assert_size!(BasicBlockData<'_>, 120);
+    static_assert_size!(BasicBlockData<'_>, 144);
     static_assert_size!(LocalDecl<'_>, 40);
     static_assert_size!(SourceScopeData<'_>, 64);
     static_assert_size!(Statement<'_>, 40);
-    static_assert_size!(Terminator<'_>, 96);
+    static_assert_size!(Terminator<'_>, 104);
     static_assert_size!(VarDebugInfo<'_>, 88);
     // tidy-alphabetical-end
 }

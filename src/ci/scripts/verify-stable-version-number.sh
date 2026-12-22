@@ -10,6 +10,12 @@
 set -euo pipefail
 IFS=$'\n\t'
 
+# Silica's fork is a published release with a port on it, on its one branch.
+if [[ "${GITHUB_REPOSITORY:-}" = "project-silica/rust" ]]; then
+    echo "Silica's fork publishes no Rust release. Skipping the check."
+    exit 0
+fi
+
 if [[ "$(cat src/ci/channel)" != "stable" ]]; then
     echo "This script only works on the stable channel. Skipping the check."
     exit 0

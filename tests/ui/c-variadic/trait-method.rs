@@ -1,4 +1,5 @@
 //@ run-pass
+//@ ignore-backends: gcc
 
 #[repr(transparent)]
 struct Struct(i32);

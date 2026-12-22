@@ -1,4 +1,4 @@
-//@ reference: destructors.scope.lifetime-extension.exprs.extending
+//@ reference: destructors.scope.lifetime-extension.exprs
 
 fn temp() -> String {
     String::from("Hello")

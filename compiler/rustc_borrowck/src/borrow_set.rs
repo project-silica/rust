@@ -52,12 +52,10 @@ impl<'tcx> BorrowSet<'tcx> {
         body: &Body<'tcx>,
         locals_are_invalidated_at_exit: bool,
         move_data: &MoveData<'tcx>,
-        to_region_vid: &dyn Fn(ty::Region<'tcx>) -> RegionVid,
     ) -> Self {
         let mut visitor = GatherBorrows {
             tcx,
             body,
-            to_region_vid,
             borrows: Default::default(),
             location_map: Default::default(),
             activation_map: Default::default(),
@@ -105,7 +103,7 @@ impl<'tcx> BorrowSet<'tcx> {
 
     // Public method to support Creusot.
     pub fn activations_at_location(&self, location: &Location) -> &[BorrowIndex] {
-        self.activation_map.get(location).map_or(&[], |activations| &activations[..])
+        self.activation_map.get(&location).map_or(&[], |activations| &activations[..])
     }
 
     // Public method to support Creusot.
@@ -235,7 +233,6 @@ impl LocalsStateAtExit {
 struct GatherBorrows<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'a Body<'tcx>,
-    to_region_vid: &'a dyn Fn(ty::Region<'tcx>) -> RegionVid,
     borrows: IndexVec<BorrowIndex, BorrowData<'tcx>>,
     location_map: FxHashMap<Location, SmallVec<[BorrowIndex; 1]>>,
     activation_map: FxHashMap<Location, SmallVec<[BorrowIndex; 1]>>,
@@ -299,17 +296,22 @@ impl<'a, 'tcx> GatherBorrows<'a, 'tcx> {
         kind: mir::BorrowKind,
         location: Location,
         target_adt: ty::AdtDef<'tcx>,
-        target_args: ty::GenericArgs<'tcx>,
+        target_args: &'tcx ty::List<ty::GenericArg<'tcx>>,
         target_place: mir::Place<'tcx>,
         source_adt: ty::AdtDef<'tcx>,
-        source_args: ty::GenericArgs<'tcx>,
+        source_args: &'tcx ty::List<ty::GenericArg<'tcx>>,
         source_place: mir::Place<'tcx>,
     ) {
         let mut did_reborrow = false;
         for (source_idx, source_field) in source_adt.all_fields().enumerate() {
             let source_field_ty = source_field.ty(self.tcx, source_args).skip_norm_wip();
             match source_field_ty.kind() {
-                ty::Ref(_, _, source_mutability) if source_mutability.is_mut() => {
+                ty::Ref(source_region, _, source_mutability) if source_mutability.is_mut() => {
+                    if source_region.is_static() {
+                        bug!(
+                            "Cannot implement Reborrow on a type containing a &'static mut T field"
+                        );
+                    }
                     let Some((target_idx, target_field)) = target_adt
                         .all_fields()
                         .enumerate()
@@ -338,7 +340,7 @@ impl<'a, 'tcx> GatherBorrows<'a, 'tcx> {
                     );
                     v.push(BorrowData {
                         kind,
-                        region: (self.to_region_vid)(target_region),
+                        region: target_region.as_var(),
                         reserve_location: location,
                         activation_location: TwoPhaseActivation::NotTwoPhase,
                         borrowed_place: source_field_deref_place,
@@ -381,10 +383,10 @@ impl<'a, 'tcx> GatherBorrows<'a, 'tcx> {
                         v,
                         kind,
                         location,
-                        target_field_adt,
+                        *target_field_adt,
                         target_field_args,
                         target_field_place,
-                        source_field_adt,
+                        *source_field_adt,
                         source_field_args,
                         source_field_place,
                     );
@@ -397,28 +399,20 @@ impl<'a, 'tcx> GatherBorrows<'a, 'tcx> {
             // to avoid capturing the local variable's place.
             let source_phantom_deref_place =
                 source_place.project_deeper(&[PlaceElem::PhantomDeref], self.tcx);
-            // With no field to reborrow we don't know which of the target's lifetimes
-            // the borrow should be tied to, so borrow the whole source under each of them.
-            let mut target_regions: SmallVec<[RegionVid; 1]> = SmallVec::new();
-            for region in target_args.regions() {
-                let region = (self.to_region_vid)(region);
-                if !target_regions.contains(&region) {
-                    target_regions.push(region);
-                }
+            if target_args.regions().count() != 1 {
+                bug!(
+                    "ADT containing no '&mut T' or 'T: Reborrow' fields must only have one lifetime to implement Reborrow"
+                );
             }
-            if target_regions.is_empty() {
-                bug!("Reborrow target type has no lifetime arguments");
-            }
-            for region in target_regions {
-                v.push(BorrowData {
-                    kind,
-                    region,
-                    reserve_location: location,
-                    activation_location: TwoPhaseActivation::NotTwoPhase,
-                    borrowed_place: source_phantom_deref_place,
-                    assigned_place: target_place,
-                });
-            }
+            let target_region = target_args.regions().next().unwrap();
+            v.push(BorrowData {
+                kind,
+                region: target_region.as_var(),
+                reserve_location: location,
+                activation_location: TwoPhaseActivation::NotTwoPhase,
+                borrowed_place: source_phantom_deref_place,
+                assigned_place: target_place,
+            });
         }
     }
 }
@@ -481,8 +475,8 @@ impl<'a, 'tcx> Visitor<'tcx> for GatherBorrows<'a, 'tcx> {
             self.local_map.entry(borrowed_place.local).or_default().insert(idx);
         } else if let &mir::Rvalue::Reborrow(target, mutability, source_place) = rvalue {
             let source_ty = source_place.ty(self.body, self.tcx).ty;
-            let ty::Adt(source_adt, source_args) = source_ty.kind() else { unreachable!() };
-            let ty::Adt(target_adt, target_args) = target.kind() else { unreachable!() };
+            let &ty::Adt(source_adt, source_args) = source_ty.kind() else { unreachable!() };
+            let &ty::Adt(target_adt, target_args) = target.kind() else { unreachable!() };
 
             let kind = if mutability == Mutability::Mut {
                 // Reborrow

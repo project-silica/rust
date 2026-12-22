@@ -23,7 +23,7 @@ use crate::macros::{MacroPosition, rewrite_macro};
 use crate::matches::rewrite_match;
 use crate::overflow::{self, IntoOverflowableItem, OverflowableItem};
 use crate::pairs::{PairParts, rewrite_all_pairs, rewrite_pair};
-use crate::range::{needs_space_after_range, rewrite_range};
+use crate::range::rewrite_range;
 use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult};
 use crate::shape::{Indent, Shape};
 use crate::source_map::{LineRangeUtils, SpanUtils};
@@ -429,10 +429,8 @@ pub(crate) fn format_expr(
         | ast::ExprKind::Type(..)
         | ast::ExprKind::IncludedBytes(..)
         | ast::ExprKind::OffsetOf(..)
-        | ast::ExprKind::RawHandle(..)
         | ast::ExprKind::UnsafeBinderCast(..)
-        | ast::ExprKind::Gca(..)
-        | ast::ExprKind::Rescope(..) => {
+        | ast::ExprKind::GcaMacro(..) => {
             // These don't normally occur in the AST because macros aren't expanded. However,
             // rustfmt tries to parse macro arguments when formatting macros, so it's not totally
             // impossible for rustfmt to come across one of these nodes when formatting a file.
@@ -1373,31 +1371,13 @@ pub(crate) fn rewrite_literal(
         token::LitKind::Str => rewrite_string_lit(context, span, shape),
         token::LitKind::Integer => rewrite_int_lit(context, token_lit, span, shape),
         token::LitKind::Float => rewrite_float_lit(context, token_lit, span, shape),
-        token::LitKind::Bool
-        | token::LitKind::Byte
-        | token::LitKind::ByteStr
-        | token::LitKind::ByteStrRaw(_)
-        | token::LitKind::Char
-        | token::LitKind::CStr
-        | token::LitKind::CStrRaw(_)
-        | token::LitKind::StrRaw(_)
-        | token::LitKind::Err(_) => {
-            // token::LitKind::Bool is true or false
-            // token::LitKind::Byte is b''
-            // token::LitKind::ByteStr is b""
-            // token::LitKind::ByteStrRaw(_) is br"" or br#""#
-            // token::LitKind::Char is ''
-            // token::LitKind::CStr is c""
-            // token::LitKind::CStrRaw(_) is cr"" or cr#""#
-            // token::LitKind::StrRaw(_) is r"" or r#""#
-            wrap_str(
-                context.snippet(span).to_owned(),
-                context.config.max_width(),
-                context.config.tab_spaces(),
-                shape,
-            )
-            .max_width_error(shape.width, span)
-        }
+        _ => wrap_str(
+            context.snippet(span).to_owned(),
+            context.config.max_width(),
+            context.config.tab_spaces(),
+            shape,
+        )
+        .max_width_error(shape.width, span),
     }
 }
 
@@ -1701,13 +1681,9 @@ pub(crate) fn rewrite_paren(
         pre_comment = rewrite_missing_comment(pre_span, shape, context)?;
         post_comment = rewrite_missing_comment(post_span, shape, context)?;
 
-        // Remove nested parens if there are no comments and no attributes.
+        // Remove nested parens if there are no comments.
         if let ast::ExprKind::Paren(ref subsubexpr) = subexpr.kind {
-            if remove_nested_parens
-                && pre_comment.is_empty()
-                && post_comment.is_empty()
-                && subexpr.attrs.is_empty()
-            {
+            if remove_nested_parens && pre_comment.is_empty() && post_comment.is_empty() {
                 span = subexpr.span;
                 subexpr = subsubexpr;
                 continue;
@@ -1904,14 +1880,9 @@ fn rewrite_struct_lit<'a>(
                 rewrite_field(context, field, v_shape.sub_width(1, span)?, 0)
             }
             StructLitField::Base(expr) => {
-                // The `..` representing `StructLitField::Base` is kind of like a range
-                let base = if needs_space_after_range(expr) {
-                    ".. "
-                } else {
-                    ".."
-                };
-                expr.rewrite_result(context, v_shape.offset_left(base.len(), span)?)
-                    .map(|s| format!("{}{}", base, s))
+                // 2 = ..
+                expr.rewrite_result(context, v_shape.offset_left(2, span)?)
+                    .map(|s| format!("..{}", s))
             }
             StructLitField::Rest(_) => Ok("..".to_owned()),
         };

@@ -8,8 +8,7 @@ use crate::environment::Environment;
 use crate::metrics::{load_metrics, record_metrics};
 use crate::timer::TimerSection;
 use crate::training::{
-    BoltProfile, ClippyPGOProfile, CraneliftPGOProfile, LlvmPGOProfile, RustcPGOProfile,
-    RustdocPGOProfile,
+    BoltProfile, ClippyPGOProfile, LlvmPGOProfile, RustcPGOProfile, RustdocPGOProfile,
 };
 use crate::utils::io::normalize_path;
 
@@ -137,11 +136,6 @@ impl Bootstrap {
         self
     }
 
-    pub fn with_cranelift(mut self) -> Self {
-        self.cmd = self.cmd.arg("rustc_codegen_cranelift");
-        self
-    }
-
     pub fn dist(env: &Environment, dist_args: &[String]) -> Self {
         let metrics_path = env.build_root().join("metrics.json");
         let args = dist_args.iter().map(|arg| arg.as_str()).collect::<Vec<_>>();
@@ -247,22 +241,6 @@ impl Bootstrap {
         self
     }
 
-    pub fn cranelift_pgo_instrument(mut self, profile_dir: &Utf8Path) -> Self {
-        self.cmd = self
-            .cmd
-            .arg("--set")
-            .arg(format!(r#"pgo.cranelift.generate="{}""#, normalize_path(profile_dir).as_str()));
-        self
-    }
-
-    pub fn cranelift_pgo_optimize(mut self, profile: &CraneliftPGOProfile) -> Self {
-        self.cmd = self
-            .cmd
-            .arg("--set")
-            .arg(format!(r#"pgo.cranelift.use="{}""#, normalize_path(&profile.0).as_str()));
-        self
-    }
-
     pub fn with_llvm_bolt_ldflags(mut self) -> Self {
         self.cmd = self.cmd.arg("--set").arg("llvm.ldflags=-Wl,-q");
         self
@@ -294,9 +272,8 @@ impl Bootstrap {
 
     pub fn run(self, timer: &mut TimerSection) -> anyhow::Result<()> {
         self.cmd.run()?;
-        if let Ok(metrics) = load_metrics(&self.metrics_path) {
-            record_metrics(&metrics, timer);
-        }
+        let metrics = load_metrics(&self.metrics_path)?;
+        record_metrics(&metrics, timer);
         Ok(())
     }
 }

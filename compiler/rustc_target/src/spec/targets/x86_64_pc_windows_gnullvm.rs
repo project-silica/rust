@@ -1,6 +1,4 @@
-use crate::spec::{
-    Arch, Cc, LinkerFlavor, Lld, StdCrate, StdSupport, Target, TargetMetadata, base,
-};
+use crate::spec::{Arch, Cc, LinkerFlavor, Lld, Target, TargetMetadata, base};
 
 pub(crate) fn target() -> Target {
     let mut base = base::windows_gnullvm::opts();
@@ -19,7 +17,6 @@ pub(crate) fn target() -> Target {
             tier: Some(2),
             host_tools: Some(true),
             std: Some(true),
-            standard_library_support: StdSupport::from_crate(StdCrate::Std),
         },
         pointer_width: 64,
         data_layout:

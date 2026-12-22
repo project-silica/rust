@@ -1,6 +1,6 @@
 #![feature(fn_delegation)]
 
-reuse a as b { //~ ERROR failed to resolve delegation callee
+reuse a as b {
     //~^ ERROR cannot find function `a` in this scope [E0425]
     || {
         use std::ops::Add;

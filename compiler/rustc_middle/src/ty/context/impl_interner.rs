@@ -12,13 +12,12 @@ use rustc_span::{DUMMY_SP, Span, Symbol, bug};
 use rustc_type_ir::lang_items::{SolverAdtLangItem, SolverProjectionLangItem, SolverTraitLangItem};
 use rustc_type_ir::solve::CanonicalInputData;
 use rustc_type_ir::{
-    BoundVar, CollectAndApply, DebruijnIndex, IncludeSizedImplicitBounds, Interner, RegionVid,
-    TypeFoldable, Unnormalized, VisitorResult, WithCachedTypeInfo, search_graph, try_visit,
+    BoundVar, CollectAndApply, DebruijnIndex, Interner, RegionVid, TypeFoldable, Unnormalized,
+    VisitorResult, WithCachedTypeInfo, search_graph, try_visit,
 };
 
 use crate::dep_graph::{DepKind, DepNodeIndex};
 use crate::infer::canonical::CanonicalVarKinds;
-use crate::mir::interpret::Scalar;
 use crate::traits::cache::WithDepNode;
 use crate::traits::solve::{
     self, CanonicalInput, ExternalConstraints, ExternalConstraintsData, QueryResult, inspect,
@@ -61,16 +60,12 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
     type InherentAssocTermId = DefId;
     type Span = Span;
 
-    type GenericArgs = ty::GenericArgs<'tcx>;
+    type GenericArgs = ty::GenericArgsRef<'tcx>;
 
-    type GenericArgsSlice<'a>
-        = &'a [ty::GenericArg<'tcx>]
-    where
-        Self: 'a;
+    type GenericArgsSlice = &'tcx [ty::GenericArg<'tcx>];
     type GenericArg = ty::GenericArg<'tcx>;
     type Term = ty::Term<'tcx>;
     type BoundVarKinds = &'tcx List<ty::BoundVariableKind<'tcx>>;
-    type TypingEnv = ty::TypingEnv<'tcx>;
 
     type PredefinedOpaques = solve::PredefinedOpaques<'tcx>;
 
@@ -121,7 +116,6 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
     type ExprConst = ty::Expr<'tcx>;
     type ValTree = ty::ValTree<'tcx>;
     type ScalarInt = ty::ScalarInt;
-    type Scalar = Scalar;
     type InternedRegionKind = Interned<'tcx, ty::RegionKind<'tcx>>;
     type InternedConstKind = Interned<'tcx, WithCachedTypeInfo<ty::ConstKind<'tcx>>>;
     type EarlyParamRegion = ty::EarlyParamRegion;
@@ -161,26 +155,6 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
     fn assert_evaluation_is_concurrent(&self) {
         // Turns out, the assumption for this function isn't perfect.
         // See trait-system-refactor-initiative#234.
-    }
-
-    fn erase_and_anonymize_regions<T: TypeFoldable<Self>>(self, value: T) -> T {
-        self.erase_and_anonymize_regions(value)
-    }
-
-    fn const_eval_resolve_for_typeck(
-        self,
-        typing_env: Self::TypingEnv,
-        ct: ty::AliasConst<'tcx>,
-        span: Self::Span,
-    ) -> ty::ConstEvalResult<Self> {
-        use crate::mir::interpret::ErrorHandled;
-
-        match self.const_eval_resolve_for_typeck(typing_env, ct, span) {
-            Ok(Ok(vt)) => Ok(vt),
-            Ok(Err(ty)) => Err(ty::ConstEvalErr::NonValtreeable(ty)),
-            Err(ErrorHandled::Reported(e, _)) => Err(ty::ConstEvalErr::Reported(e.into())),
-            Err(ErrorHandled::TooGeneric(_)) => Err(ty::ConstEvalErr::TooGeneric),
-        }
     }
 
     fn expand_abstract_consts<T: TypeFoldable<TyCtxt<'tcx>>>(self, t: T) -> T {
@@ -233,7 +207,6 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
             ty::AliasConstKind::Anon { .. } => None,
         }
     }
-
     fn anon_const_kind(self, def_id: DefId) -> ty::AnonConstKind {
         self.anon_const_kind(def_id)
     }
@@ -247,26 +220,26 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
         self.adt_def(adt_def_id)
     }
 
-    fn trait_ref_and_own_args_for_alias<'a>(
+    fn trait_ref_and_own_args_for_alias(
         self,
         def_id: DefId,
-        args: &'a ty::GenericArgs<'tcx>,
-    ) -> (ty::TraitRef<'tcx>, &'a [ty::GenericArg<'tcx>]) {
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> (ty::TraitRef<'tcx>, &'tcx [ty::GenericArg<'tcx>]) {
         debug_assert_matches!(self.def_kind(def_id), DefKind::AssocTy | DefKind::AssocConst);
         let trait_def_id = self.parent(def_id);
         debug_assert_matches!(self.def_kind(trait_def_id), DefKind::Trait);
-        let trait_ref = ty::TraitRef::from_assoc(self, trait_def_id, *args);
-        (trait_ref, &args.as_slice()[trait_ref.args.len()..])
+        let trait_ref = ty::TraitRef::from_assoc(self, trait_def_id, args);
+        (trait_ref, &args[trait_ref.args.len()..])
     }
 
-    fn mk_args(self, args: &[Self::GenericArg]) -> ty::GenericArgs<'tcx> {
+    fn mk_args(self, args: &[Self::GenericArg]) -> ty::GenericArgsRef<'tcx> {
         self.mk_args(args)
     }
 
     fn mk_args_from_iter<I, T>(self, args: I) -> T::Output
     where
         I: Iterator<Item = T>,
-        T: CollectAndApply<Self::GenericArg, ty::GenericArgs<'tcx>>,
+        T: CollectAndApply<Self::GenericArg, ty::GenericArgsRef<'tcx>>,
     {
         self.mk_args_from_iter(args)
     }
@@ -274,19 +247,19 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
     fn check_alias_term_args_compatible(
         self,
         kind: ty::AliasTermKind<'tcx>,
-        args: ty::GenericArgs<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
     ) -> bool {
         self.check_alias_term_args_compatible(kind, args)
     }
 
-    fn debug_assert_args_compatible(self, def_id: DefId, args: ty::GenericArgs<'tcx>) {
+    fn debug_assert_args_compatible(self, def_id: DefId, args: ty::GenericArgsRef<'tcx>) {
         self.debug_assert_args_compatible(def_id, args);
     }
 
     fn debug_assert_alias_term_args_compatible(
         self,
         kind: ty::AliasTermKind<'tcx>,
-        args: ty::GenericArgs<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
     ) {
         self.debug_assert_alias_term_args_compatible(kind, args);
     }
@@ -305,9 +278,7 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
             self.debug_assert_args_compatible(
                 def_id,
                 self.mk_args_from_iter(
-                    [self.types.trait_object_dummy_self.into()]
-                        .into_iter()
-                        .chain(args.as_slice().iter().copied()),
+                    [self.types.trait_object_dummy_self.into()].into_iter().chain(args.iter()),
                 ),
             );
         }
@@ -523,16 +494,12 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
         self.is_lang_item(def_id, solver_trait_lang_item_to_lang_item(lang_item))
     }
 
-    fn is_default_trait(self, def_id: DefId) -> bool {
-        self.is_default_trait(def_id)
+    fn is_adt_lang_item(self, def_id: DefId, lang_item: SolverAdtLangItem) -> bool {
+        self.is_lang_item(def_id, solver_adt_lang_item_to_lang_item(lang_item))
     }
 
-    fn is_implicit_trait(
-        self,
-        def_id: Self::TraitId,
-        including_sized: IncludeSizedImplicitBounds,
-    ) -> bool {
-        self.is_implicit_trait(def_id, including_sized)
+    fn is_default_trait(self, def_id: DefId) -> bool {
+        self.is_default_trait(def_id)
     }
 
     fn is_sizedness_trait(self, def_id: DefId) -> bool {
@@ -558,9 +525,9 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
             .map(|assoc_item| assoc_item.def_id)
     }
 
-    // This signature is a bit different from `TyCtxt::for_each_impl_reject_via_simplified_self_ty`.
+    // This signature is a bit different from `TyCtxt::for_each_relevant_impl`.
     // While rustc only needs self_ty, rust-analyzer's impl needs to use all the args.
-    fn for_each_impl_reject_via_simplified_self_ty<R: VisitorResult>(
+    fn for_each_relevant_impl<R: VisitorResult>(
         self,
         trait_ref: ty::TraitRef<'tcx>,
         f: impl FnMut(DefId) -> R,
@@ -570,27 +537,8 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
             !matches!(self_ty.kind(), ty::Infer(ty::TyVar(_)) | ty::Param(_) | ty::Bound(_, _)),
             "we should not have them as self ty in the next solver"
         );
-        TyCtxt::for_each_impl_reject_via_simplified_self_ty(self, trait_ref.def_id, self_ty, f)
+        TyCtxt::for_each_relevant_impl(self, trait_ref.def_id, self_ty, f)
     }
-
-    fn for_each_impl_reject_via_simplified_and_ground_self_ty<R: VisitorResult>(
-        self,
-        trait_ref: ty::TraitRef<'tcx>,
-        f: impl FnMut(DefId) -> R,
-    ) -> R {
-        let self_ty = trait_ref.args.type_at(0);
-        debug_assert!(
-            !matches!(self_ty.kind(), ty::Infer(ty::TyVar(_)) | ty::Param(_) | ty::Bound(_, _)),
-            "we should not have them as self ty in the next solver"
-        );
-        TyCtxt::for_each_impl_reject_via_simplified_and_ground_self_ty(
-            self,
-            trait_ref.def_id,
-            self_ty,
-            f,
-        )
-    }
-
     fn for_each_blanket_impl<R: VisitorResult>(
         self,
         trait_def_id: DefId,
@@ -654,6 +602,10 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
 
     fn trait_is_unsafe(self, trait_def_id: Self::DefId) -> bool {
         self.trait_def(trait_def_id).safety.is_unsafe()
+    }
+
+    fn is_impl_trait_in_trait(self, def_id: DefId) -> bool {
+        self.is_impl_trait_in_trait(def_id)
     }
 
     fn delay_bug(self, msg: impl ToString) -> ErrorGuaranteed {
@@ -731,6 +683,18 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
         })
     }
 
+    fn get_anon_re_bounds_lifetime(self, idx: usize, var_idx: usize) -> Option<Region<'tcx>> {
+        if let Some(inner) = self.lifetimes.anon_re_bounds.get(idx) {
+            inner.get(var_idx).copied()
+        } else {
+            None
+        }
+    }
+
+    fn get_anon_re_canonical_bounds_lifetime(self, idx: usize) -> Option<Region<'tcx>> {
+        self.lifetimes.anon_re_canonical_bounds.get(idx).copied()
+    }
+
     fn get_re_static_lifetime(self) -> Region<'tcx> {
         self.lifetimes.re_static
     }
@@ -755,7 +719,7 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
     ) -> Region<'tcx> {
         // Use a pre-interned one when possible.
         if let ty::BoundRegion { var, kind: ty::BoundRegionKind::Anon } = bound_region
-            && let Some(inner) = self.lifetimes.re_bound_bound_anons.get(debruijn.as_usize())
+            && let Some(inner) = self.lifetimes.anon_re_bounds.get(debruijn.as_usize())
             && let Some(re) = inner.get(var.as_usize()).copied()
         {
             re
@@ -766,7 +730,7 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
 
     fn intern_canonical_bound(self, var: BoundVar) -> Region<'tcx> {
         // Use a pre-interned one when possible.
-        if let Some(re) = self.lifetimes.re_bound_canonical_anons.get(var.as_usize()).copied() {
+        if let Some(re) = self.lifetimes.anon_re_canonical_bounds.get(var.as_usize()).copied() {
             re
         } else {
             self.intern_region(ty::ReBound(
@@ -774,14 +738,6 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
                 BoundRegion { var, kind: ty::BoundRegionKind::Anon },
             ))
         }
-    }
-
-    fn intern_valtree(self, valtree_kind: ty::ValTreeKind<TyCtxt<'tcx>>) -> ty::ValTree<'tcx> {
-        self.intern_valtree(valtree_kind)
-    }
-
-    fn const_zst(self) -> ty::ValTree<'tcx> {
-        self.consts.valtree_zst
     }
 }
 
@@ -826,7 +782,6 @@ bidirectional_lang_item_map! {
     CoroutineYield,
     FieldBase,
     FieldType,
-    FnStaticFnPtr,
     FutureOutput,
     Metadata,
 // tidy-alphabetical-end
@@ -856,29 +811,21 @@ bidirectional_lang_item_map! {
     Clone,
     Copy,
     Coroutine,
-    Debug,
     Destruct,
     DiscriminantKind,
     Drop,
-    Eq,
     Field,
     Fn,
-    FnAddrTrait,
     FnMut,
     FnOnce,
     FnPtrTrait,
-    FnStaticTrait,
-    Freeze,
     FusedIterator,
     Future,
     Iterator,
     MetaSized,
-    Move,
     PointeeSized,
     PointeeTrait,
-    Send,
     Sized,
-    Sync,
     TransmuteTrait,
     TrivialClone,
     TryAsDyn,

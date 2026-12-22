@@ -114,8 +114,8 @@ pub fn walk_types<'tcx, V: SpannedTypeVisitor<'tcx>>(
                     .trait_ref
                     .path
                     .span;
-                let args = tcx.impl_trait_ref(item).instantiate_identity().skip_norm_wip().args;
-                let args = &args.as_slice()[1..];
+                let args =
+                    &tcx.impl_trait_ref(item).instantiate_identity().skip_norm_wip().args[1..];
                 try_visit!(visitor.visit(span, args));
             }
             let span = match tcx.hir_node_by_def_id(item).ty() {

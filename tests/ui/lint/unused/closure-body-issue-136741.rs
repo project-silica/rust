@@ -22,8 +22,7 @@ pub fn main() {
     });
 
     // multiple lines of code will lint with parentheses
-    //~v ERROR unnecessary parentheses around closure body
-    let _ = (0..).find(|n| (
+    let _ = (0..).find(|n| ( //~ ERROR unnecessary parentheses around closure body
         n % 2 == 0
     ));
 

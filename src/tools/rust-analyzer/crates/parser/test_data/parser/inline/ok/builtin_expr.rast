@@ -14,7 +14,9 @@ SOURCE_FILE
         WHITESPACE "\n    "
         EXPR_STMT
           ASM_EXPR
-            ASM_KW "k#asm"
+            BUILTIN_KW "builtin"
+            POUND "#"
+            ASM_KW "asm"
             L_PAREN "("
             LITERAL
               STRING "\"\""
@@ -23,7 +25,9 @@ SOURCE_FILE
         WHITESPACE "\n    "
         EXPR_STMT
           FORMAT_ARGS_EXPR
-            FORMAT_ARGS_KW "k#format_args"
+            BUILTIN_KW "builtin"
+            POUND "#"
+            FORMAT_ARGS_KW "format_args"
             L_PAREN "("
             LITERAL
               STRING "\"\""
@@ -75,7 +79,9 @@ SOURCE_FILE
         WHITESPACE "\n    "
         EXPR_STMT
           OFFSET_OF_EXPR
-            OFFSET_OF_KW "k#offset_of"
+            BUILTIN_KW "builtin"
+            POUND "#"
+            OFFSET_OF_KW "offset_of"
             L_PAREN "("
             PATH_TYPE
               PATH
@@ -92,27 +98,6 @@ SOURCE_FILE
             DOT "."
             NAME_REF
               INT_NUMBER "0"
-            R_PAREN ")"
-          SEMICOLON ";"
-        WHITESPACE "\n    "
-        EXPR_STMT
-          CFG_PRED_EXPR
-            CFG_KW "k#cfg"
-            L_PAREN "("
-            CFG_COMPOSITE
-              IDENT "any"
-              L_PAREN "("
-              CFG_ATOM
-                TRUE_KW "true"
-              COMMA ","
-              WHITESPACE " "
-              CFG_ATOM
-                IDENT "x"
-                WHITESPACE " "
-                EQ "="
-                WHITESPACE " "
-                STRING "\"y\""
-              R_PAREN ")"
             R_PAREN ")"
           SEMICOLON ";"
         WHITESPACE "\n"

@@ -65,7 +65,6 @@ use std::time::Duration;
 use cfg::CfgOptions;
 use fetch_crates::CrateInfo;
 use hir::{ChangeWithProcMacros, EditionedFileId, crate_def_map, sym};
-use ide_db::base_db::TargetKind;
 use ide_db::{
     FxHashMap, FxIndexSet,
     base_db::{
@@ -99,9 +98,9 @@ pub use crate::{
     },
     inlay_hints::{
         AdjustmentHints, AdjustmentHintsMode, ClosureReturnTypeHints, DiscriminantHints,
-        GenericParameterHints, ImplicitDropHints, InlayFieldsToResolve, InlayHint, InlayHintLabel,
-        InlayHintLabelPart, InlayHintPosition, InlayHintsConfig, InlayKind, InlayTooltip,
-        LazyProperty, LifetimeElisionHints, TypeHintsPlacement,
+        GenericParameterHints, InlayFieldsToResolve, InlayHint, InlayHintLabel, InlayHintLabelPart,
+        InlayHintPosition, InlayHintsConfig, InlayKind, InlayTooltip, LazyProperty,
+        LifetimeElisionHints, TypeHintsPlacement,
     },
     join_lines::JoinLinesConfig,
     markup::Markup,
@@ -281,7 +280,7 @@ impl Analysis {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             crate_attrs,
-            TargetKind::Lib { is_proc_macro: false },
+            false,
             proc_macro_cwd,
             Arc::new(CrateWorkspaceData {
                 target: Err("fixture has no layout".into()),
@@ -695,7 +694,7 @@ impl Analysis {
 
     /// Returns whether the given crate is a proc macro.
     pub fn is_proc_macro_crate(&self, crate_id: Crate) -> Cancellable<bool> {
-        self.with_db(|db| crate_id.data(db).target_kind.is_proc_macro())
+        self.with_db(|db| crate_id.data(db).is_proc_macro)
     }
 
     /// Returns true if this crate has `no_std` or `no_core` specified.

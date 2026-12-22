@@ -10,4 +10,5 @@ extern crate lto_duplicate_symbols2;
 
 fn main() {}
 
-//~? ERROR Linking globals named 'foo': symbol multiply defined
+//~? WARN Linking globals named 'foo': symbol multiply defined
+//~? ERROR failed to load bitcode of module "lto-duplicate-symbols2.lto_duplicate_symbols2

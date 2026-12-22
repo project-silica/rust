@@ -163,7 +163,7 @@ pub(crate) fn layout_of<'tcx>(
                     let TaggedQueryKey::layout_of(frame_key) = frame.tagged_key else {
                         continue;
                     };
-                    let ty::Coroutine(frame_def_id, _) = frame_key.value.kind() else {
+                    let &ty::Coroutine(frame_def_id, _) = frame_key.value.kind() else {
                         continue;
                     };
                     let Some(frame_coroutine_kind) = tcx.coroutine_kind(frame_def_id) else {
@@ -223,7 +223,7 @@ fn recursive_type_error(
     let start_index = item_and_field_ids
         .iter()
         .enumerate()
-        .min_by_key(|&(_, &(id, _))| tcx.def_span(id).lo_hi())
+        .min_by_key(|&(_, &(id, _))| tcx.def_span(id))
         .unwrap()
         .0;
     item_and_field_ids.rotate_left(start_index);

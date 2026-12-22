@@ -1,5 +1,5 @@
 // This demonstrates a proposed alternate or additional option of having yield in postfix position.
-//@ rustfmt-edition: 2024
+//@ edition: 2024
 
 #![feature(gen_blocks, coroutines, coroutine_trait, yield_expr)]
 

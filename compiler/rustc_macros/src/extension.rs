@@ -4,7 +4,7 @@ use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
-    Attribute, Generics, ImplItem, Pat, PatIdent, Path, ReceiverKind, Signature, Token, TraitItem,
+    Attribute, Generics, ImplItem, Pat, PatIdent, Path, Signature, Token, TraitItem,
     TraitItemConst, TraitItemFn, TraitItemMacro, TraitItemType, Type, Visibility, WhereClause,
     braced, parse_macro_input,
 };
@@ -20,14 +20,12 @@ pub(crate) fn extension(
         .map(|item| match item {
             ImplItem::Fn(f) => TraitItem::Fn(TraitItemFn {
                 attrs: scrub_attrs(&f.attrs),
-                modifiers: Default::default(),
                 sig: scrub_header(f.sig.clone()),
                 default: None,
                 semi_token: Some(Token![;](f.block.span())),
             }),
             ImplItem::Const(ct) => TraitItem::Const(TraitItemConst {
                 attrs: scrub_attrs(&ct.attrs),
-                modifiers: Default::default(),
                 const_token: ct.const_token,
                 ident: ct.ident.clone(),
                 generics: ct.generics.clone(),
@@ -38,7 +36,6 @@ pub(crate) fn extension(
             }),
             ImplItem::Type(ty) => TraitItem::Type(TraitItemType {
                 attrs: scrub_attrs(&ty.attrs),
-                modifiers: Default::default(),
                 type_token: ty.type_token,
                 ident: ty.ident.clone(),
                 generics: ty.generics.clone(),
@@ -88,7 +85,7 @@ fn scrub_header(mut sig: Signature) -> Signature {
         match input {
             syn::FnArg::Receiver(rcvr) => {
                 // `mut self` -> `self`
-                if !matches!(rcvr.kind, ReceiverKind::Reference(..)) {
+                if rcvr.reference.is_none() {
                     rcvr.mutability.take();
                 }
             }
@@ -101,13 +98,16 @@ fn scrub_header(mut sig: Signature) -> Signature {
                 }
                 _ => {
                     // `pat` -> `__arg0`
-                    arg.pat = Box::new(Pat::Ident(PatIdent {
-                        attrs: vec![],
-                        by_ref: None,
-                        mutability: None,
-                        ident: Ident::new(&format!("__arg{idx}"), arg.pat.span()),
-                        subpat: None,
-                    }))
+                    arg.pat = Box::new(
+                        PatIdent {
+                            attrs: vec![],
+                            by_ref: None,
+                            mutability: None,
+                            ident: Ident::new(&format!("__arg{idx}"), arg.pat.span()),
+                            subpat: None,
+                        }
+                        .into(),
+                    )
                 }
             },
         }

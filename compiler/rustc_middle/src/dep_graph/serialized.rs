@@ -41,21 +41,16 @@
 
 use std::cell::RefCell;
 use std::cmp::max;
-use std::hash::{BuildHasher, BuildHasherDefault};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::{iter, mem};
 
-#[cfg(test)]
-mod tests;
-
 use rustc_data_structures::fingerprint::{Fingerprint, PackedFingerprint};
 use rustc_data_structures::fx::FxHashMap;
-use rustc_data_structures::hash_table::{Entry, HashTable};
 use rustc_data_structures::outline;
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_data_structures::sync::{AtomicU64, Lock, WorkerLocal, broadcast};
-use rustc_data_structures::unhash::Unhasher;
+use rustc_data_structures::unhash::UnhashMap;
 use rustc_index::{IndexSlice, IndexVec};
 use rustc_serialize::opaque::mem_encoder::MemEncoder;
 use rustc_serialize::opaque::{FileEncodeResult, FileEncoder, IntEncodedWithFixedSize, MemDecoder};
@@ -170,14 +165,8 @@ struct LazyKindIndex {
     /// Number of nodes of this kind.
     len: u32,
     /// `key_fingerprint -> node index`, built from this kind's range on first
-    /// lookup. Keys are read from the immutable node array rather than duplicated
-    /// in each table entry. Kinds never looked up never build a map.
-    map: OnceLock<HashTable<SerializedDepNodeIndex>>,
-}
-
-#[inline]
-fn fingerprint_hash(fingerprint: PackedFingerprint) -> u64 {
-    BuildHasherDefault::<Unhasher>::default().hash_one(fingerprint)
+    /// lookup. Empty kinds (and kinds never looked up) never build a map.
+    map: OnceLock<UnhashMap<PackedFingerprint, SerializedDepNodeIndex>>,
 }
 
 impl LazyKindIndex {
@@ -188,23 +177,19 @@ impl LazyKindIndex {
         nodes: &IndexSlice<SerializedDepNodeIndex, DepNode>,
         nodes_by_kind: &[Option<SerializedDepNodeIndex>],
         profiler: &Option<SelfProfilerRef>,
-    ) -> &HashTable<SerializedDepNodeIndex> {
+    ) -> &UnhashMap<PackedFingerprint, SerializedDepNodeIndex> {
         self.map.get_or_init(|| {
             let _prof_timer = profiler
                 .as_ref()
                 .map(|p| p.generic_activity("incr_comp_load_dep_graph_reverse_index"));
             let range = (self.start as usize)..(self.start as usize + self.len as usize);
-            let mut map = HashTable::<SerializedDepNodeIndex>::with_capacity(self.len as usize);
+            let mut map =
+                UnhashMap::with_capacity_and_hasher(self.len as usize, Default::default());
             for &idx in &nodes_by_kind[range] {
                 let idx = idx.expect("counting sort fills every slot of a kind's range");
                 let node = nodes[idx];
                 debug_assert_eq!(node.kind, kind);
-                let entry = map.entry(
-                    fingerprint_hash(node.key_fingerprint),
-                    |&index| nodes[index].key_fingerprint == node.key_fingerprint,
-                    |&index| fingerprint_hash(nodes[index].key_fingerprint),
-                );
-                if matches!(&entry, Entry::Occupied(_))
+                if map.insert(node.key_fingerprint, idx).is_some()
                     // Side effect nodes can legitimately share a fingerprint.
                     && node.kind != DepKind::SideEffect
                 {
@@ -216,7 +201,6 @@ impl LazyKindIndex {
                          DepNode: {node:?}"
                     )
                 }
-                entry.insert(idx);
             }
             map
         })
@@ -260,10 +244,7 @@ impl SerializedDepGraph {
             &self.reverse_index.nodes_by_kind,
             &self.profiler,
         );
-        map.find(fingerprint_hash(dep_node.key_fingerprint), |&index| {
-            self.nodes[index].key_fingerprint == dep_node.key_fingerprint
-        })
-        .copied()
+        map.get(&dep_node.key_fingerprint).copied()
     }
 
     #[inline]
@@ -650,13 +631,17 @@ struct LocalEncoderResult {
 struct EncoderState {
     next_node_index: AtomicU64,
     previous: Arc<SerializedDepGraph>,
-    file: Lock<Option<FileEncoder>>,
+    file: Lock<Option<FileEncoder<'static>>>,
     local: WorkerLocal<RefCell<LocalEncoderState>>,
     stats: Option<Lock<FxHashMap<DepKind, Stat>>>,
 }
 
 impl EncoderState {
-    fn new(encoder: FileEncoder, record_stats: bool, previous: Arc<SerializedDepGraph>) -> Self {
+    fn new(
+        encoder: FileEncoder<'static>,
+        record_stats: bool,
+        previous: Arc<SerializedDepGraph>,
+    ) -> Self {
         Self {
             previous,
             next_node_index: AtomicU64::new(0),
@@ -917,7 +902,7 @@ pub(crate) struct GraphEncoder {
 impl GraphEncoder {
     pub(crate) fn new(
         sess: &Session,
-        encoder: FileEncoder,
+        encoder: FileEncoder<'static>,
         prev_index_space_len: usize,
         previous: Arc<SerializedDepGraph>,
     ) -> Self {

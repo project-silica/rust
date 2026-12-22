@@ -1,7 +1,7 @@
 use std::mem;
 
-use rustc_attr_ir::StabilityLevel;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet};
+use rustc_hir::StabilityLevel;
 use rustc_hir::def_id::{CrateNum, DefId, DefIdMap, DefIdSet};
 use rustc_metadata::creader::CStore;
 use rustc_middle::ty::{self, TyCtxt};
@@ -9,7 +9,7 @@ use rustc_span::Symbol;
 use tracing::debug;
 
 use crate::clean::types::ExternalLocation;
-use crate::clean::{self, ExternalCrate, ItemId, ItemKind, PrimitiveType};
+use crate::clean::{self, ExternalCrate, ItemId, PrimitiveType};
 use crate::config::RenderOptions;
 use crate::core::DocContext;
 use crate::fold::DocFolder;
@@ -18,7 +18,6 @@ use crate::formats::item_type::ItemType;
 use crate::html::render::{IndexItem, IndexItemInfo};
 use crate::visit_lib::RustdocEffectiveVisibilities;
 
-#[derive(Debug)]
 pub(crate) struct PathInfo {
     /// Parts of the fully qualified path. So in `foo::bar::bib`, it will
     /// be `["foo", "bar", "bib"]`.
@@ -312,7 +311,7 @@ impl DocFolder for CacheBuilder<'_, '_> {
         // If this is a stripped module,
         // we don't want it or its children in the search index.
         let orig_stripped_mod = match item.kind {
-            ItemKind::Stripped(ItemKind::Module(..)) => {
+            clean::StrippedItem(clean::ModuleItem(..)) => {
                 mem::replace(&mut self.cache.stripped_mod, true)
             }
             _ => self.cache.stripped_mod,
@@ -327,7 +326,7 @@ impl DocFolder for CacheBuilder<'_, '_> {
 
         // If the impl is from a masked crate or references something from a
         // masked crate then remove it completely.
-        if let ItemKind::Impl(ref i) = item.kind
+        if let clean::ImplItem(ref i) = item.kind
             && (self.cache.masked_crates.contains(&item.item_id.krate())
                 || i.trait_
                     .as_ref()
@@ -341,9 +340,9 @@ impl DocFolder for CacheBuilder<'_, '_> {
 
         // Propagate a trait method's documentation to all implementors of the
         // trait.
-        if let ItemKind::Trait(ref t) = item.kind {
+        if let clean::TraitItem(ref t) = item.kind {
             self.cache.traits.entry(item.item_id.expect_def_id()).or_insert_with(|| (**t).clone());
-        } else if let ItemKind::Impl(ref i) = item.kind
+        } else if let clean::ImplItem(ref i) = item.kind
             && let Some(trait_) = &i.trait_
             && !i.kind.is_blanket()
         {
@@ -358,7 +357,7 @@ impl DocFolder for CacheBuilder<'_, '_> {
         // Index this method for searching later on.
         let search_name = if !item.is_stripped() {
             item.name.or_else(|| {
-                if let ItemKind::Import(ref i) = item.kind
+                if let clean::ImportItem(ref i) = item.kind
                     && let clean::ImportKind::Simple(s) = i.kind
                 {
                     Some(s)
@@ -383,23 +382,23 @@ impl DocFolder for CacheBuilder<'_, '_> {
         };
 
         match item.kind {
-            ItemKind::Struct(..)
-            | ItemKind::Enum(..)
-            | ItemKind::TypeAlias(..)
-            | ItemKind::Trait(..)
-            | ItemKind::TraitAlias(..)
-            | ItemKind::Function(..)
-            | ItemKind::Module(..)
-            | ItemKind::ForeignFunction(..)
-            | ItemKind::ForeignStatic(..)
-            | ItemKind::Constant(..)
-            | ItemKind::Static(..)
-            | ItemKind::Union(..)
-            | ItemKind::ForeignType
-            | ItemKind::DeclMacro(..)
-            | ItemKind::ProcMacro(..)
-            | ItemKind::Variant(..)
-            | ItemKind::PrimitiveType(..) => {
+            clean::StructItem(..)
+            | clean::EnumItem(..)
+            | clean::TypeAliasItem(..)
+            | clean::TraitItem(..)
+            | clean::TraitAliasItem(..)
+            | clean::FunctionItem(..)
+            | clean::ModuleItem(..)
+            | clean::ForeignFunctionItem(..)
+            | clean::ForeignStaticItem(..)
+            | clean::ConstantItem(..)
+            | clean::StaticItem(..)
+            | clean::UnionItem(..)
+            | clean::ForeignTypeItem
+            | clean::MacroItem(..)
+            | clean::ProcMacroItem(..)
+            | clean::VariantItem(..)
+            | clean::PrimitiveItem(..) => {
                 use rustc_data_structures::fx::IndexEntry as Entry;
 
                 let skip_because_unstable = matches!(
@@ -443,35 +442,39 @@ impl DocFolder for CacheBuilder<'_, '_> {
                 }
             }
 
-            ItemKind::ExternCrate { .. }
-            | ItemKind::Import(..)
-            | ItemKind::Impl(..)
-            | ItemKind::AssocFunction(..)
-            | ItemKind::StructField(..)
-            | ItemKind::AssocConstant(..)
-            | ItemKind::AssocType(..)
-            | ItemKind::Stripped(..)
-            | ItemKind::Keyword
-            | ItemKind::Attribute => {
+            clean::ExternCrateItem { .. }
+            | clean::ImportItem(..)
+            | clean::ImplItem(..)
+            | clean::RequiredMethodItem(..)
+            | clean::MethodItem(..)
+            | clean::StructFieldItem(..)
+            | clean::RequiredAssocConstItem(..)
+            | clean::ProvidedAssocConstItem(..)
+            | clean::ImplAssocConstItem(..)
+            | clean::RequiredAssocTypeItem(..)
+            | clean::AssocTypeItem(..)
+            | clean::StrippedItem(..)
+            | clean::KeywordItem
+            | clean::AttributeItem => {
                 // FIXME: Do these need handling?
                 // The person writing this comment doesn't know.
                 // So would rather leave them to an expert,
                 // as at least the list is better than `_ => {}`.
             }
 
-            ItemKind::PlaceholderImpl => return None,
+            clean::PlaceholderImplItem => return None,
         }
 
         // Maintain the parent stack.
         let (item, parent_pushed) = match item.kind {
-            ItemKind::Trait(..)
-            | ItemKind::Enum(..)
-            | ItemKind::ForeignType
-            | ItemKind::Struct(..)
-            | ItemKind::Union(..)
-            | ItemKind::Variant(..)
-            | ItemKind::TypeAlias(..)
-            | ItemKind::Impl(..) => {
+            clean::TraitItem(..)
+            | clean::EnumItem(..)
+            | clean::ForeignTypeItem
+            | clean::StructItem(..)
+            | clean::UnionItem(..)
+            | clean::VariantItem(..)
+            | clean::TypeAliasItem(..)
+            | clean::ImplItem(..) => {
                 self.cache.parent_stack.push(ParentStackItem::new(&item));
                 (self.fold_item_recur(item), true)
             }
@@ -481,7 +484,7 @@ impl DocFolder for CacheBuilder<'_, '_> {
         // Once we've recursively found all the generics, hoard off all the
         // implementations elsewhere.
         let ret =
-            if let clean::Item { inner: clean::ItemInner { kind: ItemKind::Impl(ref i), .. } } =
+            if let clean::Item { inner: clean::ItemInner { kind: clean::ImplItem(ref i), .. } } =
                 item
             {
                 // Figure out the id of this impl. This may map to a
@@ -546,19 +549,20 @@ fn add_item_to_search_index(tcx: TyCtxt<'_>, cache: &mut Cache, item: &clean::It
     // Item has a name, so it must also have a DefId (can't be an impl, let alone a blanket or auto impl).
     let item_def_id = item.item_id.as_def_id().unwrap();
     let (parent_did, parent_path) = match item.kind {
-        ItemKind::Stripped(..) => return,
-        ItemKind::AssocConstant(clean::AssocConstant { body: Some(_), .. })
-        | ItemKind::AssocType(clean::AssocType { type_: Some(_), .. })
+        clean::StrippedItem(..) => return,
+        clean::ProvidedAssocConstItem(..)
+        | clean::ImplAssocConstItem(..)
+        | clean::AssocTypeItem(..)
             if cache.parent_stack.last().is_some_and(|parent| parent.is_trait_impl()) =>
         {
-            // Skip associated consts & types in trait impls.
+            // skip associated items in trait impls
             return;
         }
-        ItemKind::AssocFunction(clean::AssocFunction { body: None, .. })
-        | ItemKind::AssocConstant(clean::AssocConstant { body: None, .. })
-        | ItemKind::AssocType(clean::AssocType { type_: None, .. })
-        | ItemKind::StructField(..)
-        | ItemKind::Variant(..) => {
+        clean::RequiredMethodItem(..)
+        | clean::RequiredAssocConstItem(..)
+        | clean::RequiredAssocTypeItem(..)
+        | clean::StructFieldItem(..)
+        | clean::VariantItem(..) => {
             // Don't index if containing module is stripped (i.e., private),
             // or if item is tuple struct/variant field (name is a number -> not useful for search).
             if cache.stripped_mod
@@ -572,7 +576,10 @@ fn add_item_to_search_index(tcx: TyCtxt<'_>, cache: &mut Cache, item: &clean::It
             let parent_path = &cache.stack[..cache.stack.len() - 1];
             (Some(parent_did), parent_path)
         }
-        ItemKind::AssocFunction(..) | ItemKind::AssocConstant(..) | ItemKind::AssocType(..) => {
+        clean::MethodItem(..)
+        | clean::ProvidedAssocConstItem(..)
+        | clean::ImplAssocConstItem(..)
+        | clean::AssocTypeItem(..) => {
             let last = cache.parent_stack.last().expect("parent_stack is empty 2");
             let parent_did = match last {
                 // impl Trait for &T { fn method(self); }
@@ -638,7 +645,7 @@ fn add_item_to_search_index(tcx: TyCtxt<'_>, cache: &mut Cache, item: &clean::It
     // - It's got the same name
     // - Both of them have the same exact path
     let defid = match &item.kind {
-        ItemKind::Import(import) => import.source.did.unwrap_or(item_def_id),
+        clean::ItemKind::ImportItem(import) => import.source.did.unwrap_or(item_def_id),
         _ => item_def_id,
     };
     let (impl_id, trait_parent) = cache.parent_stack_last_impl_and_trait_id();
@@ -715,7 +722,7 @@ enum ParentStackItem {
 impl ParentStackItem {
     fn new(item: &clean::Item) -> Self {
         match &item.kind {
-            ItemKind::Impl(clean::Impl { for_, trait_, generics, kind, .. }) => {
+            clean::ItemKind::ImplItem(clean::Impl { for_, trait_, generics, kind, .. }) => {
                 ParentStackItem::Impl {
                     for_: for_.clone(),
                     trait_: trait_.clone(),

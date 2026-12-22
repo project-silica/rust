@@ -13,7 +13,6 @@ fn main() -> () {
     }
 
     bb0: {
-        _0 = const ();
         return;
     }
 }

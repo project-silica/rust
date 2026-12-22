@@ -1,7 +1,7 @@
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_hir as hir;
 use rustc_lint_defs::{declare_lint, declare_lint_pass};
-use rustc_middle::ty::{IncludeSizedImplicitBounds, Unnormalized};
+use rustc_middle::ty::Unnormalized;
 
 use crate::{LateContext, LateLintPass, LintContext};
 
@@ -31,7 +31,7 @@ declare_lint! {
     pub MULTIPLE_SUPERTRAIT_UPCASTABLE,
     Allow,
     "detect when a dyn-compatible trait has multiple supertraits",
-    @feature_gate = multiple_supertrait_upcastable,
+    @feature_gate = multiple_supertrait_upcastable;
 }
 
 declare_lint_pass!(MultipleSupertraitUpcastable => [MULTIPLE_SUPERTRAIT_UPCASTABLE]);
@@ -51,9 +51,7 @@ impl<'tcx> LateLintPass<'tcx> for MultipleSupertraitUpcastable {
                 .map(Unnormalized::skip_norm_wip)
                 .filter_map(|(clause, _)| clause.as_trait_clause())
                 .filter(|pred| !cx.tcx.is_lang_item(pred.def_id(), LangItem::MetaSized))
-                .filter(|pred| {
-                    !cx.tcx.is_implicit_trait(pred.def_id(), IncludeSizedImplicitBounds::No)
-                });
+                .filter(|pred| !cx.tcx.is_default_trait(pred.def_id()));
             if direct_super_traits_iter.count() > 1 {
                 cx.emit_span_lint(
                     MULTIPLE_SUPERTRAIT_UPCASTABLE,

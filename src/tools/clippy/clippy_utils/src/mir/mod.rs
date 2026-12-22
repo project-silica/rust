@@ -26,12 +26,6 @@ pub struct LocalUsage {
     pub local_consume_or_mutate_locs: Vec<Location>,
 }
 
-/// Collects usage locations (reads, consumes or mutations) for the set of the locals across blocks where their storage
-/// remains live relative to the `location` specified.
-///
-/// Returns:
-/// - `Some([LocalUsage; N])` containing usage metadata for each local in `locals`.
-/// - `None` if the analysis fails or `location` is unreachable.
 pub fn visit_local_usage<const N: usize>(
     locals: [Local; N],
     mir: &Body<'_>,
@@ -123,7 +117,7 @@ fn reachable_while_storage_live<const N: usize>(
     // refer to the values being tracked.
     // A local declared inside a loop is therefore treated as distinct on each iteration.
     if result != 0 {
-        for succ in bb_data.terminator.successors() {
+        for succ in bb_data.terminator().successors() {
             if succ == location.block {
                 return None;
             }
@@ -138,7 +132,7 @@ fn reachable_while_storage_live<const N: usize>(
         let bb_data = &mir.basic_blocks[bb];
         let result = apply_deaths(bb_data, 0, states[bb]);
         if result != 0 {
-            for succ in bb_data.terminator.successors() {
+            for succ in bb_data.terminator().successors() {
                 if succ == location.block {
                     return None;
                 }
@@ -194,7 +188,7 @@ pub fn block_in_cycle(body: &Body<'_>, block: BasicBlock) -> bool {
     seen.insert(block);
     let mut next = block;
     loop {
-        for succ in body.basic_blocks[next].terminator.successors() {
+        for succ in body.basic_blocks[next].terminator().successors() {
             if seen.insert(succ) {
                 to_visit.push(succ);
             } else if succ == block {
@@ -300,7 +294,8 @@ fn is_local_assignment(mir: &Body<'_>, local: Local, location: Location) -> bool
 /// Returns the basic block that is terminated with this function call.
 pub fn function_call_basic_block(body: &Body<'_>, fun: &Expr<'_>) -> Option<BasicBlock> {
     body.basic_blocks.iter_enumerated().find_map(|(block, data)| {
-        if let TerminatorKind::Call { fn_span, .. } = data.terminator.kind
+        if let Some(terminator) = data.terminator.as_ref()
+            && let TerminatorKind::Call { fn_span, .. } = terminator.kind
             && fn_span.lo() == fun.span.lo()
         {
             Some(block)

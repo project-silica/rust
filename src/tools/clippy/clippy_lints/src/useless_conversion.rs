@@ -13,9 +13,7 @@ use rustc_infer::traits::Obligation;
 use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::traits::ObligationCause;
 use rustc_middle::ty::adjustment::{Adjust, AutoBorrow, AutoBorrowMutability};
-use rustc_middle::ty::{
-    self, CallerBoundsIterator as _, EarlyBinder, GenericArg, GenericArgs, Ty, TypeVisitableExt as _,
-};
+use rustc_middle::ty::{self, EarlyBinder, GenericArg, GenericArgsRef, Ty, TypeVisitableExt as _};
 use rustc_span::Span;
 use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt as _;
 
@@ -88,7 +86,7 @@ fn into_iter_bound<'tcx>(
     into_iter_did: DefId,
     into_iter_receiver: Ty<'tcx>,
     param_index: u32,
-    node_args: GenericArgs<'tcx>,
+    node_args: GenericArgsRef<'tcx>,
 ) -> Option<Span> {
     let mut into_iter_span = None;
 
@@ -345,20 +343,14 @@ impl<'tcx> LateLintPass<'tcx> for UselessConversion {
                             && let Some(self_ty) = inputs.first()
                             && let ty::Ref(_, _, Mutability::Mut) = self_ty.kind()
                             && let Some(second_ty) = inputs.get(1)
-                            && cx
-                                .tcx
-                                .param_env(def_id)
-                                .caller_bounds()
-                                .all_clauses(cx.tcx)
-                                .iter()
-                                .any(|clause| {
-                                    if let ty::ClauseKind::Trait(trait_pred) = clause.skip_binder() {
-                                        trait_pred.self_ty() == *second_ty
-                                            && cx.tcx.lang_items().fn_mut_trait() == Some(trait_pred.def_id())
-                                    } else {
-                                        false
-                                    }
-                                })
+                            && cx.tcx.param_env(def_id).caller_bounds().any(|clause| {
+                                if let ty::ClauseKind::Trait(trait_pred) = clause.kind().skip_binder() {
+                                    trait_pred.self_ty() == *second_ty
+                                        && cx.tcx.lang_items().fn_mut_trait() == Some(trait_pred.def_id())
+                                } else {
+                                    false
+                                }
+                            })
                         {
                             return;
                         }
@@ -378,9 +370,9 @@ impl<'tcx> LateLintPass<'tcx> for UselessConversion {
                             && let ExprKind::MethodCall(_, _, _, _) = parent.kind
                             // These lang items are the 3 core::ops range types that implement Iterator.
                             // All other range types do not implement Iterator, so this lint does not apply to them.
-                            && (into_iter_ty.is_lang_item(cx.tcx, LangItem::Range)
-                                || into_iter_ty.is_lang_item(cx.tcx, LangItem::RangeFrom)
-                                || into_iter_ty.is_lang_item(cx.tcx, LangItem::RangeInclusiveStruct))
+                            && (into_iter_ty.is_lang_item(cx, LangItem::Range)
+                                || into_iter_ty.is_lang_item(cx, LangItem::RangeFrom)
+                                || into_iter_ty.is_lang_item(cx, LangItem::RangeInclusiveStruct))
                         {
                             return;
                         }

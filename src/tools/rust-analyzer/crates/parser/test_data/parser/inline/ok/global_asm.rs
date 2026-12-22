@@ -1,1 +1,1 @@
-k#global_asm("")
+builtin#global_asm("")

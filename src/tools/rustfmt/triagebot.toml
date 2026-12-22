@@ -13,20 +13,16 @@ allow-unauthenticated = [
     "E-*",
     "F-*",
     "I-*",
-    "O-*",
+    "needs-rfc",
+    "needs-triage",
+    "regression-*",
     "S-*",
     "SO-*",
     "T-*",
     "UO-*",
-    "X-*",
-    "beta-nominated",
-    "llm-assisted",
-    "needs-*",
-    "new-unstable-option",
-    "regression-*",
-    "stable-nominated",
     "unstable-language-feature",
     "unstable-option",
+    "X-*",
 ]
 
 # ------------------------------------------------------------------------------
@@ -37,7 +33,6 @@ allow-unauthenticated = [
 new_issue = true
 exclude_labels = [
     "C-tracking-issue",
-    "C-discussion",
 ]
 
 # By default, we will tag merged PRs with `release-notes`; they can be removed
@@ -61,24 +56,13 @@ exclude_labels = [
 [autolabel."A-CI"]
 trigger_files = [
     ".github/workflows",
+    "check_diff",
     "ci",
-    "diff_check",
 ]
 
 [autolabel."A-meta"]
 trigger_files = [
     "triagebot.toml",
-]
-
-[autolabel."A-dependencies"]
-trigger_files = [
-    "Cargo.lock",
-    "Cargo.toml",
-]
-
-[autolabel."A-diff-check"]
-trigger_files = [
-    "diff_check",
 ]
 
 # ------------------------------------------------------------------------------

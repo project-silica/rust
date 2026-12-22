@@ -55,10 +55,9 @@ use rustc_ast::expand::allocator::AllocatorKind;
 use rustc_ast::tokenstream::TokenStream;
 use rustc_attr_ir::diagnostic_items::DiagnosticItems;
 use rustc_attr_ir::lang_items::{LangItem, LanguageItems};
-use rustc_attr_ir::{CanonicalSymbols, EiiDecl, EiiImpl, NotableTraitColor, StrippedCfgItem};
+use rustc_attr_ir::{CanonicalSymbols, EiiDecl, EiiImpl, StrippedCfgItem};
 use rustc_crate_store::{
-    CrateDepKind, CrateSource, CrateSourceFlags, ExternCrate, ForeignModule, LinkagePreference,
-    NativeLib,
+    CrateDepKind, CrateSource, ExternCrate, ForeignModule, LinkagePreference, NativeLib,
 };
 use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
 use rustc_data_structures::sorted_map::SortedMap;
@@ -75,7 +74,7 @@ use rustc_lint_defs::{LintId, StableLintExpectationId};
 use rustc_macros::rustc_queries;
 use rustc_middle::middle::resolve::TypeRelativeDelegationRes;
 use rustc_session::Limits;
-use rustc_session::config::{EntryFnType, OutputFilenames, SymbolManglingVersion};
+use rustc_session::config::{EntryFnType, OptLevel, OutputFilenames, SymbolManglingVersion};
 use rustc_span::def_id::{LOCAL_CRATE, ModId};
 use rustc_span::{DUMMY_SP, LocalExpnId, Span, Spanned, Symbol};
 use rustc_target::spec::PanicStrategy;
@@ -118,7 +117,7 @@ use crate::ty::layout::ValidityRequirement;
 use crate::ty::print::PrintTraitRefExt;
 use crate::ty::util::AlwaysRequiresDrop;
 use crate::ty::{
-    self, CrateInherentImpls, GenericArg, GenericArgs, LitToConstInput, PseudoCanonicalInput,
+    self, CrateInherentImpls, GenericArg, GenericArgsRef, LitToConstInput, PseudoCanonicalInput,
     RequiredDepth, SizedTraitKind, Ty, TyCtxt, TyCtxtFeed,
 };
 use crate::{mir, thir};
@@ -207,11 +206,13 @@ rustc_queries! {
         desc { "getting the resolver for lowering" }
     }
 
-    // There is only a single `ResolverAstLowering` for all owners.
-    // We want to drop it once the whole HIR has been lowered.
-    // We rely on reference counting to know when all definitions have been stolen.
-    // None if the `LocalDefId` is not an owner.
-    query index_ast(_: ()) -> &'tcx IndexSlice<LocalDefId, Option<Steal<(Arc<ResolverAstLowering<'tcx>>, AstOwner)>>>  {
+    query index_ast(_: ()) -> &'tcx IndexSlice<LocalDefId, Steal<(
+        // There is only a single `ResolverAstLowering` for all owners.
+        // We want to drop it once the whole HIR has been lowered.
+        // We rely on reference counting to know when all definitions have been stolen.
+        Arc<ResolverAstLowering<'tcx>>,
+        AstOwner,
+    )>> {
         eval_always
         no_hash
         desc { "getting the AST for lowering" }
@@ -309,7 +310,7 @@ rustc_queries! {
 
     /// Returns the *type* of the definition given by `DefId`.
     ///
-    /// For type aliases (whether unchecked or checked) and associated types, this returns
+    /// For type aliases (whether eager or lazy) and associated types, this returns
     /// the underlying aliased type (not the corresponding [alias type]).
     ///
     /// For opaque types, this returns and thus reveals the hidden type! If you
@@ -403,10 +404,10 @@ rustc_queries! {
     }
 
     /// The root query triggering all analysis passes like typeck or borrowck.
-    query required_analysis(key: ()) {
+    query analysis(key: ()) {
         eval_always
         desc {
-            "running required analysis passes on crate `{}`",
+            "running analysis passes on crate `{}`",
             tcx.crate_name(LOCAL_CRATE),
         }
     }
@@ -1230,7 +1231,7 @@ rustc_queries! {
     }
 
     /// Return dead-code liveness summary for the crate.
-    query live_symbols_and_trivial_usage_sites(_: ()) -> Result<&'tcx DeadCodeLivenessSummary, ErrorGuaranteed> {
+    query live_symbols_and_ignored_derived_traits(_: ()) -> Result<&'tcx DeadCodeLivenessSummary, ErrorGuaranteed> {
         arena_cache
         desc { "finding live symbols in crate" }
     }
@@ -1326,7 +1327,7 @@ rustc_queries! {
     }
 
     /// Obtain all the calls into other local functions
-    query mir_inliner_callees(key: ty::InstanceKind<'tcx>) -> &'tcx [(DefId, GenericArgs<'tcx>)] {
+    query mir_inliner_callees(key: ty::InstanceKind<'tcx>) -> &'tcx [(DefId, GenericArgsRef<'tcx>)] {
         desc {
             "computing all local function calls in `{}`",
             tcx.def_path_str(key.def_id()),
@@ -1530,10 +1531,8 @@ rustc_queries! {
         separate_provide_extern
     }
 
-    /// If an item is annotated with `#[doc(notable_trait)]`,
-    /// returns the color used to render its badge. If the crate specifies
-    /// no color, `Transparent` is used.
-    query doc_notable_trait(def_id: DefId) -> Option<&'tcx NotableTraitColor> {
+    /// Determines whether an item is annotated with `#[doc(notable_trait)]`.
+    query is_doc_notable_trait(def_id: DefId) -> bool {
         desc { "checking whether `{}` is `doc(notable_trait)`", tcx.def_path_str(def_id) }
     }
 
@@ -1611,7 +1610,7 @@ rustc_queries! {
         desc { "finding all vtable entries for trait `{}`", tcx.def_path_str(key.def_id) }
     }
 
-    query first_method_vtable_slot(key: ty::TraitRef<'tcx>) -> Option<usize> {
+    query first_method_vtable_slot(key: ty::TraitRef<'tcx>) -> usize {
         desc { "finding the slot within the vtable of `{}` for the implementation of `{}`", key.self_ty(), key.print_only_trait_name() }
     }
 
@@ -1648,23 +1647,6 @@ rustc_queries! {
     query trait_impls_of(trait_id: DefId) -> &'tcx ty::trait_def::TraitImpls {
         arena_cache
         desc { "finding trait impls of `{}`", tcx.def_path_str(trait_id) }
-    }
-
-    /// Given a trait `trait_id`, for the given simplified type `simp`, return a list with one
-    /// pair element per trait impl. The first value in the pair is the trait impl `DefId`. The
-    /// second value in the pair is `Some(self_ty)` if that trait impl's `self_ty` is a
-    /// trivially ground type, or `None` otherwise.
-    ///
-    /// The length and order of the list matches that for the `simp` entry within
-    /// `trait_impls_of(trait_id)`.
-    query trait_impl_trivially_ground_self_tys((trait_id, simp): (DefId, SimplifiedType))
-        -> &'tcx [(DefId, Option<Ty<'tcx>>)]
-    {
-        desc {
-            "finding trivially ground self tys for trait impls of `{}` that match `{:?}`",
-            tcx.def_path_str(trait_id),
-            simp
-        }
     }
 
     query specialization_graph_of(trait_id: DefId) -> Result<&'tcx specialization_graph::Graph, ErrorGuaranteed> {
@@ -1986,7 +1968,7 @@ rustc_queries! {
     /// crate. Instead use the narrower `upstream_monomorphizations_for`,
     /// `upstream_drop_glue_for`, `upstream_async_drop_glue_for`, or,
     /// even better, `Instance::upstream_monomorphization()`.
-    query upstream_monomorphizations(_: ()) -> &'tcx DefIdMap<UnordMap<GenericArgs<'tcx>, CrateNum>> {
+    query upstream_monomorphizations(_: ()) -> &'tcx DefIdMap<UnordMap<GenericArgsRef<'tcx>, CrateNum>> {
         arena_cache
         desc { "collecting available upstream monomorphizations" }
     }
@@ -1999,7 +1981,7 @@ rustc_queries! {
     /// You likely want to call `Instance::upstream_monomorphization()`
     /// instead of invoking this query directly.
     query upstream_monomorphizations_for(def_id: DefId)
-        -> Option<&'tcx UnordMap<GenericArgs<'tcx>, CrateNum>>
+        -> Option<&'tcx UnordMap<GenericArgsRef<'tcx>, CrateNum>>
     {
         desc {
             "collecting available upstream monomorphizations for `{}`",
@@ -2023,7 +2005,7 @@ rustc_queries! {
     /// NOTE: This query could easily be extended to also support other
     ///       common functions that have are large set of monomorphizations
     ///       (like `Clone::clone` for example).
-    query upstream_drop_glue_for(args: GenericArgs<'tcx>) -> Option<CrateNum> {
+    query upstream_drop_glue_for(args: GenericArgsRef<'tcx>) -> Option<CrateNum> {
         desc { "available upstream drop-glue for `{:?}`", args }
     }
 
@@ -2043,7 +2025,7 @@ rustc_queries! {
     /// NOTE: This query could easily be extended to also support other
     ///       common functions that have are large set of monomorphizations
     ///       (like `Clone::clone` for example).
-    query upstream_async_drop_glue_for(args: GenericArgs<'tcx>) -> Option<CrateNum> {
+    query upstream_async_drop_glue_for(args: GenericArgsRef<'tcx>) -> Option<CrateNum> {
         desc { "available upstream async-drop-glue for `{:?}`", args }
     }
 
@@ -2130,7 +2112,7 @@ rustc_queries! {
         desc { "inheriting delegation signature" }
     }
 
-    query delegation_user_specified_args(def_id: LocalDefId) -> (ty::GenericArgs<'tcx>, ty::GenericArgs<'tcx>) {
+    query delegation_user_specified_args(def_id: LocalDefId) -> (&'tcx [GenericArg<'tcx>], &'tcx [GenericArg<'tcx>]) {
         desc { "getting delegation user-specified args" }
     }
 
@@ -2245,8 +2227,8 @@ rustc_queries! {
     }
 
     /// Do not call this query directly: invoke `Ty::is_opsem_inhabited` instead.
-    query is_opsem_inhabited_adt_cached(env: ty::PseudoCanonicalInput<'tcx, (ty::AdtDef<'tcx>, ty::GenericArgs<'tcx>)>) -> bool {
-        desc { "computing whether `{:?}` is inhabited on the opsem level", env.value }
+    query is_opsem_inhabited_raw(env: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>) -> bool {
+        desc { "computing whether `{}` is inhabited on the opsem level", env.value }
     }
 
     query crate_dep_kind(_: CrateNum) -> CrateDepKind {
@@ -2261,15 +2243,6 @@ rustc_queries! {
         desc { "fetching what a crate is named" }
         separate_provide_extern
     }
-
-    /// Gets the name of the crate, taking into account crate renames caused by `--extern`,
-    /// `extern crate foo as bar;` or from the extern prelude. A crate might be known by more than
-    /// one extern name, but we only keep track of one of them. This name should *only be used for
-    /// diagnostics*.
-    query crate_name_with_rename(_: CrateNum) -> Symbol {
-        desc { "fetching what name a crate is accessible under" }
-    }
-
 
     /// Iterates over all named children of the given module,
     /// including both proper items and reexports.
@@ -2324,6 +2297,7 @@ rustc_queries! {
     /// Returns the lang items defined in all crates by loading them from metadata of dependencies
     /// and collecting the ones from the current crate.
     query get_lang_items(_: ()) -> &'tcx LanguageItems {
+        arena_cache
         eval_always
         desc { "calculating the lang items map" }
     }
@@ -2390,12 +2364,6 @@ rustc_queries! {
         arena_cache
         eval_always
         desc { "looking at the source for a crate" }
-        separate_provide_extern
-    }
-
-    query used_crate_source_flags(_: CrateNum) -> CrateSourceFlags {
-        eval_always
-        desc { "looking at source presence in a crate" }
         separate_provide_extern
     }
 
@@ -2519,6 +2487,10 @@ rustc_queries! {
 
     query codegen_unit(sym: Symbol) -> &'tcx CodegenUnit<'tcx> {
         desc { "getting codegen unit `{sym}`" }
+    }
+
+    query backend_optimization_level(_: ()) -> OptLevel {
+        desc { "optimization level used by backend" }
     }
 
     /// Return the filenames where output artefacts shall be stored.
@@ -2677,7 +2649,7 @@ rustc_queries! {
         desc { "normalizing `{:?}`", goal.canonical.value.value.value.skip_normalization() }
     }
 
-    query instantiate_and_check_impossible_clauses(key: (DefId, GenericArgs<'tcx>)) -> bool {
+    query instantiate_and_check_impossible_clauses(key: (DefId, GenericArgsRef<'tcx>)) -> bool {
         desc {
             "checking impossible instantiated clauses: `{}`",
             tcx.def_path_str(key.0)
@@ -2732,26 +2704,25 @@ rustc_queries! {
     }
 
     /// Attempt to resolve the given `DefId` to an `Instance`, for the
-    /// given generics args (`GenericArgs`), returning one of:
+    /// given generics args (`GenericArgsRef`), returning one of:
     ///  * `Ok(Some(instance))` on success
-    ///  * `Ok(None)` when the `GenericArgs` are still too generic,
+    ///  * `Ok(None)` when the `GenericArgsRef` are still too generic,
     ///    and therefore don't allow finding the final `Instance`
     ///  * `Err(ErrorGuaranteed)` when the `Instance` resolution process
     ///    couldn't complete due to errors elsewhere - this is distinct
     ///    from `Ok(None)` to avoid misleading diagnostics when an error
     ///    has already been/will be emitted, for the original cause.
     query resolve_instance_raw(
-        key: ty::PseudoCanonicalInput<'tcx, (DefId, GenericArgs<'tcx>)>
+        key: ty::PseudoCanonicalInput<'tcx, (DefId, GenericArgsRef<'tcx>)>
     ) -> Result<Option<ty::Instance<'tcx>>, ErrorGuaranteed> {
         desc { "resolving instance `{}`", ty::Instance::new_raw(key.value.0, key.value.1) }
     }
 
-    query reveal_opaque_types_in_bounds(key: ty::ParamEnv<'tcx>) -> ty::ParamEnv<'tcx> {
+    query reveal_opaque_types_in_bounds(key: ty::Clauses<'tcx>) -> ty::Clauses<'tcx> {
         desc { "revealing opaque types in `{:?}`", key }
     }
 
     query limits(key: ()) -> Limits {
-        feedable
         desc { "looking up limits" }
     }
 

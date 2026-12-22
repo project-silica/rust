@@ -11,30 +11,38 @@
 // For details, see the zulip discussion below:
 // https://rust-lang.zulipchat.com/#narrow/channel/185405-t-compiler.2Frust-analyzer/topic/relying.20on.20in-tree.20.60rustc_type_ir.60.2F.60rustc_next_trait_solver.60/with/541055689
 
-extern crate ra_ap_rustc_abi as rustc_abi;
-extern crate ra_ap_rustc_ast_ir as rustc_ast_ir;
 extern crate ra_ap_rustc_index as rustc_index;
-extern crate ra_ap_rustc_next_trait_solver as rustc_next_trait_solver;
+
+extern crate ra_ap_rustc_abi as rustc_abi;
+
+extern crate ra_ap_rustc_pattern_analysis as rustc_pattern_analysis;
+
+extern crate ra_ap_rustc_ast_ir as rustc_ast_ir;
+
 extern crate ra_ap_rustc_type_ir as rustc_type_ir;
+
+extern crate ra_ap_rustc_next_trait_solver as rustc_next_trait_solver;
 
 extern crate self as hir_ty;
 
 pub mod builtin_derive;
-pub mod generics;
+mod generics;
 mod infer;
-pub mod inhabitedness;
+mod inhabitedness;
 mod lower;
 pub mod next_solver;
 mod opaques;
 mod representability;
 mod specialization;
 mod target_feature;
-pub mod utils;
+mod utils;
 mod variance;
 
 pub mod autoderef;
 pub mod consteval;
 pub mod db;
+pub mod diagnostics;
+pub mod display;
 pub mod drop;
 pub mod dyn_compatibility;
 pub mod lang_items;
@@ -44,6 +52,12 @@ pub mod mir;
 pub mod primitive;
 pub mod solver_errors;
 pub mod traits;
+pub mod upvars;
+
+#[cfg(test)]
+mod test_db;
+#[cfg(test)]
+mod tests;
 
 use std::{hash::Hash, ops::ControlFlow};
 
@@ -69,10 +83,12 @@ use rustc_type_ir::{
 };
 use salsa::SalsaValue;
 use stdx::impl_from;
+use syntax::ast::{ConstArg, make};
 use traits::FnTrait;
 
 use crate::{
     db::{AnonConstId, HirDatabase},
+    display::HirDisplay,
     lower::SupertraitsInfo,
     next_solver::{
         AliasTy, Binder, BoundConst, BoundRegion, BoundRegionKind, BoundTy, BoundTyKind, Canonical,
@@ -115,9 +131,6 @@ pub mod closure_analysis {
         },
     };
 }
-
-type ThinFxHashMap<K, V> = stdx::thin_map::ThinHashMap<K, V, FxBuildHasher>;
-type ThinFxHashSet<T> = stdx::thin_map::ThinHashSet<T, FxBuildHasher>;
 
 /// A constant can have reference to other things. Memory map job is holding
 /// the necessary bits of memory of the const eval session to keep the constant
@@ -188,7 +201,7 @@ impl<'db> MemoryMap<'db> {
         }
     }
 
-    pub fn get(&self, addr: usize, size: usize) -> Option<&[u8]> {
+    fn get(&self, addr: usize, size: usize) -> Option<&[u8]> {
         if size == 0 {
             Some(&[])
         } else {
@@ -490,6 +503,16 @@ where
     let mut collector = ParamCollector { params: FxHashSet::default() };
     value.visit_with(&mut collector);
     Vec::from_iter(collector.params)
+}
+
+pub fn known_const_to_ast<'db>(
+    konst: Const<'db>,
+    db: &'db dyn HirDatabase,
+    target_module: ModuleId,
+) -> Option<ConstArg> {
+    Some(make::expr_const_value(
+        &konst.display_source_code(db, target_module, true).unwrap_or_else(|_| "_".to_owned()),
+    ))
 }
 
 /// A `Span` represents some location in lowered code - a type, expression or pattern.

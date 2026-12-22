@@ -19,10 +19,10 @@ pub struct Bar {
 
 #[derive(Default)]
 pub struct Qux<const C: i32> {
-    bar: S = Self::S, //~ WARN
-    baz: i32 = foo(), //~ WARN
-    bat: i32 = <Qux<{ C }> as T>::K, //~ WARN
-    bay: i32 = C, //~ WARN
+    bar: S = Self::S,
+    baz: i32 = foo(),
+    bat: i32 = <Qux<{ C }> as T>::K,
+    bay: i32 = C,
 }
 
 pub struct Rak(i32 = 42); //~ ERROR default fields are not supported in tuple structs
@@ -45,8 +45,8 @@ const fn foo() -> i32 {
 
 #[derive(Debug, Default)]
 enum E {
-    #[default] //~ ERROR the `#[default]` attribute may only be used on unit enum variants
-    Variant {}
+    #[default]
+    Variant {} //~ ERROR the `#[default]` attribute may only be used on unit enum variants
 }
 
 union U

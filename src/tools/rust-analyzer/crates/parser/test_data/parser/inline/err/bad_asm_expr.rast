@@ -14,7 +14,9 @@ SOURCE_FILE
         WHITESPACE "\n    "
         EXPR_STMT
           ASM_EXPR
-            ASM_KW "k#asm"
+            BUILTIN_KW "builtin"
+            POUND "#"
+            ASM_KW "asm"
             L_PAREN "("
             WHITESPACE "\n        "
             PATH_EXPR
@@ -44,5 +46,5 @@ SOURCE_FILE
         WHITESPACE "\n"
         R_CURLY "}"
   WHITESPACE "\n"
-error 35: expected COMMA
-error 44: expected asm operand
+error 41: expected COMMA
+error 50: expected asm operand
