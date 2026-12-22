@@ -37,10 +37,31 @@ pub use env::CommandResolvedEnvs;
 pub use imp::PidFd;
 pub use imp::{
     ChildPipe, Command, CommandArgs, EnvKey, ExitCode, ExitStatus, ExitStatusError, Process, Stdio,
-    getpid, read_output,
+    getpid,
 };
 #[cfg(target_family = "unix")]
 pub use imp::{getegid, geteuid, getgid, getppid, getuid};
+
+/// Drain both streams before waiting so a full pipe cannot stall the child.
+pub fn collect_output(
+    out: Option<ChildPipe>,
+    err: Option<ChildPipe>,
+) -> crate::io::Result<(Vec<u8>, Vec<u8>)> {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let result = match (out, err) {
+        (None, None) => Ok(()),
+        (Some(out), None) => out.read_to_end(&mut stdout).map(drop),
+        (None, Some(err)) => err.read_to_end(&mut stderr).map(drop),
+        (Some(out), Some(err)) => imp::read_output(out, &mut stdout, err, &mut stderr),
+    };
+    // A Silica peer can invalidate a shared ring. Return that I/O error
+    // to the parent. Preserve the established behavior of the other ports.
+    #[cfg(target_os = "silica")]
+    result?;
+    #[cfg(not(target_os = "silica"))]
+    result.unwrap();
+    Ok((stdout, stderr))
+}
 
 #[cfg(any(
     all(
@@ -59,22 +80,7 @@ pub fn output(cmd: &mut Command) -> crate::io::Result<(ExitStatus, Vec<u8>, Vec<
     let (mut process, mut pipes) = cmd.spawn(Stdio::MakePipe, false)?;
 
     drop(pipes.stdin.take());
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    match (pipes.stdout.take(), pipes.stderr.take()) {
-        (None, None) => {}
-        (Some(out), None) => {
-            let res = out.read_to_end(&mut stdout);
-            res.unwrap();
-        }
-        (None, Some(err)) => {
-            let res = err.read_to_end(&mut stderr);
-            res.unwrap();
-        }
-        (Some(out), Some(err)) => {
-            let res = read_output(out, &mut stdout, err, &mut stderr);
-            res.unwrap();
-        }
-    }
+    let (stdout, stderr) = collect_output(pipes.stdout.take(), pipes.stderr.take())?;
 
     let status = process.wait()?;
     Ok((status, stdout, stderr))

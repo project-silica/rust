@@ -2486,22 +2486,10 @@ impl Child {
     pub fn wait_with_output(mut self) -> io::Result<Output> {
         drop(self.stdin.take());
 
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        match (self.stdout.take(), self.stderr.take()) {
-            (None, None) => {}
-            (Some(mut out), None) => {
-                let res = out.read_to_end(&mut stdout);
-                res.unwrap();
-            }
-            (None, Some(mut err)) => {
-                let res = err.read_to_end(&mut stderr);
-                res.unwrap();
-            }
-            (Some(out), Some(err)) => {
-                let res = imp::read_output(out.inner, &mut stdout, err.inner, &mut stderr);
-                res.unwrap();
-            }
-        }
+        let (stdout, stderr) = imp::collect_output(
+            self.stdout.take().map(|out| out.inner),
+            self.stderr.take().map(|err| err.inner),
+        )?;
 
         let status = self.wait()?;
         Ok(Output { status, stdout, stderr })

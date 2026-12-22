@@ -3,9 +3,12 @@
 //! No namespace, service grants or scheduling authority are minted here.
 
 use crate::num::NonZero;
+use crate::os::fd::{AsRawFd, FromRawFd};
 use crate::process::StdioPipes;
 use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sys::pal::{abi, cvt_errno};
+use crate::sys::{AsInner, FromInner};
+use crate::thread::{Builder, JoinHandle};
 use crate::{fmt, io};
 
 #[path = "portable.rs"]
@@ -58,7 +61,21 @@ const _: () = {
 unsafe extern "C" {
     fn __silica_sys_native_obj_new(kind: u32, bits: u8, slot: *mut u64) -> u64;
     fn __silica_sys_native_obj_destroy(handle: u64) -> i32;
-    fn __silica_sys_native_proc_spawn_ex(spec: *const Spawn, handle: *mut u64) -> i32;
+    fn __silica_sys_native_proc_spawn_stdio(
+        spec: *const Spawn,
+        handle: *mut u64,
+        modes: u64,
+        event: u64,
+        descriptors: *mut i32,
+    ) -> i32;
+    fn __silica_sys_native_proc_listen(
+        ep: u64,
+        event: u64,
+        badge: *mut u64,
+        label: *mut u64,
+        words: *mut u64,
+    ) -> i32;
+    fn __silica_sys_native_notify_signal(cap: u64) -> i32;
     fn __silica_sys_native_proc_destroy(child: u64) -> i32;
     fn __silica_sys_native_proc_answer_peer_fault(
         child: u64,
@@ -79,6 +96,8 @@ unsafe extern "C" {
 }
 
 const ENDPOINT: u32 = 6;
+const NOTIFICATION: u32 = 7;
+const PIPE_MASK: u64 = 0b111;
 const EXIT: u64 = 1;
 const FAULT: u64 = 1 << 62;
 const OPTIONS_MAX: usize = 4096 - 2560 - 2;
@@ -134,22 +153,27 @@ impl Command {
     pub fn spawn(
         &mut self,
         default: Stdio,
-        _needs_stdin: bool,
+        needs_stdin: bool,
     ) -> io::Result<(Process, StdioPipes)> {
-        // A local descriptor is not a transferable capability. Refuse an
-        // unsupported redirect before the executable can have side effects.
-        if self.cwd.is_some()
-            || !matches!(self.stdin.as_ref().unwrap_or(&default), Stdio::Inherit | Stdio::Null)
-            || !matches!(
-                self.stdout.as_ref().unwrap_or(&default),
-                Stdio::Inherit | Stdio::ParentStdout
-            )
-            || !matches!(
-                self.stderr.as_ref().unwrap_or(&default),
-                Stdio::Inherit | Stdio::ParentStderr
-            )
-        {
+        if self.cwd.is_some() {
             return Err(io::ErrorKind::Unsupported.into());
+        }
+        // No raw descriptor ever crosses the boundary. mlibc lends a
+        // frame for each pipe and verifies the inherited destinations.
+        let stdin = if needs_stdin { &default } else { &Stdio::Null };
+        let streams = [
+            self.stdin.as_ref().unwrap_or(stdin),
+            self.stdout.as_ref().unwrap_or(&default),
+            self.stderr.as_ref().unwrap_or(&default),
+        ];
+        let mut modes = 0;
+        for (i, stream) in streams.into_iter().enumerate() {
+            match (i, stream) {
+                (_, Stdio::MakePipe) => modes |= 1 << i,
+                (_, Stdio::Null) => modes |= 1 << (i + 3),
+                (_, Stdio::Inherit) | (1, Stdio::ParentStdout) | (2, Stdio::ParentStderr) => {}
+                _ => return Err(io::ErrorKind::Unsupported.into()),
+            }
         }
         let (image, mem_bits) = self.image.as_ref().ok_or(io::ErrorKind::Unsupported)?;
         let options = self.startup()?;
@@ -168,40 +192,66 @@ impl Command {
         if id == getpid() {
             id = next()?;
         }
-        let mut ep = 0;
-        // SAFETY: the output slot is live and belongs to this invocation.
-        let object = unsafe { __silica_sys_native_obj_new(ENDPOINT, 0, &mut ep) };
-        if object == 0 {
-            return Err(io::ErrorKind::OutOfMemory.into());
-        }
-        let endpoint = Endpoint { object, ep };
+        let endpoint = Object::new(ENDPOINT)?;
+        let event = (modes & PIPE_MASK != 0).then(|| Object::new(NOTIFICATION)).transpose()?;
+        let note = event.as_ref().map_or(0, |object| object.slot);
         let spec = Spawn {
             image: image.as_ptr(),
             len: image.len(),
             mem_bits: *mem_bits,
             aspace_bits: 17,
             id: id.into(),
-            exit_ep: ep,
-            fault_ep: ep,
+            exit_ep: endpoint.slot,
+            fault_ep: endpoint.slot,
             options: options.as_ptr(),
             options_len: options.len(),
             ..Spawn::default()
         };
         let mut handle = 0;
-        // SAFETY: all inputs are borrowed for this call. Empty slices
-        // have null pointers and zero lengths. The endpoint outlives it.
-        cvt_errno(unsafe { __silica_sys_native_proc_spawn_ex(&spec, &mut handle) })?;
-        let process = Process { id, state: State::Running(Child { handle, endpoint }) };
-        Ok((process, StdioPipes { stdin: None, stdout: None, stderr: None }))
+        let mut fds = [-1; 3];
+        // SAFETY: mlibc borrows the spawn data for this call. The private
+        // endpoint and optional notification outlive the child. Both
+        // result slots are live and the descriptor array has three entries.
+        cvt_errno(unsafe {
+            __silica_sys_native_proc_spawn_stdio(&spec, &mut handle, modes, note, fds.as_mut_ptr())
+        })?;
+        let [stdin, stdout, stderr] = fds.map(|fd| {
+            // SAFETY: mlibc transfers each nonnegative descriptor once.
+            (fd >= 0).then(|| unsafe { ChildPipe::from_raw_fd(fd) })
+        });
+        let mut process = Process { id, state: State::Running(Child { handle, endpoint }) };
+        if let Some(event) = event {
+            // A reader must see EOF even if nobody calls wait, including
+            // when the writer faults without closing its stream. Keep
+            // exactly one owner of exit, fault and stream notifications.
+            let thread = Builder::new().no_hooks().spawn(move || {
+                process.receive(true, note)?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+            })?;
+            process =
+                Process { id, state: State::Watching(Watcher { event, thread: Some(thread) }) };
+        }
+        Ok((process, StdioPipes { stdin, stdout, stderr }))
     }
 }
 
-struct Endpoint {
+struct Object {
     object: u64,
-    ep: u64,
+    slot: u64,
 }
 
-impl Drop for Endpoint {
+impl Object {
+    fn new(kind: u32) -> io::Result<Self> {
+        let mut slot = 0;
+        // SAFETY: the output slot belongs to this invocation.
+        let object = unsafe { __silica_sys_native_obj_new(kind, 0, &mut slot) };
+        if object == 0 {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        Ok(Self { object, slot })
+    }
+}
+
+impl Drop for Object {
     fn drop(&mut self) {
         // SAFETY: unique owner, after the child has been destroyed.
         unsafe { __silica_sys_native_obj_destroy(self.object) };
@@ -210,7 +260,7 @@ impl Drop for Endpoint {
 
 struct Child {
     handle: u64,
-    endpoint: Endpoint,
+    endpoint: Object,
 }
 
 impl Child {
@@ -231,8 +281,36 @@ impl Drop for Child {
     }
 }
 
+struct Watcher {
+    event: Object,
+    thread: Option<JoinHandle<io::Result<ExitStatus>>>,
+}
+
+impl Watcher {
+    fn cancel(&self) -> io::Result<()> {
+        // SAFETY: the unbadged, parent-only slot is owned until join.
+        // The child can only signal data readiness on its badged grant.
+        cvt_errno(unsafe { __silica_sys_native_notify_signal(self.event.slot) })
+    }
+
+    fn join(&mut self) -> io::Result<ExitStatus> {
+        let thread = self.thread.take().ok_or_else(|| io::Error::from_raw_os_error(abi::EIO))?;
+        thread.join().map_err(|_| io::Error::from_raw_os_error(abi::EIO))?
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            let _ = self.cancel();
+            let _ = self.join();
+        }
+    }
+}
+
 enum State {
     Running(Child),
+    Watching(Watcher),
     Ended(ExitStatus),
     Lost,
 }
@@ -257,13 +335,26 @@ impl Process {
 
     pub fn kill(&mut self) -> io::Result<()> {
         if self.try_wait()?.is_none() {
-            self.finish(ExitStatus::Killed)?;
+            if let State::Watching(watcher) = &self.state {
+                watcher.cancel()?;
+                self.wait()?;
+            } else {
+                self.finish(ExitStatus::Killed)?;
+            }
         }
         Ok(())
     }
 
-    fn receive(&mut self, block: bool) -> io::Result<Option<ExitStatus>> {
-        let child = match &self.state {
+    fn receive(&mut self, block: bool, note: u64) -> io::Result<Option<ExitStatus>> {
+        let child = match &mut self.state {
+            State::Watching(watcher) => {
+                if !block && watcher.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+                    return Ok(None);
+                }
+                let result = watcher.join();
+                self.state = State::Lost;
+                return self.finish(result?).map(Some);
+            }
             State::Ended(status) => return Ok(Some(*status)),
             State::Lost => return Err(io::Error::from_raw_os_error(abi::EIO)),
             State::Running(child) => child,
@@ -273,15 +364,28 @@ impl Process {
             // SAFETY: the owned endpoint stays live. The receive ABI
             // writes a badge, label and at most four message words.
             let rc = unsafe {
-                __silica_sys_native_raw_recv(
-                    child.endpoint.ep,
-                    block.into(),
-                    0,
-                    &mut badge,
-                    &mut label,
-                    words.as_mut_ptr(),
-                )
+                if note != 0 {
+                    __silica_sys_native_proc_listen(
+                        child.endpoint.slot,
+                        note,
+                        &mut badge,
+                        &mut label,
+                        words.as_mut_ptr(),
+                    )
+                } else {
+                    __silica_sys_native_raw_recv(
+                        child.endpoint.slot,
+                        block.into(),
+                        0,
+                        &mut badge,
+                        &mut label,
+                        words.as_mut_ptr(),
+                    )
+                }
             };
+            if note != 0 && rc == abi::ECANCELED {
+                return self.finish(ExitStatus::Killed).map(Some);
+            }
             if !block && rc == abi::EAGAIN {
                 return Ok(None);
             }
@@ -315,11 +419,11 @@ impl Process {
     }
 
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.receive(true)?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+        self.receive(true, 0)?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.receive(false)
+        self.receive(false, 0)
     }
 }
 
@@ -371,10 +475,44 @@ impl ExitStatusError {
     }
 }
 
-pub fn output(_cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    Err(io::ErrorKind::Unsupported.into())
+pub fn output(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let child = crate::process::Child::from_inner(cmd.spawn(Stdio::MakePipe, false)?);
+    let out = child.wait_with_output()?;
+    Ok((*out.status.as_inner(), out.stdout, out.stderr))
 }
 
-pub fn read_output(_: ChildPipe, _: &mut Vec<u8>, _: ChildPipe, _: &mut Vec<u8>) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
+pub fn read_output(
+    out: ChildPipe,
+    stdout: &mut Vec<u8>,
+    err: ChildPipe,
+    stderr: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut fds = [&out, &err].map(|pipe| abi::SilicaPollfdAbi {
+        fd: pipe.as_raw_fd(),
+        events: abi::POLLIN,
+        revents: 0,
+    });
+    let mut buf = [0; 4096];
+    let dest = [stdout, stderr];
+    loop {
+        let mut ready = 0;
+        // SAFETY: both pipe descriptors and the writable poll records
+        // remain valid until the wait returns.
+        cvt_errno(unsafe { abi::__silica_sys_poll(fds.as_mut_ptr(), fds.len(), -1, &mut ready) })?;
+        // Drain at most one chunk per ready stream per pass. A hangup
+        // can still have unread bytes. Only a zero-length read is EOF.
+        for (i, pipe) in [&out, &err].into_iter().enumerate() {
+            if fds[i].revents == 0 {
+                continue;
+            }
+            let n = pipe.read(&mut buf)?;
+            if n == 0 {
+                let other = 1 - i;
+                [&out, &err][other].read_to_end(dest[other])?;
+                return Ok(());
+            }
+            dest[i].try_reserve(n).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            dest[i].extend_from_slice(&buf[..n]);
+        }
+    }
 }
