@@ -1,9 +1,11 @@
 //! Children launched from an immutable image supplied by the caller.
 //! A private endpoint per child carries its exit and kernel fault messages.
-//! No namespace, service grants or scheduling authority are minted here.
+//! A child reaches the directories its command names and nothing else: no
+//! service and no scheduling authority passes on from here.
 
 use crate::num::NonZero;
 use crate::os::fd::{AsRawFd, FromRawFd};
+use crate::path::PathBuf;
 use crate::process::StdioPipes;
 use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sys::pal::{abi, cvt_errno};
@@ -58,14 +60,63 @@ const _: () = {
     assert!(offset_of!(Spawn, options) == 120);
 };
 
+// mlibc's NativeCommand, and the NativeBytes and NativeDir in it. mlibc
+// checks every string and refuses one no program could be given.
+#[repr(C)]
+struct Bytes {
+    ptr: *const u8,
+    len: usize,
+}
+
+impl Bytes {
+    fn of(bytes: &[u8]) -> Self {
+        Self { ptr: bytes.as_ptr(), len: bytes.len() }
+    }
+}
+
+#[repr(C)]
+struct Dir {
+    name: Bytes,
+    path: Bytes,
+    writes: u64,
+}
+
+#[repr(C)]
+struct Start {
+    args: *const Bytes,
+    arg_count: usize,
+    env: *const Bytes,
+    env_count: usize,
+    dirs: *const Dir,
+    dir_count: usize,
+    cwd: Bytes,
+    modes: u64,
+    event: u64,
+}
+
+const _: () = {
+    use crate::mem::{offset_of, size_of};
+    assert!(size_of::<Dir>() == 40);
+    assert!(size_of::<Start>() == 80);
+    assert!(offset_of!(Start, dirs) == 32);
+    assert!(offset_of!(Start, cwd) == 48);
+    assert!(offset_of!(Start, modes) == 64);
+};
+
+/// A directory of the parent's a command is given.
+pub struct DirGrant {
+    pub name: String,
+    pub path: PathBuf,
+    pub writes: bool,
+}
+
 unsafe extern "C" {
     fn __silica_sys_native_obj_new(kind: u32, bits: u8, slot: *mut u64) -> u64;
     fn __silica_sys_native_obj_destroy(handle: u64) -> i32;
-    fn __silica_sys_native_proc_spawn_stdio(
+    fn __silica_sys_native_proc_spawn_command(
         spec: *const Spawn,
+        command: *const Start,
         handle: *mut u64,
-        modes: u64,
-        event: u64,
         descriptors: *mut i32,
     ) -> i32;
     fn __silica_sys_native_proc_listen(
@@ -100,34 +151,10 @@ const NOTIFICATION: u32 = 7;
 const PIPE_MASK: u64 = 0b111;
 const EXIT: u64 = 1;
 const FAULT: u64 = 1 << 62;
-const OPTIONS_MAX: usize = 4096 - 2560 - 2;
 
 pub fn getpid() -> u32 {
     // SAFETY: reads only the current process's startup information.
     unsafe { abi::__silica_sys_getpid() as u32 }
-}
-
-// Startup options also name capabilities. Keep all data out of that
-// grammar, including whitespace, equals signs, empty arguments and bytes
-// outside UTF-8. mlibc decodes the record after grant initialization.
-fn word(out: &mut Vec<u8>, tag: u8, parts: &[&[u8]]) -> io::Result<()> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    if out.len() > OPTIONS_MAX - 2 {
-        return Err(io::Error::from_raw_os_error(abi::E2BIG));
-    }
-    out.extend([b' ', tag]);
-    for part in parts {
-        if part.contains(&0) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        if part.len() > OPTIONS_MAX.saturating_sub(out.len()) / 2 {
-            return Err(io::Error::from_raw_os_error(abi::E2BIG));
-        }
-        for &b in *part {
-            out.extend([HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
-        }
-    }
-    Ok(())
 }
 
 impl Command {
@@ -135,19 +162,24 @@ impl Command {
         self.image = Some((image, memory_bits));
     }
 
-    fn startup(&self) -> io::Result<Vec<u8>> {
-        let mut out = b"command-v1".to_vec();
-        for arg in &self.args {
-            word(&mut out, b'a', &[arg.as_encoded_bytes()])?;
-        }
-        for (key, value) in self.env.capture() {
-            let name = key.as_encoded_bytes();
-            if name.is_empty() || name.contains(&b'=') {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            word(&mut out, b'e', &[name, b"=", value.as_encoded_bytes()])?;
-        }
-        Ok(out)
+    pub fn grant_dir(&mut self, name: &str, path: PathBuf, writes: bool) {
+        self.dirs.push(DirGrant { name: name.to_owned(), path, writes });
+    }
+
+    /// `name=value` for every variable the child gets.
+    fn environment(&self) -> io::Result<Vec<Vec<u8>>> {
+        self.env
+            .capture()
+            .into_iter()
+            .map(|(name, value)| {
+                // Joined, a name with a "=" would be another name.
+                let name = name.as_encoded_bytes();
+                if name.is_empty() || name.contains(&b'=') {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                Ok([name, b"=", value.as_encoded_bytes()].concat())
+            })
+            .collect()
     }
 
     pub fn spawn(
@@ -155,9 +187,6 @@ impl Command {
         default: Stdio,
         needs_stdin: bool,
     ) -> io::Result<(Process, StdioPipes)> {
-        if self.cwd.is_some() {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
         // No raw descriptor ever crosses the boundary. mlibc lends a
         // frame for each pipe and verifies the inherited destinations.
         let stdin = if needs_stdin { &default } else { &Stdio::Null };
@@ -176,7 +205,19 @@ impl Command {
             }
         }
         let (image, mem_bits) = self.image.as_ref().ok_or(io::ErrorKind::Unsupported)?;
-        let options = self.startup()?;
+        let args: Vec<_> = self.args.iter().map(|a| Bytes::of(a.as_encoded_bytes())).collect();
+        let entries = self.environment()?;
+        let env: Vec<_> = entries.iter().map(|e| Bytes::of(e)).collect();
+        let dirs: Vec<_> = self
+            .dirs
+            .iter()
+            .map(|d| Dir {
+                name: Bytes::of(d.name.as_bytes()),
+                path: Bytes::of(d.path.as_os_str().as_encoded_bytes()),
+                writes: d.writes.into(),
+            })
+            .collect();
+        let cwd = self.cwd.as_ref().map(|path| Bytes::of(path.as_encoded_bytes()));
         if image.is_empty() {
             return Err(io::Error::from_raw_os_error(abi::ENOEXEC));
         }
@@ -203,17 +244,26 @@ impl Command {
             id: id.into(),
             exit_ep: endpoint.slot,
             fault_ep: endpoint.slot,
-            options: options.as_ptr(),
-            options_len: options.len(),
             ..Spawn::default()
+        };
+        let start = Start {
+            args: args.as_ptr(),
+            arg_count: args.len(),
+            env: env.as_ptr(),
+            env_count: env.len(),
+            dirs: dirs.as_ptr(),
+            dir_count: dirs.len(),
+            cwd: cwd.unwrap_or(Bytes { ptr: crate::ptr::null(), len: 0 }),
+            modes,
+            event: note,
         };
         let mut handle = 0;
         let mut fds = [-1; 3];
-        // SAFETY: mlibc borrows the spawn data for this call. The private
-        // endpoint and optional notification outlive the child. Both
+        // SAFETY: mlibc borrows both records and all they point to, which
+        // outlive this call, and keeps none of it. The private endpoint and optional notification outlive the child. Both
         // result slots are live and the descriptor array has three entries.
         cvt_errno(unsafe {
-            __silica_sys_native_proc_spawn_stdio(&spec, &mut handle, modes, note, fds.as_mut_ptr())
+            __silica_sys_native_proc_spawn_command(&spec, &start, &mut handle, fds.as_mut_ptr())
         })?;
         let [stdin, stdout, stderr] = fds.map(|fd| {
             // SAFETY: mlibc transfers each nonnegative descriptor once.

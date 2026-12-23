@@ -162,9 +162,22 @@ pub mod cap {
 /// Explicit executable authority for native children.
 #[stable(feature = "rust1", since = "1.0.0")]
 pub mod process {
+    use crate::path::Path;
     use crate::process::Command;
     use crate::sync::Arc;
     use crate::sys::AsInnerMut;
+
+    /// What a child may do in a directory it is given.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub enum DirAccess {
+        /// Read its files and list its directories.
+        #[stable(feature = "rust1", since = "1.0.0")]
+        Read,
+        /// Create, change and delete them as well.
+        #[stable(feature = "rust1", since = "1.0.0")]
+        ReadWrite,
+    }
 
     /// Silica-specific child configuration.
     #[stable(feature = "rust1", since = "1.0.0")]
@@ -174,28 +187,92 @@ pub mod process {
         ///
         /// The command name is only the child's first argument. Spawning
         /// never searches for or opens that name. The child shares the
-        /// parent's scheduling context and receives no application grants.
-        /// Retain its handle until termination. Dropping the handle releases
-        /// the child's resources and stops it if it is still running.
+        /// parent's scheduling context. Of the parent's files it is given
+        /// the directories named with [`grant_dir`] and no others, and it
+        /// has no other grants. Retain its handle until termination.
+        /// Dropping the handle releases the child's resources and stops it
+        /// if it is still running.
         ///
         /// Arguments and environment entries are data, even when their
         /// names resemble grants. Use [`Command::env_clear`] before adding
         /// entries when the child should not receive the parent environment.
-        /// The startup record must fit in the process information page.
+        /// Together with the names of the directories they can be 2 MiB
+        /// long; [`spawn`] fails with [`ArgumentListTooLong`] beyond that.
         ///
         /// Use [`Command::output`] to drain standard output and standard
         /// error together. Each piped stream uses a separate 16 KiB frame
         /// supplied by the parent. The default input is empty and the
-        /// default output goes to the log. Setting a working directory or
-        /// forwarding a file descriptor is unsupported.
+        /// default output goes to the log. Forwarding a file descriptor is
+        /// unsupported.
+        ///
+        /// [`grant_dir`]: CommandExt::grant_dir
+        /// [`spawn`]: Command::spawn
+        /// [`ArgumentListTooLong`]: crate::io::ErrorKind::ArgumentListTooLong
         #[stable(feature = "rust1", since = "1.0.0")]
         fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self;
+
+        /// Give the child the directory at `path`, with all that is in it,
+        /// as `/name`. It reaches nothing beside or above that directory,
+        /// and with [`DirAccess::Read`] it changes nothing in it.
+        ///
+        /// `name` is one path component that no other directory of this
+        /// command has, and a command has at most 32 of them. It may also
+        /// be the path of a directory inside another one the child is given
+        /// to read, to let it change just that: `"work"` to read and
+        /// `"work/target"` to change. Both have to be the same directories
+        /// in the parent's tree, or spawning fails with [`InvalidInput`].
+        /// It fails with [`PermissionDenied`] for [`DirAccess::ReadWrite`]
+        /// to a directory the parent can only read.
+        ///
+        /// [`Command::current_dir`] is a path in the parent's tree, like
+        /// every path a parent uses. The child starts in the same directory
+        /// by the child's name for it, and spawning fails with
+        /// [`PermissionDenied`] if it was not given that directory. Without
+        /// `current_dir` the child starts where the parent is if it was
+        /// given that, and in `/`, among its directories, if not.
+        ///
+        /// ```no_run
+        /// # #[cfg(target_os = "silica")]
+        /// # fn build(rustc: std::sync::Arc<[u8]>) -> std::io::Result<()> {
+        /// use std::os::silica::process::{CommandExt, DirAccess};
+        /// use std::process::Command;
+        ///
+        /// Command::new("rustc")
+        ///     .image(rustc, 30)
+        ///     .grant_dir("src", "/work/hello/src", DirAccess::Read)
+        ///     .grant_dir("out", "/work/hello/target", DirAccess::ReadWrite)
+        ///     .args(["/src/main.rs", "--out-dir", "/out"])
+        ///     .status()?;
+        /// # Ok(())
+        /// # }
+        /// ```
+        ///
+        /// [`InvalidInput`]: crate::io::ErrorKind::InvalidInput
+        /// [`PermissionDenied`]: crate::io::ErrorKind::PermissionDenied
+        #[stable(feature = "rust1", since = "1.0.0")]
+        fn grant_dir<P: AsRef<Path>>(
+            &mut self,
+            name: &str,
+            path: P,
+            access: DirAccess,
+        ) -> &mut Self;
     }
 
     #[stable(feature = "rust1", since = "1.0.0")]
     impl CommandExt for Command {
         fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self {
             self.as_inner_mut().set_image(executable, memory_bits);
+            self
+        }
+
+        fn grant_dir<P: AsRef<Path>>(
+            &mut self,
+            name: &str,
+            path: P,
+            access: DirAccess,
+        ) -> &mut Self {
+            let writes = access == DirAccess::ReadWrite;
+            self.as_inner_mut().grant_dir(name, path.as_ref().to_path_buf(), writes);
             self
         }
     }
