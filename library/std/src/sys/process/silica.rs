@@ -8,15 +8,14 @@
 use crate::ffi::OsStr;
 use crate::num::NonZero;
 use crate::os::fd::{AsRawFd, FromRawFd};
-use crate::os::silica::fs::MetadataExt;
 use crate::path::{Path, PathBuf};
 use crate::process::StdioPipes;
 use crate::sync::atomic::{AtomicU32, Ordering};
-use crate::sync::{Arc, Mutex};
+use crate::sync::Arc;
 use crate::sys::pal::{abi, cvt_errno};
 use crate::sys::{AsInner, FromInner};
 use crate::thread::{Builder, JoinHandle};
-use crate::{env, fmt, fs, io};
+use crate::{env, fmt, io};
 
 #[path = "portable.rs"]
 mod portable;
@@ -112,7 +111,7 @@ const _: () = {
 };
 
 /// An executable loaded once. The children started from it share its code
-/// and constants, so each keeps it until it has been destroyed.
+/// and constants, and mlibc keeps those for as long as one runs.
 #[derive(Clone)]
 pub struct Image(Arc<Prepared>);
 
@@ -120,40 +119,53 @@ struct Prepared(u64);
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        // SAFETY: the one owner of the handle, and no child is left that
-        // was started from it.
+        // SAFETY: the one owner of the handle.
         unsafe { __silica_sys_native_proc_prepare_free(self.0) };
     }
 }
 
 impl Image {
-    pub fn new(executable: &[u8]) -> io::Result<Self> {
+    fn loaded(load: impl FnOnce(*mut u64) -> i32) -> io::Result<Self> {
         let mut prepared = 0;
-        // SAFETY: borrowed for this call, which copies what it keeps.
-        cvt_errno(unsafe {
-            __silica_sys_native_proc_load(executable.as_ptr(), executable.len(), &mut prepared)
-        })?;
+        cvt_errno(load(&mut prepared))?;
         Ok(Self(Arc::new(Prepared(prepared))))
     }
 
+    pub fn new(executable: &[u8]) -> io::Result<Self> {
+        // SAFETY: borrowed for this call, which copies what it keeps.
+        Self::loaded(|prepared| unsafe {
+            __silica_sys_native_proc_load(executable.as_ptr(), executable.len(), prepared)
+        })
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
-        let path = crate::path::absolute(path)?;
-        let meta = fs::metadata(&path)?;
-        let version = [meta.volume(), meta.ino(), meta.len(), meta.modified_ns()];
-        let mut programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = programs.iter().position(|(p, v, _)| *p == path && *v == version) {
-            let found = programs.remove(at);
-            let image = found.2.clone();
-            programs.push(found);
-            return Ok(image);
-        }
-        programs.retain(|(p, ..)| *p != path);
-        let image = Self::new(&fs::read(&path)?)?;
-        if programs.len() == PROGRAMS_KEPT {
-            programs.remove(0);
-        }
-        programs.push((path, version, image.clone()));
-        Ok(image)
+        let path = path.as_os_str().as_encoded_bytes();
+        // SAFETY: borrowed for this call.
+        Self::loaded(|prepared| unsafe {
+            __silica_sys_native_proc_open(path.as_ptr(), path.len(), prepared)
+        })
+    }
+
+    /// The program a command names: at that path, or by that name in the
+    /// first directory of `search` that has it.
+    fn find(name: &OsStr, search: Option<&OsStr>) -> io::Result<Self> {
+        let name = name.as_encoded_bytes();
+        let search = search.unwrap_or_default().as_encoded_bytes();
+        // SAFETY: borrowed for this call.
+        let found = Self::loaded(|prepared| unsafe {
+            __silica_sys_native_proc_find(
+                name.as_ptr(),
+                name.len(),
+                search.as_ptr(),
+                search.len(),
+                prepared,
+            )
+        });
+        // This program was given no programs to run.
+        found.map_err(|e| match e.raw_os_error() {
+            Some(abi::ENOTSUP) => io::ErrorKind::Unsupported.into(),
+            _ => e,
+        })
     }
 }
 
@@ -165,28 +177,19 @@ pub struct DirGrant {
     pub access: u64,
 }
 
-/// The programs last opened, by path and which file was there. A build
-/// starts a few of them, each many times over.
-static PROGRAMS: Mutex<Vec<(PathBuf, [u64; 4], Image)>> = Mutex::new(Vec::new());
-const PROGRAMS_KEPT: usize = 3;
-
-/// Whether this program may start the one at `path` by its name.
-fn may_run(path: &Path) -> io::Result<()> {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    // SAFETY: borrowed for this call.
-    match unsafe { __silica_sys_native_may_run(bytes.as_ptr(), bytes.len()) } {
-        abi::ENOTSUP => Err(io::ErrorKind::Unsupported.into()),
-        error => cvt_errno(error),
-    }
-}
-
 unsafe extern "C" {
     fn __silica_sys_native_obj_new(kind: u32, bits: u8, slot: *mut u64) -> u64;
     fn __silica_sys_native_obj_destroy(handle: u64) -> i32;
     fn __silica_sys_native_proc_load(image: *const u8, len: usize, prepared: *mut u64) -> i32;
     fn __silica_sys_native_proc_needs_event(modes: u64, fds: *const i32) -> i32;
-    fn __silica_sys_native_may_run(path: *const u8, len: usize) -> i32;
-    safe fn __silica_sys_mem_available() -> u64;
+    fn __silica_sys_native_proc_open(path: *const u8, len: usize, prepared: *mut u64) -> i32;
+    fn __silica_sys_native_proc_find(
+        name: *const u8,
+        len: usize,
+        search: *const u8,
+        search_len: usize,
+        prepared: *mut u64,
+    ) -> i32;
     fn __silica_sys_native_proc_prepare_free(prepared: u64) -> i32;
     fn __silica_sys_native_proc_spawn_command(
         spec: *const Spawn,
@@ -246,36 +249,14 @@ impl Command {
         self.dirs.clear();
     }
 
-    /// The program this command names: at that path, or by that name in the
-    /// first directory of `PATH` that has it.
+    /// The program this command names, by the `PATH` its child gets.
     fn find_program(&self) -> io::Result<Image> {
-        let name = Path::new(&self.program);
-        if self.program.as_encoded_bytes().contains(&b'/') {
-            may_run(name)?;
-            return Image::open(name);
-        }
-        // Without any it is not a matter of where it looks.
-        if let Err(e) = may_run(Path::new("/"))
-            && e.kind() == io::ErrorKind::Unsupported
-        {
-            return Err(e);
-        }
         let changed = self.env.iter().find(|(name, _)| *name == OsStr::new("PATH"));
         let path = match changed {
             Some((_, value)) => value.map(OsStr::to_os_string),
             None => env::var_os("PATH").filter(|_| !self.env.does_clear()),
         };
-        let mut error = io::ErrorKind::NotFound.into();
-        for dir in path.iter().flat_map(|path| env::split_paths(path)) {
-            let path = dir.join(name);
-            match may_run(&path).and_then(|()| Image::open(&path)) {
-                Ok(image) => return Ok(image),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
-                Err(e) => error = e,
-            }
-        }
-        Err(error)
+        Image::find(&self.program, path.as_deref())
     }
 
     /// `name=value` for every variable the child gets.
@@ -321,15 +302,10 @@ impl Command {
             }
         }
         let (image, mem_bits) = match &self.image {
+            Some((_, 0)) => return Err(io::ErrorKind::InvalidInput.into()),
             Some((image, mem_bits)) => (image.clone(), *mem_bits),
-            None => {
-                let image = self.find_program()?;
-                // The child pays for all it does from this, and gives it
-                // back whole when it ends.
-                let half = __silica_sys_mem_available() / 2;
-                let mem_bits = half.checked_ilog2().ok_or(io::ErrorKind::OutOfMemory)?;
-                (image, mem_bits as u8)
-            }
+            // Half of what is free.
+            None => (self.find_program()?, 0),
         };
         let args: Vec<_> = self.args.iter().map(|a| Bytes::of(a.as_encoded_bytes())).collect();
         let entries = self.environment()?;
@@ -368,7 +344,6 @@ impl Command {
         let spec = Spawn {
             prepared: image.0.0,
             mem_bits,
-            aspace_bits: 17,
             id: id.into(),
             exit_ep: endpoint.slot,
             fault_ep: endpoint.slot,
@@ -400,7 +375,7 @@ impl Command {
             (fd >= 0).then(|| unsafe { ChildPipe::from_raw_fd(fd) })
         });
         let mut process =
-            Process { id, state: State::Running(Child { handle, endpoint, _image: image }) };
+            Process { id, state: State::Running(Child { handle, endpoint }) };
         if let Some(event) = event {
             // A reader must see EOF even if nobody calls wait, including
             // when the writer faults without closing its stream. Keep
@@ -442,8 +417,6 @@ impl Drop for Object {
 struct Child {
     handle: u64,
     endpoint: Object,
-    // Dropped after the child is destroyed, which `Child::drop` does.
-    _image: Image,
 }
 
 impl Child {
