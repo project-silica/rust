@@ -744,5 +744,9 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
         return Err(crate::sys::fs::common::NOT_FILE_ERROR);
     }
     let mut writer = fs::File::create(to)?;
-    io::copy(&mut reader, &mut writer)
+    let mut copied = 0;
+    match unsafe { abi::__silica_sys_copy(reader.as_raw_fd(), writer.as_raw_fd(), &mut copied) } {
+        abi::ENOTSUP => io::copy(&mut reader, &mut writer),
+        error => cvt_errno(error).map(|()| copied),
+    }
 }

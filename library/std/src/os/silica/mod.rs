@@ -162,9 +162,10 @@ pub mod cap {
 /// Explicit executable authority for native children.
 #[stable(feature = "rust1", since = "1.0.0")]
 pub mod process {
+    use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
     use crate::path::Path;
-    use crate::process::Command;
-    use crate::sys::AsInnerMut;
+    use crate::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+    use crate::sys::{AsInner, AsInnerMut, IntoInner};
     use crate::{fmt, io};
 
     /// An executable made ready to start: a static ELF program, checked and
@@ -304,6 +305,44 @@ pub mod process {
             self
         }
     }
+
+    macro_rules! impl_child_stream_fds {
+        ($($stream:ident)*) => {$(
+            #[stable(feature = "process_extensions", since = "1.2.0")]
+            impl AsRawFd for $stream {
+                #[inline]
+                fn as_raw_fd(&self) -> RawFd {
+                    self.as_inner().as_raw_fd()
+                }
+            }
+
+            #[stable(feature = "into_raw_os", since = "1.4.0")]
+            impl IntoRawFd for $stream {
+                #[inline]
+                fn into_raw_fd(self) -> RawFd {
+                    self.into_inner().into_raw_fd()
+                }
+            }
+
+            #[stable(feature = "io_safety", since = "1.63.0")]
+            impl AsFd for $stream {
+                #[inline]
+                fn as_fd(&self) -> BorrowedFd<'_> {
+                    self.as_inner().as_fd()
+                }
+            }
+
+            #[stable(feature = "io_safety", since = "1.63.0")]
+            impl From<$stream> for OwnedFd {
+                /// Takes ownership of the stream's file descriptor.
+                #[inline]
+                fn from(stream: $stream) -> OwnedFd {
+                    stream.into_inner().into_inner()
+                }
+            }
+        )*};
+    }
+    impl_child_stream_fds! { ChildStdin ChildStdout ChildStderr }
 }
 
 pub mod prelude {
