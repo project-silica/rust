@@ -29,7 +29,7 @@ use crate::core::builder::{
     apply_pgo, crate_description,
 };
 use crate::core::compiler::Compiler;
-use crate::core::config::toml::target::DefaultLinuxLinkerOverride;
+use crate::core::config::toml::target::{DefaultLinuxLinkerOverride, Target};
 use crate::core::config::{
     Allocator, CompilerBuiltins, DebuginfoLevel, LlvmLibunwind, RustcLto, TargetSelection,
 };
@@ -1437,8 +1437,13 @@ fn rustc_llvm_env(builder: &Builder<'_>, cargo: &mut Cargo, target: TargetSelect
         cargo.env("LLVM_OFFLOAD", "1");
     }
 
-    // This always has to be the host LLVM config, because it is executed by rustc_llvm
-    cargo.env("LLVM_CONFIG", builder.host_llvm_config());
+    // `rustc_llvm` executes this, so it has to run here: the host's, which describes this target's
+    // LLVM by the names of the two, or the one the configuration says does.
+    let llvm_config = match builder.config.target_config.get(&target) {
+        Some(Target { llvm_config: Some(config), .. }) => config.clone(),
+        _ => builder.host_llvm_config(),
+    };
+    cargo.env("LLVM_CONFIG", llvm_config);
 
     // Some LLVM linker flags (-L and -l) may be needed to link `rustc_llvm`. Its build script
     // expects these to be passed via the `LLVM_LINKER_FLAGS` env variable, separated by

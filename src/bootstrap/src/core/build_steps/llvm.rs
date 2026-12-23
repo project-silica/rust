@@ -165,7 +165,9 @@ pub fn prebuilt_llvm_output(builder: &Builder<'_>, target: TargetSelection) -> O
 
         return Some(LlvmOutput {
             llvm_config,
-            link_shared: llvm_link_shared(&builder.config),
+            // A compiler linked statically has nothing to load a shared LLVM with.
+            link_shared: llvm_link_shared(&builder.config)
+                && builder.crt_static(target) != Some(true),
             llvm_root_dir,
             kind: LlvmKind::External,
         });

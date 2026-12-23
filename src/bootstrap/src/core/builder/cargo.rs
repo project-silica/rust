@@ -29,6 +29,8 @@ const EXTRA_CHECK_CFGS: &[(Option<Mode>, &str, Option<&[&'static str]>)] = &[
     (Some(Mode::ToolStd), "bootstrap", None),
     (Some(Mode::ToolRustcPrivate), "rust_analyzer", None),
     (Some(Mode::ToolStd), "rust_analyzer", None),
+    // The stage 0 compiler does not know the system.
+    (Some(Mode::Rustc), "target_os", Some(&["silica"])),
     // Any library specific cfgs like `target_os`, `target_arch` should be put in
     // priority the `[lints.rust.unexpected_cfgs.check-cfg]` table
     // in the appropriate `library/{std,alloc,core}/Cargo.toml`
@@ -1134,6 +1136,14 @@ impl Builder<'_> {
 
             // For everything else, crate stability shouldn't matter, so don't set a flag.
             Mode::ToolBootstrap | Mode::ToolRustcPrivate | Mode::ToolStd | Mode::ToolTarget => {}
+        }
+
+        // The crates a host's own port of the compiler changes.
+        if matches!(mode, Mode::Rustc)
+            && let Some(t) = self.config.target_config.get(&target)
+            && let Some(ref config) = t.rustc_cargo_config
+        {
+            cargo.arg("--config").arg(config);
         }
 
         if let Some(x) = self.crt_static(target) {
