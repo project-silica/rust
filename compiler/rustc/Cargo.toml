@@ -10,7 +10,6 @@ edition = "2024"
 # crate is intended to be used by codegen backends, which may not be in-tree.
 rustc_codegen_ssa = { path = "../rustc_codegen_ssa" }
 
-rustc_driver = { path = "../rustc_driver" }
 rustc_driver_impl = { path = "../rustc_driver_impl" }
 
 rustc_public = { path = "../rustc_public" }
@@ -26,6 +25,10 @@ rustc_public_bridge = { path = "../rustc_public_bridge" }
 getrandom = "=0.3.3"
 wasi = "=0.14.2"
 
+
+# A static compiler has no use for the shared library.
+[target.'cfg(not(target_os = "silica"))'.dependencies]
+rustc_driver = { path = "../rustc_driver" }
 
 [dependencies.tikv-jemalloc-sys]
 version = "0.6.1"

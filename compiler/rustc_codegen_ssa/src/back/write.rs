@@ -1861,6 +1861,13 @@ fn start_executing_work<B: WriteBackendMethods>(
 #[must_use]
 pub(crate) struct WorkerFatalError;
 
+/// A thread for the backend to run on, with the stack most systems give a
+/// thread that names none. Some give less.
+fn backend_thread(name: String) -> std::thread::Builder {
+    let thread = std::thread::Builder::new().name(name);
+    if cfg!(target_os = "silica") { thread.stack_size(2 << 20) } else { thread }
+}
+
 fn spawn_work<'a, B: WriteBackendMethods>(
     cgcx: &CodegenContext,
     prof: &'a SelfProfilerRef,
@@ -1901,7 +1908,7 @@ fn spawn_work<'a, B: WriteBackendMethods>(
         };
         drop(coordinator_send.send(msg));
     };
-    std::thread::Builder::new().name(name).spawn(f).expect("failed to spawn work thread");
+    backend_thread(name).spawn(f).expect("failed to spawn work thread");
 }
 
 fn spawn_thin_lto_work<B: WriteBackendMethods>(
@@ -1943,7 +1950,7 @@ fn spawn_thin_lto_work<B: WriteBackendMethods>(
         };
         drop(coordinator_send.send(msg));
     };
-    std::thread::Builder::new().name(name).spawn(f).expect("failed to spawn work thread");
+    backend_thread(name).spawn(f).expect("failed to spawn work thread");
 }
 
 enum SharedEmitterMessage {

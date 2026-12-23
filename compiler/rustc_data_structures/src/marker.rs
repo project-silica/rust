@@ -44,6 +44,7 @@ impls_dyn_send_neg!(
     unix,
     target_os = "hermit",
     all(target_vendor = "fortanix", target_env = "sgx"),
+    target_os = "silica",
     target_os = "solid_asp3",
     target_os = "wasi",
     target_os = "xous"
@@ -125,6 +126,7 @@ impls_dyn_sync_neg!(
     unix,
     target_os = "hermit",
     all(target_vendor = "fortanix", target_env = "sgx"),
+    target_os = "silica",
     target_os = "solid_asp3",
     target_os = "wasi",
     target_os = "xous"
