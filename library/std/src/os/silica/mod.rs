@@ -164,8 +164,35 @@ pub mod cap {
 pub mod process {
     use crate::path::Path;
     use crate::process::Command;
-    use crate::sync::Arc;
     use crate::sys::AsInnerMut;
+    use crate::{fmt, io};
+
+    /// An executable made ready to start: a static ELF program, checked and
+    /// loaded once. Every command given a clone of it shares its code and
+    /// constants, so starting another costs only what it writes to.
+    ///
+    /// It holds memory of this program's until the last clone is dropped and
+    /// the last child started from it has ended and been waited for or
+    /// dropped.
+    #[derive(Clone)]
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub struct Image(crate::sys::process::Image);
+
+    impl Image {
+        /// Loads `executable`, the bytes of an ELF file, which are not used
+        /// after this returns.
+        #[stable(feature = "rust1", since = "1.0.0")]
+        pub fn new(executable: &[u8]) -> io::Result<Image> {
+            crate::sys::process::Image::new(executable).map(Image)
+        }
+    }
+
+    #[stable(feature = "rust1", since = "1.0.0")]
+    impl fmt::Debug for Image {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Image").finish_non_exhaustive()
+        }
+    }
 
     /// What a child may do in a directory it is given.
     #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -182,8 +209,8 @@ pub mod process {
     /// Silica-specific child configuration.
     #[stable(feature = "rust1", since = "1.0.0")]
     pub trait CommandExt {
-        /// Bind an immutable static ELF image and a memory grant of
-        /// `2^memory_bits` bytes from the parent to this command.
+        /// Bind an executable and a memory grant of `2^memory_bits` bytes
+        /// from the parent to this command.
         ///
         /// The command name is only the child's first argument. Spawning
         /// never searches for or opens that name. The child shares the
@@ -209,7 +236,7 @@ pub mod process {
         /// [`spawn`]: Command::spawn
         /// [`ArgumentListTooLong`]: crate::io::ErrorKind::ArgumentListTooLong
         #[stable(feature = "rust1", since = "1.0.0")]
-        fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self;
+        fn image(&mut self, executable: &Image, memory_bits: u8) -> &mut Self;
 
         /// Give the child the directory at `path`, with all that is in it,
         /// as `/name`. It reaches nothing beside or above that directory,
@@ -233,12 +260,13 @@ pub mod process {
         ///
         /// ```no_run
         /// # #[cfg(target_os = "silica")]
-        /// # fn build(rustc: std::sync::Arc<[u8]>) -> std::io::Result<()> {
-        /// use std::os::silica::process::{CommandExt, DirAccess};
+        /// # fn build() -> std::io::Result<()> {
+        /// use std::os::silica::process::{CommandExt, DirAccess, Image};
         /// use std::process::Command;
         ///
+        /// let rustc = Image::new(&std::fs::read("/bin/rustc")?)?;
         /// Command::new("rustc")
-        ///     .image(rustc, 30)
+        ///     .image(&rustc, 30)
         ///     .grant_dir("src", "/work/hello/src", DirAccess::Read)
         ///     .grant_dir("out", "/work/hello/target", DirAccess::ReadWrite)
         ///     .args(["/src/main.rs", "--out-dir", "/out"])
@@ -260,8 +288,8 @@ pub mod process {
 
     #[stable(feature = "rust1", since = "1.0.0")]
     impl CommandExt for Command {
-        fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self {
-            self.as_inner_mut().set_image(executable, memory_bits);
+        fn image(&mut self, executable: &Image, memory_bits: u8) -> &mut Self {
+            self.as_inner_mut().set_image(executable.0.clone(), memory_bits);
             self
         }
 

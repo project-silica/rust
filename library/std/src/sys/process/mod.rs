@@ -35,6 +35,8 @@ pub use env::CommandEnvs;
 pub use env::CommandResolvedEnvs;
 #[cfg(target_os = "linux")]
 pub use imp::PidFd;
+#[cfg(target_os = "silica")]
+pub use imp::Image;
 #[cfg(target_family = "unix")]
 pub use imp::getppid;
 pub use imp::{

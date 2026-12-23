@@ -1,4 +1,4 @@
-//! Children launched from an immutable image supplied by the caller.
+//! Children launched from an executable the caller prepared.
 //! A private endpoint per child carries its exit and kernel fault messages.
 //! A child reaches the directories its command names and nothing else: no
 //! service and no scheduling authority passes on from here.
@@ -7,6 +7,7 @@ use crate::num::NonZero;
 use crate::os::fd::{AsRawFd, FromRawFd};
 use crate::path::PathBuf;
 use crate::process::StdioPipes;
+use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sys::pal::{abi, cvt_errno};
 use crate::sys::{AsInner, FromInner};
@@ -103,6 +104,32 @@ const _: () = {
     assert!(offset_of!(Start, modes) == 64);
 };
 
+/// An executable loaded once. The children started from it share its code
+/// and constants, so each keeps it until it has been destroyed.
+#[derive(Clone)]
+pub struct Image(Arc<Prepared>);
+
+struct Prepared(u64);
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        // SAFETY: the one owner of the handle, and no child is left that
+        // was started from it.
+        unsafe { __silica_sys_native_proc_prepare_free(self.0) };
+    }
+}
+
+impl Image {
+    pub fn new(executable: &[u8]) -> io::Result<Self> {
+        let mut prepared = 0;
+        // SAFETY: borrowed for this call, which copies what it keeps.
+        cvt_errno(unsafe {
+            __silica_sys_native_proc_load(executable.as_ptr(), executable.len(), &mut prepared)
+        })?;
+        Ok(Self(Arc::new(Prepared(prepared))))
+    }
+}
+
 /// A directory of the parent's a command is given.
 pub struct DirGrant {
     pub name: String,
@@ -113,6 +140,8 @@ pub struct DirGrant {
 unsafe extern "C" {
     fn __silica_sys_native_obj_new(kind: u32, bits: u8, slot: *mut u64) -> u64;
     fn __silica_sys_native_obj_destroy(handle: u64) -> i32;
+    fn __silica_sys_native_proc_load(image: *const u8, len: usize, prepared: *mut u64) -> i32;
+    fn __silica_sys_native_proc_prepare_free(prepared: u64) -> i32;
     fn __silica_sys_native_proc_spawn_command(
         spec: *const Spawn,
         command: *const Start,
@@ -158,7 +187,7 @@ pub fn getpid() -> u32 {
 }
 
 impl Command {
-    pub fn set_image(&mut self, image: crate::sync::Arc<[u8]>, memory_bits: u8) {
+    pub fn set_image(&mut self, image: Image, memory_bits: u8) {
         self.image = Some((image, memory_bits));
     }
 
@@ -218,9 +247,6 @@ impl Command {
             })
             .collect();
         let cwd = self.cwd.as_ref().map(|path| Bytes::of(path.as_encoded_bytes()));
-        if image.is_empty() {
-            return Err(io::Error::from_raw_os_error(abi::ENOEXEC));
-        }
         // IDs are local to the parent. Never reuse one on overflow.
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let next = || {
@@ -237,8 +263,7 @@ impl Command {
         let event = (modes & PIPE_MASK != 0).then(|| Object::new(NOTIFICATION)).transpose()?;
         let note = event.as_ref().map_or(0, |object| object.slot);
         let spec = Spawn {
-            image: image.as_ptr(),
-            len: image.len(),
+            prepared: image.0.0,
             mem_bits: *mem_bits,
             aspace_bits: 17,
             id: id.into(),
@@ -269,7 +294,7 @@ impl Command {
             // SAFETY: mlibc transfers each nonnegative descriptor once.
             (fd >= 0).then(|| unsafe { ChildPipe::from_raw_fd(fd) })
         });
-        let mut process = Process { id, state: State::Running(Child { handle, endpoint }) };
+        let mut process = Process { id, state: State::Running(Child { handle, endpoint, _image: image.clone() }) };
         if let Some(event) = event {
             // A reader must see EOF even if nobody calls wait, including
             // when the writer faults without closing its stream. Keep
@@ -311,6 +336,8 @@ impl Drop for Object {
 struct Child {
     handle: u64,
     endpoint: Object,
+    // Dropped after the child is destroyed, which `Child::drop` does.
+    _image: Image,
 }
 
 impl Child {
