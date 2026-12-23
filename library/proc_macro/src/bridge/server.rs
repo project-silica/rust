@@ -97,7 +97,7 @@ macro_rules! define_dispatcher {
         $(fn $method:ident($($arg:ident: $arg_ty:ty),* $(,)?) $(-> $ret_ty:ty)?;)*
     ) => {
         impl<S: Server> Dispatcher<S> {
-            fn dispatch(&mut self, mut buf: Buffer) -> Buffer {
+            pub(super) fn dispatch(&mut self, mut buf: Buffer) -> Buffer {
                 let Dispatcher { handle_store, server } = self;
 
                 let mut reader = &buf[..];
@@ -258,7 +258,7 @@ fn run_server<
     strategy: &impl ExecutionStrategy,
     server: S,
     input: I,
-    run_client: extern "C" fn(BridgeConfig<'_>) -> Buffer,
+    client: &client::Client,
     force_show_panics: bool,
 ) -> Result<O, PanicMessage> {
     let mut dispatcher = Dispatcher { handle_store: HandleStore::new(), server };
@@ -269,7 +269,15 @@ fn run_server<
     (<ExpnGlobals<MarkedSpan<S>> as Mark>::mark(globals), input)
         .encode(&mut buf, &mut dispatcher.handle_store);
 
-    buf = strategy.run_bridge_and_client(&mut dispatcher, buf, run_client, force_show_panics);
+    #[cfg(target_os = "silica")]
+    if let Some(elsewhere) = client.elsewhere {
+        buf = elsewhere
+            .expand(&mut dispatcher, buf, force_show_panics)
+            .map_err(PanicMessage::String)?;
+        return Result::decode(&mut &buf[..], &mut dispatcher.handle_store);
+    }
+
+    buf = strategy.run_bridge_and_client(&mut dispatcher, buf, client.run, force_show_panics);
 
     Result::decode(&mut &buf[..], &mut dispatcher.handle_store)
 }
@@ -285,8 +293,7 @@ impl client::Client {
     where
         S: Server,
     {
-        let client::Client { run } = *self;
-        run_server(strategy, server, <MarkedTokenStream<S>>::mark(input), run, force_show_panics)
+        run_server(strategy, server, <MarkedTokenStream<S>>::mark(input), self, force_show_panics)
             .map(|s| <Option<MarkedTokenStream<S>>>::unmark(s).unwrap_or_default())
     }
 
@@ -301,12 +308,11 @@ impl client::Client {
     where
         S: Server,
     {
-        let client::Client { run } = *self;
         run_server(
             strategy,
             server,
             (<MarkedTokenStream<S>>::mark(input), <MarkedTokenStream<S>>::mark(input2)),
-            run,
+            self,
             force_show_panics,
         )
         .map(|s| <Option<MarkedTokenStream<S>>>::unmark(s).unwrap_or_default())

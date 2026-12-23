@@ -220,6 +220,9 @@ pub(crate) fn is_available() -> bool {
 #[derive(Copy, Clone)]
 pub struct Client {
     pub(super) run: extern "C" fn(BridgeConfig<'_>) -> Buffer,
+    /// Where the macro is if it is in another program.
+    #[cfg(target_os = "silica")]
+    pub(super) elsewhere: Option<super::silica::Elsewhere>,
 }
 
 fn maybe_install_panic_hook(force_show_panics: bool) {
@@ -284,6 +287,8 @@ impl Client {
             run: super::selfless_reify::reify_to_extern_c_fn_hrt_bridge(move |bridge| {
                 run_client(bridge, f)
             }),
+            #[cfg(target_os = "silica")]
+            elsewhere: None,
         }
     }
 
@@ -294,6 +299,8 @@ impl Client {
             run: super::selfless_reify::reify_to_extern_c_fn_hrt_bridge(move |bridge| {
                 run_client(bridge, |(input, input2)| f(input, input2))
             }),
+            #[cfg(target_os = "silica")]
+            elsewhere: None,
         }
     }
 }

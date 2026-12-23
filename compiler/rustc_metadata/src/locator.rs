@@ -996,12 +996,14 @@ pub fn get_proc_macros(
             .map_err(|err| io::Error::other(err.to_string()))?;
     let stable_crate_id = metadata.get_root().stable_crate_id();
 
-    let clients = crate::host_dylib::dlsym_proc_macros(path, stable_crate_id).map_err(|err| {
-        let (crate::DylibError::DlOpen(path, err) | crate::DylibError::DlSym(path, err)) = err;
-        io::Error::other(format!("{path}{err}"))
-    })?;
-
     let proc_macro_info = metadata.get_proc_macro_info();
+    let count = proc_macro_info.len();
+    let clients =
+        crate::host_dylib::dlsym_proc_macros(path, stable_crate_id, count).map_err(|err| {
+            let (crate::DylibError::DlOpen(path, err) | crate::DylibError::DlSym(path, err)) = err;
+            io::Error::other(format!("{path}{err}"))
+        })?;
+
     assert_eq!(proc_macro_info.len(), clients.len());
 
     Ok(clients.into_iter().copied().zip(proc_macro_info).collect())

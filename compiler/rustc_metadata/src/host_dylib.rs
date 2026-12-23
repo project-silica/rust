@@ -123,9 +123,23 @@ pub unsafe fn load_symbol_from_dylib<T: Copy>(
     Ok(*sym)
 }
 
+/// A program loads no code into itself here: the crate is a program of its own.
+#[cfg(target_os = "silica")]
+pub(crate) fn dlsym_proc_macros(
+    path: &Path,
+    _: StableCrateId,
+    count: usize,
+) -> Result<&'static [ProcMacroClient], DylibError> {
+    let path = try_canonicalize(path)
+        .map_err(|e| DylibError::DlOpen(path.display().to_string(), format!(": {e}")))?;
+    Ok(ProcMacroClient::of_program(path, count))
+}
+
+#[cfg(not(target_os = "silica"))]
 pub(crate) fn dlsym_proc_macros(
     path: &Path,
     stable_crate_id: StableCrateId,
+    _count: usize,
 ) -> Result<&'static [ProcMacroClient], DylibError> {
     let sym_name = rustc_session::generate_proc_macro_decls_symbol(stable_crate_id);
     debug!("trying to dlsym proc_macros {} for symbol `{}`", path.display(), sym_name);

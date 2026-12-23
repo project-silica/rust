@@ -310,6 +310,7 @@ fn configure_and_expand(
     });
 
     // Done with macro expansion!
+    rustc_expand::proc_macro::expansion_is_over();
 
     resolver.resolve_crate(&krate);
 

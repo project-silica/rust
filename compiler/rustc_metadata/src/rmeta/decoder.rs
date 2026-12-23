@@ -975,6 +975,10 @@ impl CrateRoot {
         self.proc_macro_data.is_some()
     }
 
+    pub(crate) fn proc_macro_count(&self) -> usize {
+        self.proc_macro_data.as_ref().map_or(0, |data| data.macros.num_elems)
+    }
+
     pub(crate) fn name(&self) -> Symbol {
         self.header.name
     }

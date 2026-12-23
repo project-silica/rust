@@ -130,6 +130,9 @@ pub fn filename_for_input(
 
 /// Checks if target supports crate_type as output
 pub fn invalid_output_for_target(sess: &Session, crate_type: CrateType) -> bool {
+    if sess.is_program(crate_type) {
+        return !sess.target.executables;
+    }
     if let CrateType::Cdylib | CrateType::Dylib | CrateType::ProcMacro = crate_type {
         if !sess.target.dynamic_linking {
             return true;
@@ -150,11 +153,5 @@ pub fn invalid_output_for_target(sess: &Session, crate_type: CrateType) -> bool 
     {
         return true;
     }
-    if let CrateType::Executable = crate_type
-        && !sess.target.executables
-    {
-        return true;
-    }
-
     false
 }

@@ -269,6 +269,13 @@ impl<'a> Visitor<'a> for CollectProcMacros<'a> {
 //              // ...
 //          ];
 //      }
+//
+// Where the crate is a program, the block has its entry as well:
+//
+//      #[rustc_main]
+//      fn main() {
+//          proc_macro::bridge::silica::main(_DECLS)
+//      }
 fn mk_decls(cx: &mut ExtCtxt<'_>, macros: &[ProcMacro]) -> Box<ast::Item> {
     let expn_id = cx.resolver.expansion_for_ast_pass(
         DUMMY_SP,
@@ -337,9 +344,10 @@ fn mk_decls(cx: &mut ExtCtxt<'_>, macros: &[ProcMacro]) -> Box<ast::Item> {
         })
         .collect();
 
+    let decls_name = Ident::new(sym::_DECLS, span);
     let mut decls_static = cx.item_static(
         span,
-        Ident::new(sym::_DECLS, span),
+        decls_name,
         cx.ty_ref(
             span,
             cx.ty(
@@ -360,9 +368,34 @@ fn mk_decls(cx: &mut ExtCtxt<'_>, macros: &[ProcMacro]) -> Box<ast::Item> {
         cx.attr_nested_word(sym::allow, sym::deprecated, span),
     ]);
 
-    let block = cx.expr_block(
-        cx.block(span, thin_vec![cx.stmt_item(span, krate), cx.stmt_item(span, decls_static)]),
-    );
+    let mut stmts = thin_vec![cx.stmt_item(span, krate), cx.stmt_item(span, decls_static)];
+
+    if cx.sess.proc_macros_are_programs() {
+        let run = cx.path(
+            span,
+            vec![proc_macro, bridge, Ident::new(sym::silica, span), Ident::new(sym::main, span)],
+        );
+        let run = cx.expr_call(span, cx.expr_path(run), thin_vec![cx.expr_ident(span, decls_name)]);
+        let unit = cx.ty(span, ast::TyKind::Tup(ThinVec::new()));
+        let main = ast::ItemKind::Fn(Box::new(ast::Fn {
+            defaultness: ast::Defaultness::Implicit,
+            sig: ast::FnSig {
+                decl: cx.fn_decl(ThinVec::new(), ast::FnRetTy::Ty(unit)),
+                header: ast::FnHeader::default(),
+                span,
+            },
+            ident: Ident::new(sym::main, span),
+            generics: ast::Generics::default(),
+            contract: None,
+            body: Some(cx.block(span, thin_vec![cx.stmt_expr(run)])),
+            define_opaque: None,
+            eii_impl: None,
+        }));
+        let main = cx.item(span, thin_vec![cx.attr_word(sym::rustc_main, span)], main);
+        stmts.push(cx.stmt_item(span, main));
+    }
+
+    let block = cx.expr_block(cx.block(span, stmts));
 
     let anon_constant = cx.item_const(
         span,
