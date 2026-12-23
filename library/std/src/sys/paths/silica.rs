@@ -1,7 +1,7 @@
 use crate::ffi::{CStr, OsStr, OsString, c_char};
 use crate::path::{self, PathBuf};
 use crate::sys::helpers::run_path_with_cstr;
-use crate::sys::pal::{abi, cvt_errno, unsupported};
+use crate::sys::pal::{abi, cvt_errno};
 use crate::{env, fmt, io, iter, slice};
 
 const PATH_SEPARATOR: u8 = b':';
@@ -80,8 +80,30 @@ impl fmt::Display for JoinPathsError {
 
 impl crate::error::Error for JoinPathsError {}
 
+/// The file this program was started from, by the name its parent gave it.
+///
+/// No service knows the path of a program: its parent read the file, and names
+/// it in the first argument. A name without a directory was looked for in
+/// `PATH`, as `Command` and `posix_spawnp` do.
 pub fn current_exe() -> io::Result<PathBuf> {
-    unsupported()
+    let is_file = |path: &PathBuf| path.metadata().is_ok_and(|m| m.is_file());
+    let named = |name: PathBuf| {
+        if name.as_os_str().as_encoded_bytes().contains(&b'/') {
+            return Some(name).filter(is_file);
+        }
+        let dirs = env::var_os("PATH")?;
+        env::split_paths(&dirs)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join(&name))
+            .find(is_file)
+    };
+    match env::args_os().next().map(PathBuf::from).and_then(named) {
+        Some(path) => path::absolute(path),
+        None => Err(io::const_error!(
+            io::ErrorKind::NotFound,
+            "no file has the name this program was started by"
+        )),
+    }
 }
 
 pub fn temp_dir() -> PathBuf {

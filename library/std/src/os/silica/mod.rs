@@ -331,6 +331,14 @@ pub mod process {
         /// [`image`]: CommandExt::image
         #[stable(feature = "rust1", since = "1.0.0")]
         fn grant_all_dirs(&mut self) -> &mut Self;
+
+        /// Give the child every directory this program was given, by the
+        /// same names, to read and not to change, in place of any named
+        /// before with [`grant_dir`].
+        ///
+        /// [`grant_dir`]: CommandExt::grant_dir
+        #[stable(feature = "rust1", since = "1.0.0")]
+        fn grant_all_dirs_to_read(&mut self) -> &mut Self;
     }
 
     #[stable(feature = "rust1", since = "1.0.0")]
@@ -356,7 +364,12 @@ pub mod process {
         }
 
         fn grant_all_dirs(&mut self) -> &mut Self {
-            self.as_inner_mut().grant_all_dirs();
+            self.as_inner_mut().grant_all_dirs(false);
+            self
+        }
+
+        fn grant_all_dirs_to_read(&mut self) -> &mut Self {
+            self.as_inner_mut().grant_all_dirs(true);
             self
         }
     }

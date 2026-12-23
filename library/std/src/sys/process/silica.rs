@@ -85,6 +85,14 @@ struct Dir {
     access: u64,
 }
 
+/// Whether a command gets the directories of this program's, as `Start` says.
+#[derive(Copy, Clone)]
+pub enum AllDirs {
+    No = 0,
+    AsTheyAre = 1,
+    ToRead = 2,
+}
+
 #[repr(C)]
 struct Start {
     args: *const Bytes,
@@ -240,12 +248,12 @@ impl Command {
     }
 
     pub fn grant_dir(&mut self, name: &str, path: PathBuf, access: u64) {
-        self.all_dirs = false;
+        self.all_dirs = AllDirs::No;
         self.dirs.push(DirGrant { name: name.to_owned(), path, access });
     }
 
-    pub fn grant_all_dirs(&mut self) {
-        self.all_dirs = true;
+    pub fn grant_all_dirs(&mut self, read_only: bool) {
+        self.all_dirs = if read_only { AllDirs::ToRead } else { AllDirs::AsTheyAre };
         self.dirs.clear();
     }
 
@@ -310,7 +318,10 @@ impl Command {
         let args: Vec<_> = self.args.iter().map(|a| Bytes::of(a.as_encoded_bytes())).collect();
         let entries = self.environment()?;
         let env: Vec<_> = entries.iter().map(|e| Bytes::of(e)).collect();
-        let all_dirs = self.all_dirs || (self.image.is_none() && self.dirs.is_empty());
+        let all_dirs = match self.all_dirs {
+            AllDirs::No if self.image.is_none() && self.dirs.is_empty() => AllDirs::AsTheyAre,
+            all_dirs => all_dirs,
+        };
         let dirs: Vec<_> = self
             .dirs
             .iter()
@@ -359,7 +370,7 @@ impl Command {
             cwd: cwd.unwrap_or(Bytes { ptr: crate::ptr::null(), len: 0 }),
             modes,
             event: note,
-            all_dirs: all_dirs.into(),
+            all_dirs: all_dirs as u64,
             fds: descriptors,
         };
         let mut handle = 0;

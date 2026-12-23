@@ -16,7 +16,7 @@ pub struct Command {
     #[cfg(target_os = "silica")]
     pub(super) dirs: Vec<super::DirGrant>,
     #[cfg(target_os = "silica")]
-    pub(super) all_dirs: bool,
+    pub(super) all_dirs: super::AllDirs,
     pub(super) program: OsString,
     pub(super) args: Vec<OsString>,
     pub(super) env: CommandEnv,
@@ -46,7 +46,7 @@ impl Command {
             #[cfg(target_os = "silica")]
             dirs: Vec::new(),
             #[cfg(target_os = "silica")]
-            all_dirs: false,
+            all_dirs: super::AllDirs::No,
             program: program.to_owned(),
             args: vec![program.to_owned()],
             env: Default::default(),
