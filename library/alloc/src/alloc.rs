@@ -119,7 +119,8 @@ unsafe impl core::alloc::StaticAllocator for Global {}
 ///
 /// Users of this function have to consider that in the future, allocators may be allowed to unwind.
 ///
-/// Calling [`Allocator::allocate`] on `Global` is preferred.
+/// This function is expected to be deprecated in favor of the `allocate` method
+/// of the [`Global`] type when it and the [`Allocator`] trait become stable.
 ///
 /// # Safety
 ///
@@ -694,17 +695,35 @@ pub mod __alloc_error_handler {
     // called via generated `__rust_alloc_error_handler` if there is no
     // `#[alloc_error_handler]`.
     #[rustc_std_internal_symbol]
-    pub unsafe fn __rdl_alloc_error_handler(size: usize, align: usize) -> ! {
+    pub unsafe fn __rdl_alloc_error_handler(size: usize, _align: usize) -> ! {
         core::panicking::panic_nounwind_fmt(
-            format_args!(
-                "memory allocation of {size} byte{size_s} (aligned to {align} byte{align_s}) failed",
-                size_s = if size == 1 { "" } else { "s" },
-                align_s = if align == 1 { "" } else { "s" },
-            ),
+            format_args!("memory allocation of {size} bytes failed"),
             /* force_no_backtrace */ false,
         )
     }
 }
+
+/// Allocator marker trait that is implemented only on `Global`, except when
+/// the allocator feature gate is enabled (in which case it is implemented
+/// for all allocators).
+///
+/// This is to prevent stable code from e.g. constructing `Arc<T, NotGlobal>`
+/// using the `From<Box<T, A>> for Arc<T, A>` impl.
+///
+/// Note that this trait cannot appear in specialization impls (even if not
+/// specialized on).
+///
+/// This trait should be used as a bound whenever a function constructing
+/// a type with an `#[unstable] A: Allocator = Global` parameter may be
+/// callable for `A != Global`.
+#[marker]
+#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+#[doc(hidden)]
+pub trait AllocatorNightly: Allocator {}
+
+#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+#[unstable_feature_bound(allocator_ext)]
+impl<A: Allocator + ?Sized> AllocatorNightly for A {}
 
 #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
 impl AllocatorNightly for Global {}

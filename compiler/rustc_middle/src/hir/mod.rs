@@ -80,10 +80,6 @@ impl ModuleItems {
         self.foreign_items.iter().copied()
     }
 
-    pub fn body_owners(&self) -> impl Iterator<Item = LocalDefId> {
-        self.body_owners.iter().copied()
-    }
-
     pub fn owners(&self) -> impl Iterator<Item = OwnerId> {
         self.add_root
             .then_some(CRATE_OWNER_ID)
@@ -112,42 +108,42 @@ impl ModuleItems {
         &self,
         f: impl Fn(LocalDefId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.nested_bodies[..], |&id| f(id))
+        try_par_for_each_in(&self.nested_bodies[..], |&&id| f(id))
     }
 
     pub fn par_items(
         &self,
         f: impl Fn(ItemId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.free_items[..], |&id| f(id))
+        try_par_for_each_in(&self.free_items[..], |&&id| f(id))
     }
 
     pub fn par_trait_items(
         &self,
         f: impl Fn(TraitItemId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.trait_items[..], |&id| f(id))
+        try_par_for_each_in(&self.trait_items[..], |&&id| f(id))
     }
 
     pub fn par_impl_items(
         &self,
         f: impl Fn(ImplItemId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.impl_items[..], |&id| f(id))
+        try_par_for_each_in(&self.impl_items[..], |&&id| f(id))
     }
 
     pub fn par_foreign_items(
         &self,
         f: impl Fn(ForeignItemId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.foreign_items[..], |&id| f(id))
+        try_par_for_each_in(&self.foreign_items[..], |&&id| f(id))
     }
 
     pub fn par_opaques(
         &self,
         f: impl Fn(LocalDefId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.opaques[..], |&id| f(id))
+        try_par_for_each_in(&self.opaques[..], |&&id| f(id))
     }
 }
 
@@ -248,7 +244,7 @@ impl<'tcx> TyCtxt<'tcx> {
                     // Addr-of, field projections, and LHS of assignment don't constitute reads.
                     // Assignment does call `drop_glue`, though, but its safety requirements are
                     // not the same.
-                    ExprKind::AddrOf(..) | ExprKind::Field(..) | ExprKind::RawHandle(..) => false,
+                    ExprKind::AddrOf(..) | ExprKind::Field(..) => false,
 
                     // Place-preserving expressions only constitute reads if their
                     // parent expression constitutes a read.
@@ -323,8 +319,7 @@ impl<'tcx> TyCtxt<'tcx> {
             | Node::Stmt(_)
             | Node::Item(Item { kind: ItemKind::Const(..) | ItemKind::Static(..), .. })
             | Node::TraitItem(TraitItem { kind: TraitItemKind::Const(..), .. })
-            | Node::ImplItem(ImplItem { kind: ImplItemKind::Const(..), .. })
-            | Node::Pat(Pat { kind: PatKind::Guard(..), .. }) => true,
+            | Node::ImplItem(ImplItem { kind: ImplItemKind::Const(..), .. }) => true,
 
             Node::TyPat(_) | Node::Pat(_) => {
                 self.dcx().span_delayed_bug(expr.span, "place expr not allowed in pattern");
@@ -358,6 +353,8 @@ impl<'tcx> TyCtxt<'tcx> {
             | Node::PreciseCapturingNonLifetimeArg(_)
             | Node::ConstArgExprField(_)
             | Node::OpaqueTy(_)
+            | Node::TestBinderForall(_)
+            | Node::TestBinderExists(_)
             | Node::TestBinderBoundTypeConstraint(_) => {
                 unreachable!("no sub-expr expected for {parent_node:?}")
             }
@@ -482,16 +479,16 @@ pub fn provide(providers: &mut Providers) {
         let node = tcx.hir_node_by_def_id(def_id);
         if let Some(body_id) = node.body_id() {
             tcx.arena.alloc_from_iter(tcx.hir_body_param_idents(body_id))
-        } else if let Node::ForeignItem(&ForeignItem {
-            kind: ForeignItemKind::Fn(_, params, _),
+        } else if let Node::TraitItem(&TraitItem {
+            kind: TraitItemKind::Fn(_, TraitFn::Required(idents)),
             ..
         })
-        | Node::TraitItem(&TraitItem {
-            kind: TraitItemKind::Fn(_, TraitFn::Required(params)),
+        | Node::ForeignItem(&ForeignItem {
+            kind: ForeignItemKind::Fn(_, idents, _),
             ..
         }) = node
         {
-            tcx.arena.alloc_from_iter(tcx.param_idents(params))
+            idents
         } else {
             span_bug!(
                 tcx.hir_span(tcx.local_def_id_to_hir_id(def_id)),

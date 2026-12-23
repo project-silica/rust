@@ -1,11 +1,11 @@
 pub fn f( //~ NOTE function defined here
     /// Comment
-    //~^ ERROR unused doc comment
-    //~| NOTE rustdoc does not generate documentation for function params
+    //~^ ERROR documentation comments cannot be applied to function parameters
+    //~| NOTE doc comments are not allowed here
     id: u8,
     /// Other
-    //~^ ERROR unused doc comment
-    //~| NOTE rustdoc does not generate documentation for function params
+    //~^ ERROR documentation comments cannot be applied to function parameters
+    //~| NOTE doc comments are not allowed here
     a: u8,
 ) {}
 

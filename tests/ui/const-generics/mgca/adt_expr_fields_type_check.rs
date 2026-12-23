@@ -1,4 +1,5 @@
-#![feature(gca_adts, gca_min_const_items, gca_macroless_args, adt_const_params)]
+#![feature(gca_min_const_items, gca_macroless_args, adt_const_params)]
+#![expect(incomplete_features)]
 
 #[derive(Eq, PartialEq, std::marker::ConstParamTy)]
 struct S1<T> {

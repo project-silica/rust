@@ -6,8 +6,7 @@
 
 pub mod bar {
     #![doc(test(no_crate_inject))]
-    //~^ ERROR duplicate `no_crate_inject` attribute
-    //~| WARN this was previously accepted by the compiler but is being phased out
+    //~^ ERROR can only be applied at the crate level
 
     #[doc(test(no_crate_inject))]
     //~^ ERROR can only be applied at the crate level

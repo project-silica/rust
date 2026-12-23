@@ -113,14 +113,6 @@ pub(crate) struct UnderscoreExprLhsAssign {
 }
 
 #[derive(Diagnostic)]
-#[diag("cannot take address of a temporary", code = E0745)]
-pub(crate) struct AddressOfTemporaryTaken {
-    #[primary_span]
-    #[label("temporary value")]
-    pub span: Span,
-}
-
-#[derive(Diagnostic)]
 #[diag("`await` is only allowed inside `async` functions and blocks", code = E0728)]
 pub(crate) struct AwaitOnlyInAsyncFnAndBlocks {
     #[primary_span]
@@ -406,28 +398,16 @@ pub(crate) struct MatchArmWithNoBody {
 pub(crate) struct NeverPatternWithBody {
     #[primary_span]
     #[label("this will never be executed")]
+    #[suggestion("remove this expression", code = "", applicability = "maybe-incorrect")]
     pub span: Span,
-    #[suggestion(
-        "remove the match arm body, leaving only the pattern",
-        code = "",
-        applicability = "maybe-incorrect",
-        style = "verbose"
-    )]
-    pub remove_span: Span,
 }
 
 #[derive(Diagnostic)]
 #[diag("a guard on a never pattern will never be run")]
 pub(crate) struct NeverPatternWithGuard {
     #[primary_span]
+    #[suggestion("remove this guard", code = "", applicability = "maybe-incorrect")]
     pub span: Span,
-    #[suggestion(
-        "remove the guard, leaving only the pattern",
-        code = "",
-        applicability = "maybe-incorrect",
-        style = "verbose"
-    )]
-    pub remove_span: Span,
 }
 
 #[derive(Diagnostic)]

@@ -19,6 +19,7 @@ use rustc_middle::thir::{
     Ascription, FieldPat, LocalVarId, Pat, PatKind, PatRange, PatRangeBoundary,
 };
 use rustc_middle::ty::adjustment::{PatAdjust, PatAdjustment};
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::layout::IntegerExt;
 use rustc_middle::ty::{
     self, CanonicalUserTypeAnnotation, LitToConstInput, Ty, TyCtxt, const_lit_matches_ty,
@@ -218,11 +219,11 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
         };
         let (min, max): (i128, u128) = match ty.kind() {
             ty::Int(ity) => {
-                let size = Integer::from_int_ty(&self.tcx, ity).size();
+                let size = Integer::from_int_ty(&self.tcx, *ity).size();
                 (size.signed_int_min(), size.signed_int_max() as u128)
             }
             ty::Uint(uty) => {
-                let size = Integer::from_uint_ty(&self.tcx, uty).size();
+                let size = Integer::from_uint_ty(&self.tcx, *uty).size();
                 (0, size.unsigned_int_max())
             }
             _ => {
@@ -387,11 +388,11 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
                     match pinnedness {
                         hir::Pinnedness::Pinned
                             if let Some(pty) = ty.pinned_ty()
-                                && let ty::Ref(_, rty, _) = pty.kind() =>
+                                && let &ty::Ref(_, rty, _) = pty.kind() =>
                         {
                             thir_pat_ty = rty;
                         }
-                        hir::Pinnedness::Not if let ty::Ref(_, rty, _) = ty.kind() => {
+                        hir::Pinnedness::Not if let &ty::Ref(_, rty, _) = ty.kind() => {
                             thir_pat_ty = rty;
                         }
                         _ => bug!("`ref {}` has wrong type {}", ident, ty),
@@ -549,7 +550,7 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
                             return Box::new(Pat {
                                 ty,
                                 span,
-                                kind: PatKind::Error(e),
+                                kind: PatKind::Error(*e),
                                 extra: None,
                             });
                         }

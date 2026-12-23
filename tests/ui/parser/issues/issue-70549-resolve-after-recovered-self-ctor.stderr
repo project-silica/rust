@@ -1,3 +1,9 @@
+error: expected identifier, found keyword `Self`
+  --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:4:17
+   |
+LL |     fn foo(&mur Self) {}
+   |                 ^^^^ expected identifier, found keyword
+
 error: expected one of `:`, `@`, or `|`, found keyword `Self`
   --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:4:17
    |
@@ -11,7 +17,7 @@ LL +     fn foo(&mut Self) {}
    |
 
 error: unexpected lifetime `'static` in pattern
-  --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:6:13
+  --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:8:13
    |
 LL |     fn bar(&'static mur Self) {}
    |             ^^^^^^^
@@ -22,8 +28,14 @@ LL -     fn bar(&'static mur Self) {}
 LL +     fn bar(&mur Self) {}
    |
 
+error: expected identifier, found keyword `Self`
+  --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:8:25
+   |
+LL |     fn bar(&'static mur Self) {}
+   |                         ^^^^ expected identifier, found keyword
+
 error: expected one of `:`, `@`, or `|`, found keyword `Self`
-  --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:6:25
+  --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:8:25
    |
 LL |     fn bar(&'static mur Self) {}
    |                         ^^^^ expected one of `:`, `@`, or `|`
@@ -35,7 +47,7 @@ LL +     fn bar(&'static mut Self) {}
    |
 
 error: expected one of `:`, `@`, or `|`, found keyword `Self`
-  --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:10:17
+  --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:14:17
    |
 LL |     fn baz(&mur Self @ _) {}
    |                 ^^^^ expected one of `:`, `@`, or `|`
@@ -46,5 +58,18 @@ LL -     fn baz(&mur Self @ _) {}
 LL +     fn baz(&mut Self @ _) {}
    |
 
-error: aborting due to 4 previous errors
+error[E0533]: expected unit struct, found self constructor `Self`
+  --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:4:17
+   |
+LL |     fn foo(&mur Self) {}
+   |                 ^^^^ not a unit struct
 
+error[E0533]: expected unit struct, found self constructor `Self`
+  --> $DIR/issue-70549-resolve-after-recovered-self-ctor.rs:8:25
+   |
+LL |     fn bar(&'static mur Self) {}
+   |                         ^^^^ not a unit struct
+
+error: aborting due to 8 previous errors
+
+For more information about this error, try `rustc --explain E0533`.

@@ -24,7 +24,7 @@ impl fmt::Debug for ty::TraitDef {
         ty::tls::with(|tcx| {
             with_no_trimmed_paths!({
                 let s = FmtPrinter::print_string(tcx, Namespace::TypeNS, |p| {
-                    p.print_def_path(self.def_id, ty::GenericArgs::empty())
+                    p.print_def_path(self.def_id, &[])
                 })?;
                 f.write_str(&s)
             })
@@ -37,7 +37,7 @@ impl<'tcx> fmt::Debug for ty::AdtDef<'tcx> {
         ty::tls::with(|tcx| {
             with_no_trimmed_paths!({
                 let s = FmtPrinter::print_string(tcx, Namespace::TypeNS, |p| {
-                    p.print_def_path(self.did(), ty::GenericArgs::empty())
+                    p.print_def_path(self.did(), &[])
                 })?;
                 f.write_str(&s)
             })
@@ -81,7 +81,7 @@ impl fmt::Debug for ty::LateParamRegionKind {
 
 impl<'tcx> fmt::Debug for Ty<'tcx> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        with_no_trimmed_paths!(fmt::Debug::fmt(&self.kind(), f))
+        with_no_trimmed_paths!(fmt::Debug::fmt(self.kind(), f))
     }
 }
 
@@ -122,6 +122,7 @@ impl<'tcx> fmt::Debug for ty::consts::Expr<'tcx> {
             }
             ty::ExprKind::FunctionCall => {
                 let (func_ty, func, args) = self.call_args();
+                let args = args.collect::<Vec<_>>();
                 write!(f, "({:?}: {:?})(", func, func_ty)?;
                 for arg in args.iter().rev().skip(1).rev() {
                     write!(f, "{:?}, ", arg)?;
@@ -217,7 +218,6 @@ TrivialTypeTraversalImpls! {
     rustc_ast::InlineAsmOptions,
     rustc_ast::InlineAsmTemplatePiece,
     rustc_attr_ir::AttributeKind,
-    rustc_attr_ir::UnrollAttr,
     rustc_hir::CoroutineKind,
     rustc_hir::HirId,
     rustc_hir::MatchSource,
@@ -331,7 +331,7 @@ impl<'tcx> TypeSuperFoldable<TyCtxt<'tcx>> for Ty<'tcx> {
         self,
         folder: &mut F,
     ) -> Result<Self, F::Error> {
-        let kind = match *self.kind_ref() {
+        let kind = match *self.kind() {
             ty::RawPtr(ty, mutbl) => ty::RawPtr(ty.try_fold_with(folder)?, mutbl),
             ty::Array(typ, sz) => ty::Array(typ.try_fold_with(folder)?, sz.try_fold_with(folder)?),
             ty::Slice(typ) => ty::Slice(typ.try_fold_with(folder)?),
@@ -370,16 +370,13 @@ impl<'tcx> TypeSuperFoldable<TyCtxt<'tcx>> for Ty<'tcx> {
             | ty::Placeholder(..)
             | ty::Never
             | ty::Foreign(..) => return Ok(self),
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         };
 
-        Ok(if *self.kind_ref() == kind { self } else { folder.cx().mk_ty_from_kind(kind) })
+        Ok(if *self.kind() == kind { self } else { folder.cx().mk_ty_from_kind(kind) })
     }
 
     fn super_fold_with<F: TypeFolder<TyCtxt<'tcx>>>(self, folder: &mut F) -> Self {
-        let kind = match *self.kind_ref() {
+        let kind = match *self.kind() {
             ty::RawPtr(ty, mutbl) => ty::RawPtr(ty.fold_with(folder), mutbl),
             ty::Array(typ, sz) => ty::Array(typ.fold_with(folder), sz.fold_with(folder)),
             ty::Slice(typ) => ty::Slice(typ.fold_with(folder)),
@@ -398,9 +395,6 @@ impl<'tcx> TypeSuperFoldable<TyCtxt<'tcx>> for Ty<'tcx> {
             ty::CoroutineClosure(did, args) => ty::CoroutineClosure(did, args.fold_with(folder)),
             ty::Alias(is_rigid, data) => ty::Alias(is_rigid, data.fold_with(folder)),
             ty::Pat(ty, pat) => ty::Pat(ty.fold_with(folder), pat.fold_with(folder)),
-            ty::View(tid, args, fields) => {
-                ty::View(tid, args.fold_with(folder), fields.fold_with(folder))
-            }
 
             ty::Bool
             | ty::Char
@@ -417,13 +411,13 @@ impl<'tcx> TypeSuperFoldable<TyCtxt<'tcx>> for Ty<'tcx> {
             | ty::Foreign(..) => return self,
         };
 
-        if *self.kind_ref() == kind { self } else { folder.cx().mk_ty_from_kind(kind) }
+        if *self.kind() == kind { self } else { folder.cx().mk_ty_from_kind(kind) }
     }
 }
 
 impl<'tcx> TypeSuperVisitable<TyCtxt<'tcx>> for Ty<'tcx> {
     fn super_visit_with<V: TypeVisitor<TyCtxt<'tcx>>>(&self, visitor: &mut V) -> V::Result {
-        match self.kind_ref() {
+        match self.kind() {
             ty::RawPtr(ty, _mutbl) => ty.visit_with(visitor),
             ty::Array(typ, sz) => {
                 try_visit!(typ.visit_with(visitor));
@@ -468,11 +462,6 @@ impl<'tcx> TypeSuperVisitable<TyCtxt<'tcx>> for Ty<'tcx> {
             | ty::Param(..)
             | ty::Never
             | ty::Foreign(..) => V::Result::output(),
-
-            ty::View(_, args, fields) => {
-                try_visit!(args.visit_with(visitor));
-                fields.visit_with(visitor)
-            }
         }
     }
 }

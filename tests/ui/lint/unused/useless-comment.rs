@@ -11,16 +11,13 @@ macro_rules! mac {
 mac!();
 
 /// a //~ ERROR unused doc comment
-#[doc(test(attr(allow(dead_code))))]
-//~^ ERROR `doc` attribute cannot be used on
-//~| WARN previously accepted
+#[doc(test(attr(allow(dead_code))))] //~ ERROR unused doc comment
 unsafe extern "C" { }
 
 fn foo() {
     /// a //~ ERROR unused doc comment
     #[doc(test(attr(allow(dead_code))))]
-    //~^ ERROR `doc` attribute cannot be used on
-    //~| WARN previously accepted
+    //~^ ERROR unused doc comment
     let x = 12;
 
     /// multi-line //~ ERROR unused doc comment
@@ -30,8 +27,7 @@ fn foo() {
         /// c //~ ERROR unused doc comment
         1 => {},
         #[doc(test(attr(allow(dead_code))))]
-        //~^ ERROR `doc` attribute cannot be used on
-        //~| WARN previously accepted
+        //~^ ERROR unused doc comment
         _ => {}
     }
 
@@ -46,8 +42,7 @@ fn foo() {
     mac!();
 
     #[doc(test(attr(allow(dead_code))))]
-    //~^ ERROR `doc` attribute cannot be used on
-    //~| WARN previously accepted
+    //~^ ERROR unused doc comment
     let x = /** comment */ 47; //~ ERROR unused doc comment
 
     /// dox //~ ERROR unused doc comment

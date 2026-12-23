@@ -2,13 +2,12 @@
 
 use rustc_abi::FieldIdx;
 use rustc_ast::{AsmMacro, InlineAsmOptions};
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashMap;
-use rustc_data_structures::thin_vec::ThinVec;
 use rustc_hir as hir;
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_middle::mir::*;
 use rustc_middle::thir::*;
-use rustc_middle::ty::{self, CanonicalUserTypeAnnotation, Intrinsic, Ty};
+use rustc_middle::ty::{self, CanonicalUserTypeAnnotation, Ty};
 use rustc_span::{DUMMY_SP, Spanned, span_bug, sym};
 use rustc_trait_selection::infer::InferCtxtExt;
 use tracing::{debug, instrument};
@@ -238,18 +237,10 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     // Execute the body, branching back to the test.
                     let body_block_end = this.expr_into_dest(tmp, body_block, body).into_block();
 
-                    let loop_hint_attrs = this
-                        .thir
-                        .loop_hint_attrs
-                        .get(&expr_id)
-                        .map(|attrs| attrs.clone())
-                        .unwrap_or_else(|| ThinVec::new());
-                    this.cfg.goto_with_hints(
-                        body_block_end,
-                        source_info,
-                        loop_block,
-                        loop_hint_attrs,
-                    );
+                    let goto = this.cfg.goto(body_block_end, source_info, loop_block);
+                    if let Some(attrs) = this.thir.attributes.get(&expr_id) {
+                        goto.attributes = attrs.clone();
+                    }
 
                     // Loops are only exited by `break` expressions.
                     None
@@ -331,7 +322,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                         scrutinee_span,
                         &scrutinee_place_builder,
                         match_start_span,
-                        &patterns,
+                        patterns,
                         Exhaustive::Yes,
                     );
 
@@ -405,12 +396,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             // Some intrinsics are handled here because they desperately want to avoid introducing
             // unnecessary copies.
             ExprKind::Call { ty, fun, ref args, .. }
-                if let ty::FnDef(def_id, generic_args) = ty.kind()
+                if let ty::FnDef(def_id, generic_args) = *ty.kind()
                     && let Some(intrinsic) = this.tcx.intrinsic(def_id)
-                    && matches!(
-                        intrinsic.name,
-                        Intrinsic::Rustc(sym::write_via_move | sym::write_box_via_move)
-                    ) =>
+                    && matches!(intrinsic.name, sym::write_via_move | sym::write_box_via_move) =>
             {
                 let generic_args = generic_args.no_bound_vars().unwrap();
                 // We still have to evaluate the callee expression as normal (but we don't care
@@ -418,10 +406,11 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 let _fun = unpack!(block = this.as_local_operand(block, fun));
 
                 match intrinsic.name {
-                    Intrinsic::Rustc(sym::write_via_move) => {
+                    sym::write_via_move => {
                         // `write_via_move(ptr, val)` becomes `*ptr = val` but without any dropping.
 
-                        // The destination must have unit type.
+                        // The destination must have unit type (so we don't actually have to store anything
+                        // into it).
                         assert!(destination.ty(&this.local_decls, this.tcx).ty.is_unit());
 
                         // Compile this to an assignment of the argument into the destination.
@@ -433,11 +422,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                             span_bug!(expr_span, "invalid write_via_move call")
                         };
                         let ptr_deref = ptr.project_deeper(&[ProjectionElem::Deref], this.tcx);
-                        unpack!(block = this.expr_into_dest(ptr_deref, block, val));
-                        this.cfg.push_assign_unit(block, source_info, destination, this.tcx);
-                        block.unit()
+                        this.expr_into_dest(ptr_deref, block, val)
                     }
-                    Intrinsic::Rustc(sym::write_box_via_move) => {
+                    sym::write_box_via_move => {
                         // The signature is:
                         // `fn write_box_via_move<T>(b: Box<MaybeUninit<T>>, val: T) -> Box<MaybeUninit<T>>`.
                         // `write_box_via_move(b, val)` becomes
@@ -785,7 +772,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                             this.cfg.terminate(
                                 target,
                                 source_info,
-                                TerminatorKind::goto(destination_block),
+                                TerminatorKind::Goto { target: destination_block },
                             );
 
                             mir::InlineAsmOperand::Label { target_index }

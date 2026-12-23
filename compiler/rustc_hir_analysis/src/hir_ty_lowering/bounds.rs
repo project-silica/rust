@@ -10,8 +10,8 @@ use rustc_hir::PolyTraitRef;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{
-    self as ty, IncludeSizedImplicitBounds, IsSuggestable, Ty, TyCtxt, TypeSuperVisitable,
-    TypeVisitable, TypeVisitableExt, TypeVisitor, Upcast,
+    self as ty, IsSuggestable, Ty, TyCtxt, TypeSuperVisitable, TypeVisitable, TypeVisitableExt,
+    TypeVisitor, Upcast,
 };
 use rustc_span::{ErrorGuaranteed, Ident, Span, bug, kw};
 use rustc_trait_selection::traits;
@@ -138,29 +138,6 @@ fn add_trait_bound<'tcx>(
 }
 
 impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
-    /// Adds implicit sizedness, and in the future `Move` and `Forget`, and default trait bounds.
-    pub(crate) fn add_implicit_bounds(
-        &self,
-        bounds: &mut Vec<(ty::Clause<'tcx>, Span)>,
-        self_ty: Ty<'tcx>,
-        hir_bounds: &[hir::GenericBound<'_>],
-        context: ImpliedBoundsContext<'tcx>,
-        span: Span,
-        // Sized is treated slightly more specially than the other implicit bounds.
-        include_sized: IncludeSizedImplicitBounds,
-    ) {
-        // Skip adding any default bounds if `#![rustc_no_implicit_bounds]`
-        if find_attr!(self.tcx(), crate, RustcNoImplicitBounds) {
-            return;
-        }
-
-        self.add_default_traits(bounds, self_ty, hir_bounds, context, span);
-
-        if let IncludeSizedImplicitBounds::Yes = include_sized {
-            self.add_implicit_sizedness_bounds(bounds, self_ty, hir_bounds, context, span);
-        }
-    }
-
     /// Adds sizedness bounds to a trait, trait alias, parameter, opaque type or associated type.
     ///
     /// - On parameters, opaque type and associated types, add default `Sized` bound if no explicit
@@ -169,7 +146,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
     ///   bounds are present.
     /// - On parameters, opaque type, associated types and trait aliases, add a `MetaSized` bound if
     ///   a `?Sized` bound is present.
-    fn add_implicit_sizedness_bounds(
+    pub(crate) fn add_implicit_sizedness_bounds(
         &self,
         bounds: &mut Vec<(ty::Clause<'tcx>, Span)>,
         self_ty: Ty<'tcx>,
@@ -178,6 +155,11 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         span: Span,
     ) {
         let tcx = self.tcx();
+
+        // Skip adding any default bounds if `#![rustc_no_implicit_bounds]`
+        if find_attr!(tcx, crate, RustcNoImplicitBounds) {
+            return;
+        }
 
         let meta_sized_did = tcx.require_lang_item(LangItem::MetaSized, span);
         let pointee_sized_did = tcx.require_lang_item(LangItem::PointeeSized, span);
@@ -226,7 +208,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         }
     }
 
-    fn add_default_traits(
+    pub(crate) fn add_default_traits(
         &self,
         bounds: &mut Vec<(ty::Clause<'tcx>, Span)>,
         self_ty: Ty<'tcx>,
@@ -242,7 +224,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
     /// Add a `experimental_default_bounds` bound to the `bounds` if appropriate.
     ///
     /// Doesn't add the bound if the HIR bounds contain any of `Trait`, `?Trait` or `!Trait`.
-    fn add_default_trait(
+    pub(crate) fn add_default_trait(
         &self,
         trait_: LangItem,
         bounds: &mut Vec<(ty::Clause<'tcx>, Span)>,
@@ -262,10 +244,21 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         }
 
         if let Some(trait_did) = tcx.lang_items().get(trait_)
-            && !collect_bounds(hir_bounds, context, trait_did).any()
+            && self.should_add_default_traits(trait_did, hir_bounds, context)
         {
             add_trait_bound(tcx, bounds, self_ty, trait_did, span);
         }
+    }
+
+    /// Returns `true` if default trait bound should be added.
+    fn should_add_default_traits(
+        &self,
+        trait_def_id: DefId,
+        hir_bounds: &[hir::GenericBound<'_>],
+        context: ImpliedBoundsContext<'tcx>,
+    ) -> bool {
+        let collected = collect_bounds(hir_bounds, context, trait_def_id);
+        !find_attr!(self.tcx(), crate, RustcNoImplicitBounds) && !collected.any()
     }
 
     pub(crate) fn require_bound_to_relax_default_trait(
@@ -276,8 +269,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         let tcx = self.tcx();
 
         if let Res::Def(DefKind::Trait, def_id) = trait_ref.path.res
-            && (tcx.is_lang_item(def_id, LangItem::Sized)
-                || tcx.is_implicit_trait(def_id, IncludeSizedImplicitBounds::No))
+            && (tcx.is_lang_item(def_id, LangItem::Sized) || tcx.is_default_trait(def_id))
         {
             return;
         }
@@ -424,7 +416,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
             // Otherwise, we have to walk through the supertraits to find
             // one that does define it.
             self.probe_single_bound_for_assoc_item(
-                || traits::supertraits(tcx, trait_ref).map(ty::Unnormalized::skip_norm_wip),
+                || traits::supertraits(tcx, trait_ref),
                 AssocItemQSelf::Trait(trait_ref.def_id()),
                 assoc_tag,
                 constraint.ident,
@@ -805,7 +797,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         // Next, we need to check that the return-type notation is being used on
         // an RPITIT (return-position impl trait in trait) or AFIT (async fn in trait).
         let output = tcx.fn_sig(item_def_id).skip_binder().output();
-        let output = if let ty::Alias(_, alias_ty) = output.skip_binder().kind()
+        let output = if let ty::Alias(_, alias_ty) = *output.skip_binder().kind()
             && let ty::AliasTy { kind: ty::Projection { def_id: projection_def_id }, .. } = alias_ty
             && tcx.is_impl_trait_in_trait(projection_def_id)
         {
@@ -936,7 +928,7 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for GenericParamAndBoundVarCollector<'_, 't
             ty::Param(param) => {
                 self.params.insert(param.index);
             }
-            ty::Bound(ty::BoundVarIndexKind::Bound(db), bt) if db >= self.depth => {
+            ty::Bound(ty::BoundVarIndexKind::Bound(db), bt) if *db >= self.depth => {
                 self.vars.insert(match bt.kind {
                     ty::BoundTyKind::Param(def_id) => def_id,
                     ty::BoundTyKind::Anon => {

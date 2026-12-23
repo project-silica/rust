@@ -1,12 +1,13 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt::{self, Display, Write as _};
+use std::hash::{Hash, Hasher};
 use std::iter;
 
 use askama::Template;
 use rustc_abi::VariantIdx;
 use rustc_ast::join_path_syms;
-use rustc_attr_ir::NotableTraitColor;
 use rustc_data_structures::fx::{FxHashMap, FxIndexMap, FxIndexSet};
 use rustc_hir as hir;
 use rustc_hir::def::{CtorKind, MacroKinds};
@@ -14,7 +15,7 @@ use rustc_hir::def_id::DefId;
 use rustc_index::IndexVec;
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::hygiene::MacroKind;
-use rustc_span::symbol::Symbol;
+use rustc_span::symbol::{Symbol, sym};
 use tracing::{debug, info};
 
 use super::type_layout::document_type_layout;
@@ -22,11 +23,11 @@ use super::{
     AssocItemLink, AssocItemRender, Context, ImplRenderingParameters, RenderMode,
     collect_paths_for_type, document, ensure_trailing_slash, get_filtered_impls_for_reference,
     item_ty_to_section, notable_traits_button, notable_traits_json, render_all_impls,
-    render_assoc_item, render_assoc_items, render_assoc_items_with_aliased_type,
-    render_attributes_in_code, render_impl, render_repr_attribute_in_code, render_rightside,
-    render_stability_since_raw, render_stability_since_raw_with_extra, write_section_heading,
+    render_assoc_item, render_assoc_items, render_attributes_in_code, render_impl,
+    render_repr_attribute_in_code, render_rightside, render_stability_since_raw,
+    render_stability_since_raw_with_extra, write_section_heading,
 };
-use crate::clean::{self, ItemKind};
+use crate::clean;
 use crate::config::ModuleSorting;
 use crate::display::{Joined as _, MaybeDisplay as _};
 use crate::formats::Impl;
@@ -57,8 +58,8 @@ struct NotableTraitBadgeVars {
     full_path: String,
     /// Relative URL to the trait page, or `None` when not linkable.
     href: Option<String>,
-    /// Name of the `.notable-trait-badge-{color}` color class.
-    color: NotableTraitColor,
+    /// Index of the `.notable-trait-badge-{n}` color class.
+    color_index: u8,
 }
 
 #[derive(Template)]
@@ -78,34 +79,39 @@ pub(super) fn print_item(cx: &Context<'_>, item: &clean::Item) -> impl fmt::Disp
 
     fmt::from_fn(|buf| {
         let typ = match item.kind {
-            ItemKind::Module(_) if item.is_crate() => "Crate ",
-            ItemKind::Module(_) => "Module ",
-            ItemKind::Function(..) | ItemKind::ForeignFunction(..) => "Function ",
-            ItemKind::Trait(..) => "Trait ",
-            ItemKind::Struct(..) => "Struct ",
-            ItemKind::Union(..) => "Union ",
-            ItemKind::Enum(..) => "Enum ",
-            ItemKind::TypeAlias(..) => "Type Alias ",
-            ItemKind::DeclMacro(..) => "Macro ",
-            ItemKind::ProcMacro(ref mac) => match mac.kind {
+            clean::ModuleItem(_) => {
+                if item.is_crate() {
+                    "Crate "
+                } else {
+                    "Module "
+                }
+            }
+            clean::FunctionItem(..) | clean::ForeignFunctionItem(..) => "Function ",
+            clean::TraitItem(..) => "Trait ",
+            clean::StructItem(..) => "Struct ",
+            clean::UnionItem(..) => "Union ",
+            clean::EnumItem(..) => "Enum ",
+            clean::TypeAliasItem(..) => "Type Alias ",
+            clean::MacroItem(..) => "Macro ",
+            clean::ProcMacroItem(ref mac) => match mac.kind {
                 MacroKind::Bang => "Macro ",
                 MacroKind::Attr => "Attribute Macro ",
                 MacroKind::Derive => "Derive Macro ",
             },
-            ItemKind::PrimitiveType(..) => "Primitive Type ",
-            ItemKind::Static(..) | ItemKind::ForeignStatic(..) => "Static ",
-            ItemKind::Constant(..) => "Constant ",
-            ItemKind::ForeignType => "Foreign Type ",
-            ItemKind::Keyword => "Keyword ",
-            ItemKind::Attribute => "Attribute ",
-            ItemKind::TraitAlias(..) => "Trait Alias ",
+            clean::PrimitiveItem(..) => "Primitive Type ",
+            clean::StaticItem(..) | clean::ForeignStaticItem(..) => "Static ",
+            clean::ConstantItem(..) => "Constant ",
+            clean::ForeignTypeItem => "Foreign Type ",
+            clean::KeywordItem => "Keyword ",
+            clean::AttributeItem => "Attribute ",
+            clean::TraitAliasItem(..) => "Trait Alias ",
             _ => {
                 // We don't generate pages for any other type.
                 unreachable!();
             }
         };
         let stability_since_raw =
-            render_stability_since_raw(item.stable_since(cx.tcx), item.const_stability(cx.tcx))
+            render_stability_since_raw(item.stable_since(cx.tcx()), item.const_stability(cx.tcx()))
                 .maybe_display()
                 .to_string();
 
@@ -120,14 +126,22 @@ pub(super) fn print_item(cx: &Context<'_>, item: &clean::Item) -> impl fmt::Disp
 
         let notable_trait_badges: Vec<NotableTraitBadgeVars> = notable_trait_badges(item, cx)
             .into_iter()
-            .map(|info| NotableTraitBadgeVars {
-                name: info.name,
-                full_path: info.full_path,
-                href: info.href,
-                color: info.color,
+            .map(|info| {
+                // Stable per-trait color from a hash of the trait path so the
+                // same trait gets the same badge color across pages.
+                // This won't be stable between releases though.
+                let mut h = DefaultHasher::new();
+                info.full_path.hash(&mut h);
+                const BADGE_COLORS: u8 = 6;
+                let color_index = (h.finish() as u8) % BADGE_COLORS;
+                NotableTraitBadgeVars {
+                    name: info.name,
+                    full_path: info.full_path,
+                    href: info.href,
+                    color_index,
+                }
             })
             .collect();
-        let has_notable_trait_badges = !notable_trait_badges.is_empty();
 
         let path_components = if item.is_fake_item() {
             vec![]
@@ -159,55 +173,57 @@ pub(super) fn print_item(cx: &Context<'_>, item: &clean::Item) -> impl fmt::Disp
         item_vars.render_into(buf).unwrap();
 
         match &item.kind {
-            ItemKind::Module(m) => {
+            clean::ModuleItem(m) => {
                 write!(buf, "{}", item_module(cx, item, &m.items))
             }
-            ItemKind::Function(f) | ItemKind::ForeignFunction(f, _) => {
+            clean::FunctionItem(f) | clean::ForeignFunctionItem(f, _) => {
                 write!(buf, "{}", item_function(cx, item, f))
             }
-            ItemKind::Trait(t) => write!(buf, "{}", item_trait(cx, item, t)),
-            ItemKind::Struct(s) => {
+            clean::TraitItem(t) => write!(buf, "{}", item_trait(cx, item, t)),
+            clean::StructItem(s) => {
                 write!(buf, "{}", item_struct(cx, item, s))
             }
-            ItemKind::Union(s) => write!(buf, "{}", item_union(cx, item, s)),
-            ItemKind::Enum(e) => write!(buf, "{}", item_enum(cx, item, e)),
-            ItemKind::TypeAlias(t) => {
+            clean::UnionItem(s) => write!(buf, "{}", item_union(cx, item, s)),
+            clean::EnumItem(e) => write!(buf, "{}", item_enum(cx, item, e)),
+            clean::TypeAliasItem(t) => {
                 write!(buf, "{}", item_type_alias(cx, item, t))
             }
-            ItemKind::DeclMacro(m, kinds) => write!(buf, "{}", item_macro(cx, item, m, *kinds)),
-            ItemKind::ProcMacro(m) => {
+            clean::MacroItem(m, kinds) => write!(buf, "{}", item_macro(cx, item, m, *kinds)),
+            clean::ProcMacroItem(m) => {
                 write!(buf, "{}", item_proc_macro(cx, item, m))
             }
-            ItemKind::PrimitiveType(_) => write!(buf, "{}", item_primitive(cx, item)),
-            ItemKind::Static(i) => {
+            clean::PrimitiveItem(_) => write!(buf, "{}", item_primitive(cx, item)),
+            clean::StaticItem(i) => {
                 write!(buf, "{}", item_static(cx, item, i, None))
             }
-            ItemKind::ForeignStatic(i, safety) => {
+            clean::ForeignStaticItem(i, safety) => {
                 write!(buf, "{}", item_static(cx, item, i, Some(*safety)))
             }
-            ItemKind::Constant(ci) => {
-                write!(buf, "{}", item_constant(cx, item, &ci.generics, &ci.type_, &ci.body))
+            clean::ConstantItem(ci) => {
+                write!(buf, "{}", item_constant(cx, item, &ci.generics, &ci.type_, &ci.kind))
             }
-            ItemKind::ForeignType => {
+            clean::ForeignTypeItem => {
                 write!(buf, "{}", item_foreign_type(cx, item))
             }
-            ItemKind::Keyword | ItemKind::Attribute => {
+            clean::KeywordItem | clean::AttributeItem => {
                 write!(buf, "{}", item_keyword_or_attribute(cx, item))
             }
-            ItemKind::TraitAlias(ta) => {
+            clean::TraitAliasItem(ta) => {
                 write!(buf, "{}", item_trait_alias(cx, item, ta))
             }
-            // We don't generate pages for any other type.
-            _ => unreachable!(),
+            _ => {
+                // We don't generate pages for any other type.
+                unreachable!();
+            }
         }?;
 
         // Render notable-traits.js used for all methods in this module.
         let mut types_with_notable_traits = cx.types_with_notable_traits.borrow_mut();
-        if !types_with_notable_traits.is_empty() || has_notable_trait_badges {
+        if !types_with_notable_traits.is_empty() {
             write!(
                 buf,
                 r#"<script type="text/json" id="notable-traits-data">{}</script>"#,
-                notable_traits_json(types_with_notable_traits.iter(), item, cx),
+                notable_traits_json(types_with_notable_traits.iter(), cx),
             )?;
             types_with_notable_traits.clear();
         }
@@ -297,9 +313,9 @@ fn item_module(cx: &Context<'_>, item: &clean::Item, items: &[clean::Item]) -> i
             }
         }
 
-        let tcx = cx.tcx;
+        let tcx = cx.tcx();
 
-        match cx.module_sorting {
+        match cx.shared.module_sorting {
             ModuleSorting::Alphabetical => {
                 for items in not_stripped_items.values_mut() {
                     items.sort_by(|(_, i1), (_, i2)| cmp(i1, i2, tcx));
@@ -370,7 +386,7 @@ fn item_module(cx: &Context<'_>, item: &clean::Item, items: &[clean::Item]) -> i
                 };
 
                 match myitem.kind {
-                    ItemKind::ExternCrate { ref src } => {
+                    clean::ExternCrateItem { ref src } => {
                         use crate::html::format::print_anchor;
 
                         let visibility_and_hidden = visibility_and_hidden(myitem);
@@ -408,7 +424,7 @@ fn item_module(cx: &Context<'_>, item: &clean::Item, items: &[clean::Item]) -> i
                         }
                         write!(w, "</code>{visibility_and_hidden}</dt>")?
                     }
-                    ItemKind::Import(ref import) => {
+                    clean::ImportItem(ref import) => {
                         let (stab_tags, deprecation) = match import.source.did {
                             Some(import_def_id) => {
                                 let stab_tags =
@@ -448,13 +464,13 @@ fn item_module(cx: &Context<'_>, item: &clean::Item, items: &[clean::Item]) -> i
                         let Some(item_name) = myitem.name else { continue };
 
                         let unsafety_flag = match myitem.kind {
-                            ItemKind::Function(_) | ItemKind::ForeignFunction(..)
+                            clean::FunctionItem(_) | clean::ForeignFunctionItem(..)
                                 if myitem.fn_header(tcx).unwrap().safety
                                     == hir::HeaderSafety::Normal(hir::Safety::Unsafe) =>
                             {
                                 "<sup title=\"unsafe function\">⚠</sup>"
                             }
-                            ItemKind::ForeignStatic(_, hir::Safety::Unsafe) => {
+                            clean::ForeignStaticItem(_, hir::Safety::Unsafe) => {
                                 "<sup title=\"unsafe static\">⚠</sup>"
                             }
                             _ => "",
@@ -527,7 +543,7 @@ fn print_extra_info_tags(
         // to render "unstable" everywhere.
         let stability = import_def_id
             .map_or_else(|| item.stability(tcx), |import_did| tcx.lookup_stability(import_did));
-        if crate::clean::utils::stability_is_unstable(stability) {
+        if stability.is_some_and(|s| s.is_unstable() && s.feature != sym::rustc_private) {
             write!(f, "{}", tag_html("unstable", "", "Experimental"))?;
         }
 
@@ -552,7 +568,7 @@ fn print_extra_info_tags(
 
 fn item_function(cx: &Context<'_>, it: &clean::Item, f: &clean::Function) -> impl fmt::Display {
     fmt::from_fn(|w| {
-        let tcx = cx.tcx;
+        let tcx = cx.tcx();
         let header = it.fn_header(tcx).expect("printing a function which isn't a function");
         debug!(
             "item_function/const: {:?} {:?} {:?} {:?}",
@@ -629,24 +645,20 @@ impl NegativeMarker {
 
 fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt::Display {
     fmt::from_fn(|w| {
-        let tcx = cx.tcx;
+        let tcx = cx.tcx();
         let bounds = print_bounds(&t.bounds, false, cx);
-
         let required_types =
-            t.items.iter().filter(|m| m.is_assoc_ty_without_body()).collect::<Vec<_>>();
-        let provided_types =
-            t.items.iter().filter(|m| m.is_assoc_ty_with_body()).collect::<Vec<_>>();
+            t.items.iter().filter(|m| m.is_required_associated_type()).collect::<Vec<_>>();
+        let provided_types = t.items.iter().filter(|m| m.is_associated_type()).collect::<Vec<_>>();
         let required_consts =
-            t.items.iter().filter(|m| m.is_assoc_const_without_body()).collect::<Vec<_>>();
+            t.items.iter().filter(|m| m.is_required_associated_const()).collect::<Vec<_>>();
         let provided_consts =
-            t.items.iter().filter(|m| m.is_assoc_const_with_body()).collect::<Vec<_>>();
-        let required_fns =
-            t.items.iter().filter(|m| m.is_assoc_fn_without_body()).collect::<Vec<_>>();
-        let provided_fns = t.items.iter().filter(|m| m.is_assoc_fn_with_body()).collect::<Vec<_>>();
-
+            t.items.iter().filter(|m| m.is_associated_const()).collect::<Vec<_>>();
+        let required_methods = t.items.iter().filter(|m| m.is_ty_method()).collect::<Vec<_>>();
+        let provided_methods = t.items.iter().filter(|m| m.is_method()).collect::<Vec<_>>();
         let count_types = required_types.len() + provided_types.len();
         let count_consts = required_consts.len() + provided_consts.len();
-        let count_fns = required_fns.len() + provided_fns.len();
+        let count_methods = required_methods.len() + provided_methods.len();
         let &rustc_middle::ty::TraitDef {
             must_implement_one_of: ref must_implement_one_of_functions,
             impl_restriction,
@@ -688,22 +700,25 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                     toggle = true;
                     toggle_open(
                         &mut w,
-                        format_args!("{} associated items", count_types + count_consts + count_fns),
+                        format_args!(
+                            "{} associated items",
+                            count_types + count_consts + count_methods
+                        ),
                     );
                 }
                 for types in [&required_types, &provided_types] {
                     for t in types {
-                        render_assoc_item(
-                            t,
-                            AssocItemLink::Anchor(None),
-                            ItemType::Trait,
-                            4,
-                            Ending::NoNewline,
-                            RenderMode::Normal,
-                            cx,
-                        )
-                        .fmt(w)?;
-                        w.write_str(";\n")?;
+                        writeln!(
+                            w,
+                            "{};",
+                            render_assoc_item(
+                                t,
+                                AssocItemLink::Anchor(None),
+                                ItemType::Trait,
+                                cx,
+                                RenderMode::Normal,
+                            )
+                        )?;
                     }
                 }
                 // If there are too many associated constants, hide everything after them
@@ -716,66 +731,66 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                         &mut w,
                         format_args!(
                             "{count_consts} associated constant{plural_const} and \
-                         {count_fns} method{plural_method}",
+                         {count_methods} method{plural_method}",
                             plural_const = pluralize(count_consts),
-                            plural_method = pluralize(count_fns),
+                            plural_method = pluralize(count_methods),
                         ),
                     );
                 }
-                if count_types != 0 && (count_consts != 0 || count_fns != 0) {
+                if count_types != 0 && (count_consts != 0 || count_methods != 0) {
                     w.write_str("\n")?;
                 }
                 for consts in [&required_consts, &provided_consts] {
                     for c in consts {
-                        render_assoc_item(
-                            c,
-                            AssocItemLink::Anchor(None),
-                            ItemType::Trait,
-                            4,
-                            Ending::NoNewline,
-                            RenderMode::Normal,
-                            cx,
-                        )
-                        .fmt(w)?;
-                        w.write_str(";\n")?;
+                        writeln!(
+                            w,
+                            "{};",
+                            render_assoc_item(
+                                c,
+                                AssocItemLink::Anchor(None),
+                                ItemType::Trait,
+                                cx,
+                                RenderMode::Normal,
+                            )
+                        )?;
                     }
                 }
-                if !toggle && should_hide_fields(count_fns) {
+                if !toggle && should_hide_fields(count_methods) {
                     toggle = true;
-                    toggle_open(&mut w, format_args!("{count_fns} methods"));
+                    toggle_open(&mut w, format_args!("{count_methods} methods"));
                 }
-                if count_consts != 0 && count_fns != 0 {
+                if count_consts != 0 && count_methods != 0 {
                     w.write_str("\n")?;
                 }
 
-                if !required_fns.is_empty() {
-                    writeln!(w, "    // Required method{}", pluralize(required_fns.len()))?;
+                if !required_methods.is_empty() {
+                    writeln!(w, "    // Required method{}", pluralize(required_methods.len()))?;
                 }
-                for (pos, m) in required_fns.iter().enumerate() {
-                    render_assoc_item(
-                        m,
-                        AssocItemLink::Anchor(None),
-                        ItemType::Trait,
-                        4,
-                        Ending::NoNewline,
-                        RenderMode::Normal,
-                        cx,
-                    )
-                    .fmt(w)?;
-                    w.write_str(";\n")?;
+                for (pos, m) in required_methods.iter().enumerate() {
+                    writeln!(
+                        w,
+                        "{};",
+                        render_assoc_item(
+                            m,
+                            AssocItemLink::Anchor(None),
+                            ItemType::Trait,
+                            cx,
+                            RenderMode::Normal,
+                        )
+                    )?;
 
-                    if pos < required_fns.len() - 1 {
+                    if pos < required_methods.len() - 1 {
                         w.write_str("<span class=\"item-spacer\"></span>")?;
                     }
                 }
-                if !required_fns.is_empty() && !provided_fns.is_empty() {
+                if !required_methods.is_empty() && !provided_methods.is_empty() {
                     w.write_str("\n")?;
                 }
 
-                if !provided_fns.is_empty() {
-                    writeln!(w, "    // Provided method{}", pluralize(provided_fns.len()))?;
+                if !provided_methods.is_empty() {
+                    writeln!(w, "    // Provided method{}", pluralize(provided_methods.len()))?;
                 }
-                for (pos, m) in provided_fns.iter().enumerate() {
+                for (pos, m) in provided_methods.iter().enumerate() {
                     writeln!(
                         w,
                         "{} {{ ... }}",
@@ -783,14 +798,12 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                             m,
                             AssocItemLink::Anchor(None),
                             ItemType::Trait,
-                            4,
-                            Ending::NoNewline,
-                            RenderMode::Normal,
                             cx,
+                            RenderMode::Normal,
                         )
                     )?;
 
-                    if pos < provided_fns.len() - 1 {
+                    if pos < provided_methods.len() - 1 {
                         w.write_str("<span class=\"item-spacer\"></span>")?;
                     }
                 }
@@ -807,7 +820,7 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
             write!(
                 w,
                 "<div class=\"impl-restriction\">ⓘ <i>This trait cannot be implemented outside <code>{}</code>.</i></div>",
-                if cx.cache.document_private {
+                if cx.cache().document_private {
                     v1 =
                         rustc_middle::ty::print::with_resolve_crate_name!(tcx.def_path_str(def_id));
                     v1.as_str()
@@ -831,12 +844,12 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                 let content = document_full(m, cx, HeadingOffset::H5).to_string();
 
                 let mut deprecation_class =
-                    if m.is_deprecated(cx.tcx) { " deprecated" } else { "" };
+                    if m.is_deprecated(cx.tcx()) { " deprecated" } else { "" };
 
                 let toggled = !content.is_empty();
                 if toggled {
                     let method_toggle_class =
-                        if item_type.is_assoc_fn() { " method-toggle" } else { "" };
+                        if item_type.is_method() { " method-toggle" } else { "" };
                     write!(
                         w,
                         "<details \
@@ -854,11 +867,9 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                     render_assoc_item(
                         m,
                         AssocItemLink::Anchor(Some(&id)),
-                        ItemType::Trait,
-                        0,
-                        Ending::Newline,
-                        RenderMode::Normal,
+                        ItemType::Impl,
                         cx,
+                        RenderMode::Normal,
                     )
                 )?;
                 document_item_info(cx, m, Some(t)).render_into(w).unwrap();
@@ -936,7 +947,7 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
         }
 
         // Output the documentation for each function individually
-        if !required_fns.is_empty() || must_implement_one_of_functions.is_some() {
+        if !required_methods.is_empty() || must_implement_one_of_functions.is_some() {
             write!(
                 w,
                 "{}",
@@ -949,25 +960,19 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
             )?;
 
             if let Some(list) = must_implement_one_of_functions.as_deref() {
-                w.write_str(
-                    "<span class=\"item-info\">\
-                         <div class=\"stab must_implement\">At least one of the ",
+                write!(
+                    w,
+                    "<div class=\"stab must_implement\">At least one of the `{}` methods is required.</div>",
+                    fmt::from_fn(|f| list.iter().joined("`, `", f)),
                 )?;
-                for (pos, method) in list.iter().enumerate() {
-                    if pos > 0 {
-                        w.write_str(", ")?;
-                    }
-                    write!(w, "<a href=\"#method.{method}\"><code>{method}</code></a>")?;
-                }
-                w.write_str(" methods is required.</div></span>")?;
             }
 
-            for m in required_fns {
+            for m in required_methods {
                 write!(w, "{}", trait_item(cx, m, it))?;
             }
             w.write_str("</div>")?;
         }
-        if !provided_fns.is_empty() {
+        if !provided_methods.is_empty() {
             write!(
                 w,
                 "{}",
@@ -978,7 +983,7 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                     "<div class=\"methods\">",
                 )
             )?;
-            for m in provided_fns {
+            for m in provided_methods {
                 write!(w, "{}", trait_item(cx, m, it))?;
             }
             w.write_str("</div>")?;
@@ -1004,19 +1009,19 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                     "<div class=\"dyn-compatibility-info\"><p>This trait {} \
                     <a href=\"{base}/reference/items/traits.html#dyn-compatibility\">dyn compatible</a>.</p>\
                     <p><i>In older versions of Rust, dyn compatibility was called \"object safety\".</i></p></div>",
-                    if t.is_dyn_compatible(cx.tcx) { "<b>is</b>" } else { "is <b>not</b>" },
+                    if t.is_dyn_compatible(cx.tcx()) { "<b>is</b>" } else { "is <b>not</b>" },
                     base = crate::clean::utils::DOC_RUST_LANG_ORG_VERSION
                 ),
             ),
         )?;
 
-        if let Some(implementors) = cx.cache.implementors.get(&it.item_id.expect_def_id()) {
+        if let Some(implementors) = cx.shared.cache.implementors.get(&it.item_id.expect_def_id()) {
             // The DefId is for the first Type found with that name. The bool is
             // if any Types with the same name but different DefId have been found.
             let mut implementor_dups: FxHashMap<Symbol, (DefId, bool)> = FxHashMap::default();
             for implementor in implementors {
                 if let Some(did) =
-                    implementor.inner_impl().for_.without_borrowed_ref().def_id(&cx.cache)
+                    implementor.inner_impl().for_.without_borrowed_ref().def_id(&cx.shared.cache)
                     && !did.is_local()
                 {
                     extern_crates.insert(did.krate);
@@ -1121,7 +1126,10 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                             implementor,
                             it,
                             &implementor_dups,
-                            &collect_paths_for_type(&implementor.inner_impl().for_, &cx.cache,),
+                            &collect_paths_for_type(
+                                &implementor.inner_impl().for_,
+                                &cx.shared.cache,
+                            ),
                         )
                     )?;
                 }
@@ -1229,8 +1237,8 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
         let mut js_src_path: UrlPartsBuilder =
             iter::repeat_n("..", cx.current.len()).chain(iter::once("trait.impl")).collect();
         if let Some(did) = it.item_id.as_def_id()
-            && let get_extern = { || cx.cache.external_paths.get(&did).map(|s| &s.0) }
-            && let Some(fqp) = cx.cache.exact_paths.get(&did).or_else(get_extern)
+            && let get_extern = { || cx.shared.cache.external_paths.get(&did).map(|s| &s.0) }
+            && let Some(fqp) = cx.shared.cache.exact_paths.get(&did).or_else(get_extern)
         {
             js_src_path.extend(fqp[..fqp.len() - 1].iter().copied());
             js_src_path.push_fmt(format_args!("{}.{}.js", it.type_(), fqp.last().unwrap()));
@@ -1288,71 +1296,79 @@ fn item_trait_alias(
 
 fn item_type_alias(cx: &Context<'_>, it: &clean::Item, t: &clean::TypeAlias) -> impl fmt::Display {
     fmt::from_fn(|w| {
-        let def_id = it.def_id().unwrap();
-
         wrap_item(w, |w| {
             render_attributes_in_code(w, it, "", cx)?;
             write!(
                 w,
-                "{vis}type {name}{generics}",
+                "{vis}type {name}{generics}{where_clause} = {type_};",
                 vis = visibility_print_with_space(it, cx),
                 name = it.name.unwrap(),
                 generics = print_generics(&t.generics, cx),
-            )?;
-
-            let type_ = print_type(&t.type_, cx);
-            let where_clause =
-                print_where_clause(&t.generics, cx, 0, Ending::NoNewline).maybe_display();
-
-            if cx.tcx.type_alias_is_checked(def_id) {
-                write!(w, " = {type_}{where_clause}")
-            } else {
-                write!(w, "{where_clause} = {type_}")
-            }?;
-
-            w.write_str(";")
+                where_clause =
+                    print_where_clause(&t.generics, cx, 0, Ending::Newline).maybe_display(),
+                type_ = print_type(&t.type_, cx),
+            )
         })?;
 
         write!(w, "{}", document(cx, it, None, HeadingOffset::H2))?;
 
         if let Some(inner_type) = &t.inner_type {
-            write!(w, "{}", write_section_heading("Aliased Type", "aliased-type", None, ""))?;
-
-            let ty = cx.tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
-            let adt_def_id = ty.ty_adt_def().unwrap().did();
+            write!(w, "{}", write_section_heading("Aliased Type", "aliased-type", None, ""),)?;
 
             match inner_type {
                 clean::TypeAliasInnerType::Enum { variants, is_non_exhaustive } => {
+                    let ty = cx
+                        .tcx()
+                        .type_of(it.def_id().unwrap())
+                        .instantiate_identity()
+                        .skip_norm_wip();
+                    let enum_def_id = ty.ty_adt_def().unwrap().did();
+
                     DisplayEnum {
                         variants,
                         generics: &t.generics,
                         is_non_exhaustive: *is_non_exhaustive,
-                        def_id: adt_def_id,
+                        def_id: enum_def_id,
                     }
                     .render_into(cx, it, true, w)?;
                 }
                 clean::TypeAliasInnerType::Union { fields } => {
+                    let ty = cx
+                        .tcx()
+                        .type_of(it.def_id().unwrap())
+                        .instantiate_identity()
+                        .skip_norm_wip();
+                    let union_def_id = ty.ty_adt_def().unwrap().did();
+
                     ItemUnion {
                         cx,
                         it,
                         fields,
                         generics: &t.generics,
                         is_type_alias: true,
-                        def_id: adt_def_id,
+                        def_id: union_def_id,
                     }
                     .render_into(w)?;
                 }
                 clean::TypeAliasInnerType::Struct { ctor_kind, fields } => {
+                    let ty = cx
+                        .tcx()
+                        .type_of(it.def_id().unwrap())
+                        .instantiate_identity()
+                        .skip_norm_wip();
+                    let struct_def_id = ty.ty_adt_def().unwrap().did();
+
                     DisplayStruct {
                         ctor_kind: *ctor_kind,
                         generics: &t.generics,
                         fields,
-                        def_id: adt_def_id,
+                        def_id: struct_def_id,
                     }
                     .render_into(cx, it, true, w)?;
                 }
             }
         } else {
+            let def_id = it.item_id.expect_def_id();
             // Render any items associated directly to this alias, as otherwise they
             // won't be visible anywhere in the docs. It would be nice to also show
             // associated items from the aliased type (see discussion in #32077), but
@@ -1437,7 +1453,7 @@ fn item_type_alias(cx: &Context<'_>, it: &clean::Item, t: &clean::TypeAlias) -> 
         //
         // [JSONP]: https://en.wikipedia.org/wiki/JSONP
         // [^115718]: https://github.com/rust-lang/rust/issues/115718
-        let cache = &cx.cache;
+        let cache = &cx.shared.cache;
         if let Some(target_did) = t.type_.def_id(cache)
             && let get_extern = { || cache.external_paths.get(&target_did).map(|(fqp, shortty)| (fqp, *shortty)) }
             && let Some((target_fqp, target_type)) =
@@ -1485,13 +1501,7 @@ impl<'a, 'cx: 'a> ItemUnion<'a, 'cx> {
 
     fn render_assoc_items(&self) -> impl fmt::Display {
         let def_id = self.it.item_id.expect_def_id();
-        render_assoc_items_with_aliased_type(
-            self.cx,
-            self.it,
-            def_id,
-            AssocItemRender::All,
-            if self.is_type_alias { Some(self.def_id) } else { None },
-        )
+        render_assoc_items(self.cx, self.it, def_id, AssocItemRender::All)
     }
 
     fn render_union(&self) -> impl Display {
@@ -1517,26 +1527,22 @@ impl<'a, 'cx: 'a> ItemUnion<'a, 'cx> {
     }
 
     fn stability_field(&self, field: &clean::Item) -> Option<String> {
-        field.stability_class(self.cx.tcx)
+        field.stability_class(self.cx.tcx())
     }
 
-    fn print_field_type(&self, sf: &'a clean::StructField) -> impl Display {
-        print_type(&sf.type_, self.cx)
-    }
-
-    fn print_field_safety(&self, sf: &'a clean::StructField) -> impl Display {
-        print_field_safety(sf.safety)
+    fn print_ty(&self, ty: &'a clean::Type) -> impl Display {
+        print_type(ty, self.cx)
     }
 
     // FIXME (GuillaumeGomez): When <https://github.com/askama-rs/askama/issues/452> is implemented,
     // we can replace the returned value with:
     //
-    // `iter::Peekable<impl Iterator<Item = (&'a clean::Item, &'a clean::StructField)>>`
+    // `iter::Peekable<impl Iterator<Item = (&'a clean::Item, &'a clean::Type)>>`
     //
     // And update `item_union.html`.
-    fn fields_iter(&self) -> impl Iterator<Item = (&'a clean::Item, &'a clean::StructField)> {
+    fn fields_iter(&self) -> impl Iterator<Item = (&'a clean::Item, &'a clean::Type)> {
         self.fields.iter().filter_map(|f| match f.kind {
-            ItemKind::StructField(ref sf) => Some((f, sf)),
+            clean::StructFieldItem(ref ty) => Some((f, ty)),
             _ => None,
         })
     }
@@ -1557,18 +1563,11 @@ fn item_union(cx: &Context<'_>, it: &clean::Item, s: &clean::Union) -> impl fmt:
     })
 }
 
-fn print_field_safety(safety: hir::Safety) -> impl Display {
-    match safety {
-        hir::Safety::Unsafe => "<b>unsafe</b> ",
-        hir::Safety::Safe => "",
-    }
-}
-
 fn print_tuple_struct_fields(cx: &Context<'_>, s: &[clean::Item]) -> impl Display {
     fmt::from_fn(|f| {
         if !s.is_empty()
             && s.iter()
-                .all(|field| matches!(field.kind, ItemKind::Stripped(ItemKind::StructField(..))))
+                .all(|field| matches!(field.kind, clean::StrippedItem(clean::StructFieldItem(..))))
         {
             return f.write_str("<span class=\"comment\">/* private fields */</span>");
         }
@@ -1576,8 +1575,8 @@ fn print_tuple_struct_fields(cx: &Context<'_>, s: &[clean::Item]) -> impl Displa
         s.iter()
             .map(|ty| {
                 fmt::from_fn(|f| match ty.kind {
-                    ItemKind::Stripped(ItemKind::StructField(_)) => f.write_str("_"),
-                    ItemKind::StructField(ref sf) => write!(f, "{}", print_type(&sf.type_, cx)),
+                    clean::StrippedItem(clean::StructFieldItem(_)) => f.write_str("_"),
+                    clean::StructFieldItem(ref ty) => write!(f, "{}", print_type(ty, cx)),
                     _ => unreachable!(),
                 })
             })
@@ -1645,13 +1644,7 @@ impl<'clean> DisplayEnum<'clean> {
         write!(
             w,
             "{}{}",
-            render_assoc_items_with_aliased_type(
-                cx,
-                it,
-                def_id,
-                AssocItemRender::All,
-                if is_type_alias { Some(self.def_id) } else { None },
-            ),
+            render_assoc_items(cx, it, def_id, AssocItemRender::All),
             document_type_layout(cx, layout_def_id)
         )
     }
@@ -1679,7 +1672,7 @@ fn should_show_enum_discriminant(
 ) -> bool {
     let mut has_variants_with_value = false;
     for variant in variants {
-        if let ItemKind::Variant(ref var) = variant.kind
+        if let clean::VariantItem(ref var) = variant.kind
             && matches!(var.kind, clean::VariantKind::CLike)
         {
             has_variants_with_value |= var.discriminant.is_some();
@@ -1690,7 +1683,7 @@ fn should_show_enum_discriminant(
     if has_variants_with_value {
         return true;
     }
-    let repr = cx.tcx.adt_def(enum_def_id).repr();
+    let repr = cx.tcx().adt_def(enum_def_id).repr();
     repr.c() || repr.int.is_some()
 }
 
@@ -1705,10 +1698,10 @@ fn display_c_like_variant(
     fmt::from_fn(move |w| {
         let name = item.name.unwrap();
         if let Some(ref value) = variant.discriminant {
-            write!(w, "{} = {}", name.as_str(), value.value(cx.tcx, true))?;
+            write!(w, "{} = {}", name.as_str(), value.value(cx.tcx(), true))?;
         } else if should_show_enum_discriminant {
-            let adt_def = cx.tcx.adt_def(enum_def_id);
-            let discr = adt_def.discriminant_for_variant(cx.tcx, index);
+            let adt_def = cx.tcx().adt_def(enum_def_id);
+            let discr = adt_def.discriminant_for_variant(cx.tcx(), index);
             // Use `discr`'s `Display` impl to render the value with the correct
             // signedness, including proper sign-extension for signed types.
             write!(w, "{} = {}", name.as_str(), discr)?;
@@ -1757,7 +1750,7 @@ fn render_enum_fields(
                 render_attributes_in_code(w, v, TAB, cx)?;
                 w.write_str(TAB)?;
                 match v.kind {
-                    ItemKind::Variant(ref var) => match var.kind {
+                    clean::VariantItem(ref var) => match var.kind {
                         clean::VariantKind::CLike => {
                             write!(
                                 w,
@@ -1806,7 +1799,7 @@ fn item_variants(
     enum_def_id: DefId,
 ) -> impl fmt::Display {
     fmt::from_fn(move |w| {
-        let tcx = cx.tcx;
+        let tcx = cx.tcx();
         write!(
             w,
             "{}",
@@ -1839,15 +1832,16 @@ fn item_variants(
                 .maybe_display()
             )?;
             render_attributes_in_code(w, variant, "", cx)?;
-            let ItemKind::Variant(variant_data) = &variant.kind else { unreachable!() };
-            if let clean::VariantKind::CLike = variant_data.kind {
+            if let clean::VariantItem(ref var) = variant.kind
+                && let clean::VariantKind::CLike = var.kind
+            {
                 write!(
                     w,
                     "{}",
                     display_c_like_variant(
                         cx,
                         variant,
-                        variant_data,
+                        var,
                         index,
                         should_show_enum_discriminant,
                         enum_def_id,
@@ -1856,6 +1850,8 @@ fn item_variants(
             } else {
                 w.write_str(variant.name.unwrap().as_str())?;
             }
+
+            let clean::VariantItem(variant_data) = &variant.kind else { unreachable!() };
 
             if let clean::VariantKind::Tuple(ref s) = variant_data.kind {
                 write!(w, "({})", print_tuple_struct_fields(cx, s))?;
@@ -1897,8 +1893,8 @@ fn item_variants(
                 )?;
                 for field in fields {
                     match field.kind {
-                        ItemKind::Stripped(ItemKind::StructField(_)) => {}
-                        ItemKind::StructField(ref sf) => {
+                        clean::StrippedItem(clean::StructFieldItem(_)) => {}
+                        clean::StructFieldItem(ref ty) => {
                             let id = cx.derive_id(format!(
                                 "variant.{}.field.{}",
                                 variant.name.unwrap(),
@@ -1914,13 +1910,12 @@ fn item_variants(
                             render_attributes_in_code(w, field, "", cx)?;
                             write!(
                                 w,
-                                "{safety}{name}: {ty}</code>\
+                                "{f}: {t}</code>\
                                     </span>\
                                     {doc}\
                                 </div>",
-                                safety = print_field_safety(sf.safety),
-                                name = field.name.unwrap(),
-                                ty = print_type(&sf.type_, cx),
+                                f = field.name.unwrap(),
+                                t = print_type(ty, cx),
                                 doc = document(cx, field, Some(variant), HeadingOffset::H5),
                             )?;
                         }
@@ -1937,7 +1932,7 @@ fn item_variants(
 fn item_macro(
     cx: &Context<'_>,
     it: &clean::Item,
-    t: &clean::DeclMacro,
+    t: &clean::Macro,
     kinds: MacroKinds,
 ) -> impl fmt::Display {
     fmt::from_fn(move |w| {
@@ -2000,7 +1995,8 @@ fn item_primitive(cx: &Context<'_>, it: &clean::Item) -> impl fmt::Display {
         } else {
             // We handle the "reference" primitive type on its own because we only want to list
             // implementations on generic types.
-            let (concrete, synthetic, blanket_impl) = get_filtered_impls_for_reference(cx, it);
+            let (concrete, synthetic, blanket_impl) =
+                get_filtered_impls_for_reference(&cx.shared, it);
 
             render_all_impls(w, cx, it, concrete, synthetic, blanket_impl)
         }
@@ -2012,20 +2008,22 @@ fn item_constant(
     it: &clean::Item,
     generics: &clean::Generics,
     ty: &clean::Type,
-    c: &clean::ConstantExpr,
+    c: &clean::ConstantKind,
 ) -> impl fmt::Display {
     fmt::from_fn(|w| {
         wrap_item(w, |w| {
-            let tcx = cx.tcx;
+            let tcx = cx.tcx();
             render_attributes_in_code(w, it, "", cx)?;
 
             write!(
                 w,
-                "{vis}const {name}{generics}: {typ}",
+                "{vis}const {name}{generics}: {typ}{where_clause}",
                 vis = visibility_print_with_space(it, cx),
                 name = it.name.unwrap(),
                 generics = print_generics(generics, cx),
                 typ = print_type(ty, cx),
+                where_clause =
+                    print_where_clause(generics, cx, 0, Ending::NoNewline).maybe_display(),
             )?;
 
             // FIXME: The code below now prints
@@ -2037,11 +2035,13 @@ fn item_constant(
             //            ` = 100i32;`
             //        instead?
 
-            let value = c.evaluated_rendered(tcx);
+            let value = c.value(tcx);
             let is_literal = c.is_literal(tcx);
-            let expr = c.rendered(tcx);
+            let expr = c.expr(tcx);
             if value.is_some() || is_literal {
-                write!(w, " = {expr}", expr = Escape(&expr))?;
+                write!(w, " = {expr};", expr = Escape(&expr))?;
+            } else {
+                w.write_str(";")?;
             }
 
             if !is_literal && let Some(value) = &value {
@@ -2051,14 +2051,9 @@ fn item_constant(
                 if value_lowercase != expr_lowercase
                     && value_lowercase.trim_end_matches("i32") != expr_lowercase
                 {
-                    write!(w, " /* {value} */", value = Escape(value))?;
+                    write!(w, " // {value}", value = Escape(value))?;
                 }
             }
-
-            print_where_clause(generics, cx, 0, Ending::NoNewline).maybe_display().fmt(w)?;
-
-            w.write_str(";")?;
-
             Ok::<(), fmt::Error>(())
         })?;
 
@@ -2104,13 +2099,7 @@ impl<'a> DisplayStruct<'a> {
             w,
             "{}{}{}",
             item_fields(cx, it, self.fields, self.ctor_kind),
-            render_assoc_items_with_aliased_type(
-                cx,
-                it,
-                def_id,
-                AssocItemRender::All,
-                if is_type_alias { Some(self.def_id) } else { None },
-            ),
+            render_assoc_items(cx, it, def_id, AssocItemRender::All),
             document_type_layout(cx, def_id),
         )
     }
@@ -2138,7 +2127,7 @@ fn item_fields(
         let mut fields = fields
             .iter()
             .filter_map(|f| match f.kind {
-                ItemKind::StructField(ref sf) => Some((f, sf)),
+                clean::StructFieldItem(ref ty) => Some((f, ty)),
                 _ => None,
             })
             .peekable();
@@ -2155,7 +2144,7 @@ fn item_fields(
                 "{}",
                 write_section_heading(title, "fields", Some("fields"), document_non_exhaustive(it))
             )?;
-            for (index, (field, struct_field)) in fields.enumerate() {
+            for (index, (field, ty)) in fields.enumerate() {
                 let field_name =
                     field.name.map_or_else(|| index.to_string(), |sym| sym.as_str().to_string());
                 let id = cx.derive_id(format!("{typ}.{field_name}", typ = ItemType::StructField));
@@ -2169,11 +2158,10 @@ fn item_fields(
                 render_attributes_in_code(w, field, "", cx)?;
                 write!(
                     w,
-                    "{safety}{field_name}: {ty}</code>\
+                    "{field_name}: {ty}</code>\
                     </span>\
                     {doc}",
-                    safety = print_field_safety(struct_field.safety),
-                    ty = print_type(&struct_field.type_, cx),
+                    ty = print_type(ty, cx),
                     doc = document(cx, field, Some(it), HeadingOffset::H3),
                 )?;
             }
@@ -2335,7 +2323,7 @@ pub(super) fn full_path(cx: &Context<'_>, item: &clean::Item) -> String {
 
 pub(super) fn print_item_path(item: &clean::Item) -> impl Display {
     fmt::from_fn(move |f| match item.kind {
-        ItemKind::Module(..) => {
+        clean::ItemKind::ModuleItem(..) => {
             write!(f, "{}index.html", ensure_trailing_slash(item.name.unwrap().as_str()))
         }
         _ => f.write_str(&item.html_filename()),
@@ -2485,22 +2473,21 @@ fn render_union(
 
         writeln!(f, "{{")?;
         let count_fields =
-            fields.iter().filter(|field| matches!(field.kind, ItemKind::StructField(..))).count();
+            fields.iter().filter(|field| matches!(field.kind, clean::StructFieldItem(..))).count();
         let toggle = should_hide_fields(count_fields);
         if toggle {
             toggle_open(&mut f, format_args!("{count_fields} fields"));
         }
 
         for field in fields {
-            if let ItemKind::StructField(ref sf) = field.kind {
+            if let clean::StructFieldItem(ref ty) = field.kind {
                 render_attributes_in_code(&mut f, field, "    ", cx)?;
                 writeln!(
                     f,
-                    "    {vis}{safety}{name}: {ty},",
-                    vis = visibility_print_with_space(field, cx),
-                    safety = sf.safety.print_with_space(),
-                    name = field.name.unwrap(),
-                    ty = print_type(&sf.type_, cx)
+                    "    {}{}: {},",
+                    visibility_print_with_space(field, cx),
+                    field.name.unwrap(),
+                    print_type(ty, cx)
                 )?;
             }
         }
@@ -2580,7 +2567,7 @@ fn render_struct_fields(
                     w.write_str("{")?;
                 }
                 let count_fields =
-                    fields.iter().filter(|f| matches!(f.kind, ItemKind::StructField(..))).count();
+                    fields.iter().filter(|f| matches!(f.kind, clean::StructFieldItem(..))).count();
                 let has_visible_fields = count_fields > 0;
                 let toggle = should_hide_fields(count_fields);
                 if toggle {
@@ -2590,15 +2577,14 @@ fn render_struct_fields(
                     writeln!(w)?;
                 }
                 for field in fields {
-                    if let ItemKind::StructField(ref sf) = field.kind {
+                    if let clean::StructFieldItem(ref ty) = field.kind {
                         render_attributes_in_code(w, field, format_args!("{tab}    "), cx)?;
                         writeln!(
                             w,
-                            "{tab}    {vis}{safety}{name}: {ty},",
+                            "{tab}    {vis}{name}: {ty},",
                             vis = visibility_print_with_space(field, cx),
-                            safety = sf.safety.print_with_space(),
                             name = field.name.unwrap(),
-                            ty = print_type(&sf.type_, cx)
+                            ty = print_type(ty, cx)
                         )?;
                     }
                 }
@@ -2623,7 +2609,7 @@ fn render_struct_fields(
                 w.write_str("(")?;
                 if !fields.is_empty()
                     && fields.iter().all(|field| {
-                        matches!(field.kind, ItemKind::Stripped(ItemKind::StructField(..)))
+                        matches!(field.kind, clean::StrippedItem(clean::StructFieldItem(..)))
                     })
                 {
                     write!(w, "<span class=\"comment\">/* private fields */</span>")?;
@@ -2633,16 +2619,15 @@ fn render_struct_fields(
                             w.write_str(", ")?;
                         }
                         match field.kind {
-                            ItemKind::Stripped(ItemKind::StructField(..)) => {
+                            clean::StrippedItem(clean::StructFieldItem(..)) => {
                                 write!(w, "_")?;
                             }
-                            ItemKind::StructField(ref sf) => {
+                            clean::StructFieldItem(ref ty) => {
                                 write!(
                                     w,
-                                    "{vis}{safety}{ty}",
-                                    vis = visibility_print_with_space(field, cx),
-                                    safety = sf.safety.print_with_space(),
-                                    ty = print_type(&sf.type_, cx),
+                                    "{}{}",
+                                    visibility_print_with_space(field, cx),
+                                    print_type(ty, cx),
                                 )?;
                             }
                             _ => unreachable!(),

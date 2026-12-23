@@ -6,6 +6,7 @@ use clippy_utils::{higher, is_from_proc_macro, is_in_test, sym};
 use rustc_ast::ast::RangeLimits;
 use rustc_hir::{Expr, ExprKind};
 use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Ty};
 
 declare_clippy_lint! {
@@ -197,7 +198,7 @@ impl<'tcx> LateLintPass<'tcx> for IndexingSlicing {
                         if let Constant::Int(off) = constant
                             && off <= usize::MAX as u128
                             && let ty::Uint(utype) = cx.typeck_results().expr_ty(index).kind()
-                            && utype == ty::UintTy::Usize
+                            && *utype == ty::UintTy::Usize
                             && let ty::Array(_, s) = ty.kind()
                             && let Some(size) = s.try_to_target_usize(cx.tcx)
                         {

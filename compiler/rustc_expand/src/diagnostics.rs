@@ -10,13 +10,6 @@ use rustc_structures::Limit;
 pub(crate) struct CfgAttrNoAttributes;
 
 #[derive(Diagnostic)]
-#[diag("`cfg` is not supported in this position")]
-pub(crate) struct CfgNotSupportedInPosition {
-    #[primary_span]
-    pub span: Span,
-}
-
-#[derive(Diagnostic)]
 #[diag(
     "attempted to repeat an expression containing no syntax variables matched as repeating at this depth"
 )]
@@ -225,6 +218,14 @@ pub(crate) struct IncompleteParse<'a> {
         applicability = "maybe-incorrect"
     )]
     pub add_semicolon: Option<Span>,
+}
+
+#[derive(Diagnostic)]
+#[diag("removing {$descr} is not supported in this position")]
+pub(crate) struct RemoveNodeNotSupported {
+    #[primary_span]
+    pub span: Span,
+    pub descr: &'static str,
 }
 
 #[derive(Diagnostic)]
@@ -472,7 +473,7 @@ mod metavar_exprs {
     #[diag("expected `(`")]
     pub(crate) struct MveMissingParen {
         #[primary_span]
-        #[label("for this metavariable expression")]
+        #[label("for this this metavariable expression")]
         pub ident_span: Span,
         #[label("unexpected token")]
         pub unexpected_span: Option<Span>,
@@ -569,6 +570,16 @@ pub(crate) struct MacroArgsBadDelimSugg {
 }
 
 #[derive(Diagnostic)]
+#[diag("unused doc comment")]
+#[help(
+    "to document an item produced by a macro, the macro must produce the documentation as part of its expansion"
+)]
+pub(crate) struct MacroCallUnusedDocComment {
+    #[label("rustdoc does not generate documentation for macro invocations")]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
 #[diag(
     "the meaning of the `pat` fragment specifier is changing in Rust 2021, which may affect this macro"
 )]
@@ -591,4 +602,22 @@ pub(crate) struct TrailingMacro {
     )]
     pub is_trailing: bool,
     pub name: Ident,
+}
+
+#[derive(Diagnostic)]
+#[diag("unused attribute `{$attr_name}`")]
+pub(crate) struct UnusedBuiltinAttribute {
+    #[note(
+        "the built-in attribute `{$attr_name}` will be ignored, since it's applied to the macro invocation `{$macro_name}`"
+    )]
+    pub invoc_span: Span,
+    pub attr_name: Symbol,
+    pub macro_name: String,
+    #[suggestion(
+        "remove the attribute",
+        code = "",
+        applicability = "machine-applicable",
+        style = "tool-only"
+    )]
+    pub attr_span: Span,
 }

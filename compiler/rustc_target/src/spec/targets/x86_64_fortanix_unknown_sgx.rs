@@ -1,8 +1,7 @@
 use std::borrow::Cow;
 
 use crate::spec::{
-    Arch, Cc, CfgAbi, Env, LinkerFlavor, Lld, Os, StdCrate, StdSupport, Target, TargetMetadata,
-    TargetOptions, cvs,
+    Arch, Cc, CfgAbi, Env, LinkerFlavor, Lld, Os, Target, TargetMetadata, TargetOptions, cvs,
 };
 
 pub(crate) fn target() -> Target {
@@ -73,7 +72,7 @@ pub(crate) fn target() -> Target {
         pre_link_args,
         override_export_symbols: Some(EXPORT_SYMBOLS.iter().cloned().map(Cow::from).collect()),
         relax_elf_relocations: true,
-        ..
+        ..Default::default()
     };
     Target {
         llvm_target: "x86_64-elf".into(),
@@ -82,7 +81,6 @@ pub(crate) fn target() -> Target {
             tier: Some(2),
             host_tools: Some(false),
             std: Some(true),
-            standard_library_support: StdSupport::from_crate(StdCrate::Std),
         },
         pointer_width: 64,
         data_layout:

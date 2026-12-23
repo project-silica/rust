@@ -19,7 +19,5 @@ thread_local! {
 }
 
 fn main() {
-    std::thread::spawn(|| {
-        NOISY.with(|_| ());
-    });
+    NOISY.with(|_| ());
 }

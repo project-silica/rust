@@ -257,15 +257,6 @@ impl Socket {
         Ok(ttl as u32)
     }
 
-    fn set_hop_limit_v6(&self, hop_limit: u8) -> io::Result<()> {
-        self.setsockopt(abi::IPPROTO_IPV6, abi::IPV6_UNICAST_HOPS, i32::from(hop_limit))
-    }
-
-    fn hop_limit_v6(&self) -> io::Result<u8> {
-        let v: i32 = self.getsockopt(abi::IPPROTO_IPV6, abi::IPV6_UNICAST_HOPS)?;
-        Ok(v as u8)
-    }
-
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         let tv = duration_to_timeval(dur)?;
         self.setsockopt(abi::SOL_SOCKET, abi::SO_RCVTIMEO, tv)
@@ -515,14 +506,6 @@ impl TcpStream {
         self.inner.ttl()
     }
 
-    pub fn set_hop_limit_v6(&self, hop_limit: u8) -> io::Result<()> {
-        self.inner.set_hop_limit_v6(hop_limit)
-    }
-
-    pub fn hop_limit_v6(&self) -> io::Result<u8> {
-        self.inner.hop_limit_v6()
-    }
-
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         self.inner.take_error()
     }
@@ -597,14 +580,6 @@ impl TcpListener {
 
     pub fn ttl(&self) -> io::Result<u32> {
         self.inner.ttl()
-    }
-
-    pub fn set_hop_limit_v6(&self, hop_limit: u8) -> io::Result<()> {
-        self.inner.set_hop_limit_v6(hop_limit)
-    }
-
-    pub fn hop_limit_v6(&self) -> io::Result<u8> {
-        self.inner.hop_limit_v6()
     }
 
     pub fn set_only_v6(&self, only_v6: bool) -> io::Result<()> {
@@ -772,21 +747,6 @@ impl UdpSocket {
 
     pub fn ttl(&self) -> io::Result<u32> {
         self.inner.ttl()
-    }
-
-    pub fn set_hop_limit_v6(&self, hop_limit: u8) -> io::Result<()> {
-        self.inner.set_hop_limit_v6(hop_limit)
-    }
-
-    pub fn hop_limit_v6(&self) -> io::Result<u8> {
-        self.inner.hop_limit_v6()
-    }
-
-    pub fn set_multicast_hop_limit_v6(&self, _: u8) -> io::Result<()> {
-        unsupported()
-    }
-    pub fn multicast_hop_limit_v6(&self) -> io::Result<u8> {
-        unsupported()
     }
 
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {

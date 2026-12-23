@@ -100,7 +100,11 @@ impl<'tcx> Visitor<'tcx> for MutArgVisitor<'_, 'tcx> {
 
     fn visit_expr(&mut self, expr: &'tcx Expr<'_>) {
         match expr.kind {
-            ExprKind::AddrOf(BorrowKind::Ref, Mutability::Mut, _) | ExprKind::If(..) => {
+            ExprKind::AddrOf(BorrowKind::Ref, Mutability::Mut, _) => {
+                self.found = true;
+                return;
+            },
+            ExprKind::If(..) => {
                 self.found = true;
                 return;
             },

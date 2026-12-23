@@ -2,7 +2,6 @@
 
 use super::Utf8Error;
 use crate::intrinsics::const_eval_select;
-use crate::num::niche_types::NonAsciiCodePoint;
 
 /// Returns the initial codepoint accumulator for the first byte.
 /// The first byte is special, only want bottom 5 bits for width 2, 4 bits
@@ -40,8 +39,6 @@ pub unsafe fn next_code_point<'a, I: Iterator<Item = &'a u8>>(bytes: &mut I) -> 
         return Some(x as u32);
     }
 
-    crate::hint::cold_path();
-
     // Multibyte case follows
     // Decode from a byte combination out of: [[[x y] z] w]
     // NOTE: Performance is sensitive to the exact formulation here
@@ -68,8 +65,7 @@ pub unsafe fn next_code_point<'a, I: Iterator<Item = &'a u8>>(bytes: &mut I) -> 
         }
     }
 
-    // SAFETY: A multibyte sequence in UTF-8 or WTF-8 encodes at least U+0080.
-    Some(unsafe { NonAsciiCodePoint::new_unchecked(ch) }.as_inner())
+    Some(ch)
 }
 
 /// Reads the last code point out of a byte iterator (assuming a
@@ -88,8 +84,6 @@ where
         next_byte if next_byte < 128 => return Some(next_byte as u32),
         back_byte => back_byte,
     };
-
-    crate::hint::cold_path();
 
     // Multibyte case follows
     // Decode from a byte combination out of: [x [y [z w]]]
@@ -114,8 +108,7 @@ where
     }
     ch = utf8_acc_cont_byte(ch, w);
 
-    // SAFETY: A multibyte sequence in UTF-8 or WTF-8 encodes at least U+0080.
-    Some(unsafe { NonAsciiCodePoint::new_unchecked(ch) }.as_inner())
+    Some(ch)
 }
 
 const NONASCII_MASK: usize = usize::repeat_u8(0x80);

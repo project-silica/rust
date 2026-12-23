@@ -1,6 +1,5 @@
 use crate::spec::{
-    Arch, Env, LlvmAbi, Os, PanicStrategy, RelocModel, StdCrate, StdSupport, Target,
-    TargetMetadata, TargetOptions, cvs,
+    Arch, Env, LlvmAbi, Os, PanicStrategy, RelocModel, Target, TargetMetadata, TargetOptions, cvs,
 };
 
 pub(crate) fn target() -> Target {
@@ -12,7 +11,6 @@ pub(crate) fn target() -> Target {
             tier: Some(3),
             host_tools: Some(false),
             std: Some(true),
-            standard_library_support: StdSupport::from_crate(StdCrate::Std),
         },
         pointer_width: 32,
         arch: Arch::RiscV32,
@@ -29,12 +27,12 @@ pub(crate) fn target() -> Target {
             atomic_cas: true,
 
             llvm_abiname: LlvmAbi::Ilp32f,
-            features: "+m,+a,+c,+f,+relax".into(),
+            features: "+m,+a,+c,+f".into(),
             panic_strategy: PanicStrategy::Abort,
             relocation_model: RelocModel::Static,
             emit_debug_gdb_scripts: false,
             eh_frame_header: false,
-            ..
+            ..Default::default()
         },
     }
 }

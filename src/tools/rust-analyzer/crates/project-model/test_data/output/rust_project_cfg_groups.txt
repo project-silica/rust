@@ -13,9 +13,7 @@
                 ),
             },
             crate_attrs: [],
-            target_kind: Lib {
-                is_proc_macro: false,
-            },
+            is_proc_macro: false,
             proc_macro_cwd: AbsPathBuf(
                 "$ROOT$",
             ),
@@ -66,9 +64,7 @@
                 ),
             },
             crate_attrs: [],
-            target_kind: Lib {
-                is_proc_macro: false,
-            },
+            is_proc_macro: false,
             proc_macro_cwd: AbsPathBuf(
                 "$ROOT$",
             ),

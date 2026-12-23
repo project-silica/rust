@@ -1,5 +1,6 @@
 use std::collections::hash_map::Entry;
 use std::fmt::Debug;
+use std::mem;
 use std::ops::{ControlFlow, Deref};
 
 use rustc_attr_ir::lang_items::LangItem;
@@ -10,7 +11,7 @@ use rustc_hir::def_id::{CRATE_DEF_ID, DefId, LOCAL_CRATE};
 use rustc_infer::infer::canonical::query_response::make_query_region_constraints;
 use rustc_infer::infer::canonical::{
     Canonical, CanonicalExt as _, CanonicalQueryInput, CanonicalVarKind, CanonicalVarValues,
-    Canonicalized, QueryRegionConstraint, instantiate_value,
+    QueryRegionConstraint,
 };
 use rustc_infer::infer::{InferCtxt, RegionVariableOrigin, SubregionOrigin, TyCtxtInferExt};
 use rustc_infer::traits::solve::{
@@ -18,22 +19,20 @@ use rustc_infer::traits::solve::{
 };
 use rustc_lint_defs::builtin::RECURSION_DEPTH_EXCEEDING_LIMIT;
 use rustc_middle::traits::query::NoSolution;
-use rustc_middle::traits::solve::MaybeInfo;
+use rustc_middle::traits::solve::{Certainty, MaybeInfo};
 use rustc_middle::ty::print::{FmtPrinter, Print};
-use rustc_middle::ty::transmute::Answer;
 use rustc_middle::ty::{
-    self, CanonicalizerState, MayBeErased, Region, Ty, TyCtxt, TypeFlags, TypeFoldable,
-    TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor, TypingMode,
+    self, CanonicalizerState, MayBeErased, Ty, TyCtxt, TypeFlags, TypeFoldable, TypeSuperVisitable,
+    TypeVisitable, TypeVisitableExt, TypeVisitor, TypingMode,
 };
 use rustc_next_trait_solver::solve::{GoalStalledOn, GoalStalledOnOpaques, TyOrConstInferVar};
 use rustc_span::{DUMMY_SP, Span};
 use rustc_structures::Limit;
-use rustc_transmute::TransmuteTypeEnv;
 use thin_vec::{ThinVec, thin_vec};
 
 use super::inspect::InferCtxtProofTreeExt;
 use crate::solve::inspect::{self, InspectConfig, ProofTreeVisitor};
-use crate::traits::{EvaluateConstErr, ObligationCause, implicit_fast_path, specialization_graph};
+use crate::traits::{EvaluateConstErr, ObligationCause, sizedness_fast_path, specialization_graph};
 
 #[repr(transparent)]
 pub struct SolverDelegate<'tcx>(InferCtxt<'tcx>);
@@ -64,7 +63,9 @@ impl<'tcx> SolverDelegate<'tcx> {
 
 /// Create a [`ComputeGoalFastPathOutcome`] signalling the goal is stalled
 /// on a list of [`ty::GenericArg`]
-fn goal_stalled_on_args(stalled_vars: ThinVec<TyOrConstInferVar>) -> ComputeGoalFastPathOutcome {
+fn goal_stalled_on_args<'tcx>(
+    stalled_vars: ThinVec<TyOrConstInferVar>,
+) -> ComputeGoalFastPathOutcome<'tcx> {
     ComputeGoalFastPathOutcome::TriviallyStalled {
         stalled_on: GoalStalledOn {
             stalled_vars,
@@ -78,9 +79,9 @@ fn goal_stalled_on_args(stalled_vars: ThinVec<TyOrConstInferVar>) -> ComputeGoal
 /// Create a [`ComputeGoalFastPathOutcome`] signalling the  goal is stalled
 /// on a list of [`ty::GenericArg`] *or* the opaque type storage being nonempty.
 ///
-fn goal_stalled_on_args_or_nonempty_opaques(
+fn goal_stalled_on_args_or_nonempty_opaques<'tcx>(
     stalled_vars: ThinVec<TyOrConstInferVar>,
-) -> ComputeGoalFastPathOutcome {
+) -> ComputeGoalFastPathOutcome<'tcx> {
     ComputeGoalFastPathOutcome::TriviallyStalled {
         stalled_on: GoalStalledOn {
             stalled_vars,
@@ -150,7 +151,7 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
         &self,
         goal: Goal<'tcx, ty::Predicate<'tcx>>,
         span: Span,
-    ) -> ComputeGoalFastPathOutcome {
+    ) -> ComputeGoalFastPathOutcome<'tcx> {
         use ComputeGoalFastPathOutcome as Outcome;
 
         // FIXME(-Zassumptions-on-binders): actually handle fast path
@@ -174,27 +175,12 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
                     goal_stalled_on_args_or_nonempty_opaques(thin_vec![TyOrConstInferVar::Ty(vid)])
                 } else if trait_pred.polarity() == ty::ClausePolarity::Positive {
                     match self.0.tcx.as_lang_item(trait_pred.def_id()) {
-                        Some(lang_item @ (LangItem::Sized | LangItem::MetaSized)) => {
-                            let sizedness = if lang_item == LangItem::Sized {
-                                ty::SizedTraitKind::Sized
-                            } else {
-                                ty::SizedTraitKind::MetaSized
-                            };
-
-                            // Avoid deep resolution when sizedness is already known.
-                            // Keep the fallback for error tainting and nontrivial goals.
-                            if !goal.predicate.references_error()
-                                && self_ty.has_trivial_sizedness(self.tcx, sizedness)
-                            {
+                        Some(LangItem::Sized) | Some(LangItem::MetaSized) => {
+                            let predicate = self.deeply_resolve_ignoring_regions(goal.predicate);
+                            if sizedness_fast_path(self.tcx, predicate, goal.param_env) {
                                 Outcome::TriviallyHolds
                             } else {
-                                let predicate =
-                                    self.deeply_resolve_ignoring_regions(goal.predicate);
-                                if implicit_fast_path(self.tcx, predicate, goal.param_env) {
-                                    Outcome::TriviallyHolds
-                                } else {
-                                    Outcome::NoFastPath
-                                }
+                                Outcome::NoFastPath
                             }
                         }
                         Some(LangItem::Copy | LangItem::Clone) => {
@@ -229,16 +215,11 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
                     return Outcome::NoFastPath;
                 }
 
-                // We use `VisibleForLeakCheck::Yes` for `RegionOutlives` goals without
-                // the fast path. However, we always change region constraints from nested
-                // goals to `VisibleForLeakCheck::No`, so to be consistent with this
-                // behavior as we avoid the nested goal boundary, we have to manually
-                // set the flag.
                 self.0.sub_regions(
                     SubregionOrigin::RelateRegionParamBound(span, None),
                     outlives.1,
                     outlives.0,
-                    ty::VisibleForLeakCheck::No,
+                    ty::VisibleForLeakCheck::Yes,
                 );
                 Outcome::TriviallyHolds
             }
@@ -248,10 +229,6 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
                 }
 
                 let ty = self.deeply_resolve_ignoring_regions(outlives.0);
-                if ty.has_non_rigid_aliases() {
-                    return Outcome::NoFastPath;
-                }
-
                 let mut infer_collector = CollectNonRegionInfer {
                     infers: Default::default(),
                     visited: Default::default(),
@@ -270,6 +247,10 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
                     );
                 }
 
+                if ty.has_non_rigid_aliases() {
+                    return Outcome::NoFastPath;
+                }
+
                 self.0.register_type_outlives_constraint(
                     outlives.0,
                     outlives.1,
@@ -285,7 +266,7 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
                 }
 
                 match (self.shallow_resolve(a).kind(), self.shallow_resolve(b).kind()) {
-                    (ty::Infer(ty::TyVar(a_vid)), ty::Infer(ty::TyVar(b_vid))) => {
+                    (&ty::Infer(ty::TyVar(a_vid)), &ty::Infer(ty::TyVar(b_vid))) => {
                         self.sub_unify_ty_vids_raw(a_vid, b_vid);
                         goal_stalled_on_args(thin_vec![
                             TyOrConstInferVar::Ty(a_vid),
@@ -385,17 +366,15 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
     fn make_deduplicated_region_constraints(
         &self,
     ) -> Vec<(ty::RegionConstraint<'tcx>, ty::VisibleForLeakCheck)> {
-        // Cannot use `take_registered_type_outlives_constraints` as we may compute the response
+        // Cannot use `take_registered_region_obligations` as we may compute the response
         // inside of a `probe` whenever we have multiple choices inside of the solver.
-        let type_outlives_constraints =
-            self.0.inner.borrow().type_outlives_constraints().to_owned();
+        let region_obligations = self.0.inner.borrow().region_obligations().to_owned();
         let region_assumptions = self.0.inner.borrow().region_assumptions().to_owned();
         let region_constraints = self.0.with_region_constraints(|region_constraints| {
             make_query_region_constraints(
-                type_outlives_constraints,
+                region_obligations,
                 region_constraints,
                 region_assumptions,
-                None,
             )
         });
 
@@ -420,13 +399,6 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
         constraints
     }
 
-    fn instantiate_value<V>(&self, value: Canonicalized<V>, values: CanonicalVarValues<'tcx>) -> V
-    where
-        V: TypeFoldable<TyCtxt<'tcx>>,
-    {
-        instantiate_value(self.tcx, &values, value.into_uninstantiated())
-    }
-
     fn instantiate_canonical<V>(
         &self,
         canonical: Canonical<'tcx, V>,
@@ -442,16 +414,16 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
         &self,
         kind: CanonicalVarKind<'tcx>,
         span: Span,
-        prev_var_values: &[ty::GenericArg<'tcx>],
+        var_values: &[ty::GenericArg<'tcx>],
         universe_map: impl Fn(ty::UniverseIndex) -> ty::UniverseIndex,
     ) -> ty::GenericArg<'tcx> {
-        self.0.instantiate_canonical_var(span, kind, prev_var_values, universe_map)
+        self.0.instantiate_canonical_var(span, kind, var_values, universe_map)
     }
 
     fn add_item_bounds_for_hidden_type(
         &self,
         def_id: DefId,
-        args: ty::GenericArgs<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
         param_env: ty::ParamEnv<'tcx>,
         hidden_ty: Ty<'tcx>,
         goals: &mut Vec<Goal<'tcx, ty::Predicate<'tcx>>>,
@@ -484,7 +456,7 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
             match typing_mode {
                 TypingMode::Coherence
                 | TypingMode::Typeck { .. }
-                | TypingMode::PostTypeckThroughBorrowck { .. }
+                | TypingMode::PostTypeckUntilBorrowck { .. }
                 | TypingMode::Reflection
                 | TypingMode::PostBorrowck { .. } => false,
                 TypingMode::PostAnalysis | TypingMode::Codegen => {
@@ -514,55 +486,48 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
         src: Ty<'tcx>,
         dst: Ty<'tcx>,
         assume: ty::Const<'tcx>,
-    ) -> Result<Answer<Region<'tcx>, Ty<'tcx>>, NoSolution> {
-        rustc_transmute::Assume::from_const(self.tcx, assume)
-            .map(|assume| TransmuteTypeEnv::new(self.0.tcx).is_transmutable(src, dst, assume))
-            .ok_or(NoSolution)
+    ) -> Result<Certainty, NoSolution> {
+        // Erase regions because we compute layouts in `rustc_transmute`,
+        // which will ICE for region vars.
+        let (dst, src) = self.tcx.erase_and_anonymize_regions((dst, src));
+
+        let Some(assume) = rustc_transmute::Assume::from_const(self.tcx, assume) else {
+            return Err(NoSolution);
+        };
+
+        // FIXME(transmutability): This really should be returning nested goals for `Answer::If*`
+        match rustc_transmute::TransmuteTypeEnv::new(self.0.tcx).is_transmutable(src, dst, assume) {
+            rustc_transmute::Answer::Yes => Ok(Certainty::Yes),
+            rustc_transmute::Answer::No(_) | rustc_transmute::Answer::If(_) => Err(NoSolution),
+        }
     }
 
-    fn obtain_canonicalizer_state(&self) -> Box<CanonicalizerState<Self::Interner>> {
-        // Get the top state, or create a new one if none are available.
-        self.cx()
-            .caches
-            .canonicalizer_states
-            .lock()
-            .pop()
-            .unwrap_or_else(|| Box::new(CanonicalizerState::default()))
+    fn obtain_canonicalizer_state(&self) -> CanonicalizerState<Self::Interner> {
+        // We temporarily take the canonicalizer state.
+        mem::take(&mut self.canonicalizer_state.borrow_mut())
     }
 
-    fn release_canonicalizer_state(&self, mut state: Box<CanonicalizerState<Self::Interner>>) {
+    fn release_canonicalizer_state(&self, mut state: CanonicalizerState<Self::Interner>) {
         // Clear (don't deallocate) the state for later reuse.
         state.clear();
-        self.cx().caches.canonicalizer_states.lock().push(state);
+        *self.canonicalizer_state.borrow_mut() = state;
     }
 
     fn emit_next_solver_overflow_fcw(&self, goal: Goal<'tcx, ty::Predicate<'tcx>>, span: Span) {
         let tcx = self.tcx;
+        let goal = self.deeply_resolve_ignoring_regions(goal);
+        let mut visitor = OverflowedGoalChain {
+            span,
+            predicates: vec![],
+            recursion_limit: usize::min(16, tcx.recursion_limit().0),
+        };
+        let _ = self
+            .with_disabled_next_solver_overflow_fcw(|| self.visit_proof_tree(goal, &mut visitor));
         tcx.emit_node_span_lint(
             RECURSION_DEPTH_EXCEEDING_LIMIT,
             CRATE_HIR_ID,
             span,
             rustc_errors::DiagDecorator(|diag| {
-                // We do this in the decorator as that avoids the work
-                // if we don't actually emit the lint.
-                let goal = self.deeply_resolve_ignoring_regions(goal);
-                let recursion_limit = if let Some(specified_limit) = tcx.next_solver_overflow_fcw_limit()
-                {
-                    // Double default limit allows us to see the whole chain.
-                    usize::min(specified_limit, tcx.recursion_limit().0 * 2)
-                } else {
-                    usize::min(16, tcx.recursion_limit().0)
-                };
-                let mut visitor = OverflowedGoalChain {
-                    span,
-                    predicates: vec![],
-                    recursion_limit,
-                };
-
-                let _ = self.with_disabled_next_solver_overflow_fcw(|| {
-                    self.visit_proof_tree(goal, &mut visitor)
-                });
-
                 // FIXME: share this with overflow error in fulfillment instead of duplicating.
                 let pred_str = |pred: ty::Predicate<'tcx>| {
                     let s = pred.to_string();

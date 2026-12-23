@@ -6,8 +6,7 @@ cfg_select! {
         mod imp {
             pub use super::hermit::{getcwd, temp_dir};
             pub use super::unsupported::{
-                JoinPathsError, SplitPaths, SplitPathsRef, chdir, current_exe, home_dir,
-                join_paths, split_paths, split_paths_ref,
+                JoinPathsError, SplitPaths, chdir, current_exe, home_dir, join_paths, split_paths,
             };
         }
     }
@@ -17,8 +16,8 @@ cfg_select! {
         mod unsupported;
         mod imp {
             pub use super::motor::{
-                JoinPathsError, SplitPaths, SplitPathsRef, chdir, current_exe, getcwd, home_dir,
-                join_paths, split_paths, split_paths_ref, temp_dir,
+                JoinPathsError, SplitPaths, chdir, current_exe, getcwd, home_dir, join_paths,
+                split_paths, temp_dir,
             };
         }
     }
@@ -33,8 +32,8 @@ cfg_select! {
         mod imp {
             pub use super::sgx::chdir;
             pub use super::unsupported::{
-                JoinPathsError, SplitPaths, SplitPathsRef, current_exe, getcwd, home_dir,
-                join_paths, split_paths, split_paths_ref, temp_dir,
+                JoinPathsError, SplitPaths, current_exe, getcwd, home_dir, join_paths, split_paths,
+                temp_dir,
             };
         }
     }
@@ -52,8 +51,7 @@ cfg_select! {
         mod unsupported;
         mod imp {
             pub use super::unsupported::{
-                JoinPathsError, SplitPaths, SplitPathsRef, current_exe, home_dir, join_paths,
-                split_paths, split_paths_ref,
+                JoinPathsError, SplitPaths, current_exe, home_dir, join_paths, split_paths,
             };
             pub use super::wasi::{chdir, getcwd, temp_dir};
         }
@@ -69,6 +67,6 @@ cfg_select! {
 }
 
 pub use imp::{
-    JoinPathsError, SplitPaths, SplitPathsRef, chdir, current_exe, getcwd, home_dir, join_paths,
-    split_paths, split_paths_ref, temp_dir,
+    JoinPathsError, SplitPaths, chdir, current_exe, getcwd, home_dir, join_paths, split_paths,
+    temp_dir,
 };

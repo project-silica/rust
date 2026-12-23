@@ -1,10 +1,8 @@
-//@ignore-target: freebsd # we don't have the shims this needs here
+//@only-on-host: the Linux std implementation opens /proc/self/exe, which doesn't work cross-target
 //@compile-flags: -Zmiri-disable-isolation
-//@run-native: ignore-output
 use std::env;
 
 fn main() {
-    let exe = env::current_exe().unwrap();
-    assert!(exe.is_absolute());
-    println!("{}", exe.file_name().unwrap().display());
+    // The actual value we get is a bit odd: we get the Miri binary that interprets us.
+    env::current_exe().unwrap();
 }

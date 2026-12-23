@@ -5,10 +5,9 @@
 )]
 
 use crate::cmp::Ordering;
-use crate::fmt;
 use crate::hash::{Hash, Hasher};
 use crate::marker::StructuralPartialEq;
-use crate::pat::pattern_type;
+use crate::{fmt, pattern_type};
 
 macro_rules! define_valid_range_type {
     ($(
@@ -160,7 +159,6 @@ impl NotAllOnesHelper for i64 {
 
 define_valid_range_type! {
     pub struct CodePointInner(u32 is 0..=0x10ffff);
-    pub struct NonAsciiCodePoint(u32 is 0x80..);
 }
 
 impl CodePointInner {

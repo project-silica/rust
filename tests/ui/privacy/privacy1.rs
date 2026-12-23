@@ -172,7 +172,7 @@ pub mod mytest {
     use self::foo::i::A; //~ ERROR: module `i` is private
 
     pub mod foo {
-        pub use self::i::A as Z;
+        pub use self::i::A as foo;
 
         mod i {
             pub struct A;

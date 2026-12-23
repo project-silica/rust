@@ -59,6 +59,6 @@ pub(crate) fn opts() -> TargetOptions {
         post_link_objects_self_contained: post_link_objects.clone(),
         pre_link_objects,
         post_link_objects,
-        ..
+        ..Default::default()
     }
 }

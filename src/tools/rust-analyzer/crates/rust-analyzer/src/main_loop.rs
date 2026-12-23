@@ -546,6 +546,7 @@ impl GlobalState {
             if client_refresh {
                 // Refresh semantic tokens if the client supports it.
                 if self.config.semantic_tokens_refresh() {
+                    self.semantic_tokens_cache.lock().clear();
                     self.send_request::<lsp_types::SemanticTokensRefreshRequest>((), |_, _| ());
                 }
 
@@ -672,11 +673,7 @@ impl GlobalState {
             let vfs = &self.vfs.read().0;
             self.mem_docs
                 .iter()
-                .filter_map(|path| {
-                    // Ignore paths that aren't in the VFS, such as library
-                    // files that we aren't watching for changes.
-                    vfs.file_id(path)
-                })
+                .map(|path| vfs.file_id(path).unwrap())
                 .filter_map(|(file_id, excluded)| {
                     (excluded == vfs::FileExcluded::No).then_some(file_id)
                 })
@@ -723,10 +720,10 @@ impl GlobalState {
                 let fetch_semantic = self.vfs_done
                     && self.fetch_workspaces_queue.last_op_result().is_some()
                     && (!self.config.run_build_scripts(None)
-                        || (self.fetch_build_data_queue.last_op_result().is_some()
+                        || (self.fetch_build_data_queue.last_op_result().is_none()
                             && !self.fetch_build_data_queue.op_in_progress()))
                     && (!self.config.expand_proc_macros()
-                        || (self.fetch_proc_macros_queue.last_op_result().is_some()
+                        || (self.fetch_proc_macros_queue.last_op_result().is_none()
                             && !self.fetch_proc_macros_queue.op_in_progress()));
                 move |sender| {
                     // We aren't observing the semantics token cache here
@@ -778,11 +775,7 @@ impl GlobalState {
         let subscriptions = self
             .mem_docs
             .iter()
-            .filter_map(|path| {
-                // Ignore paths that aren't in the VFS, such as library
-                // files that we aren't watching for changes.
-                self.vfs.read().0.file_id(path)
-            })
+            .map(|path| self.vfs.read().0.file_id(path).unwrap())
             .filter_map(|(file_id, excluded)| {
                 (excluded == vfs::FileExcluded::No).then_some(file_id)
             })
@@ -829,7 +822,7 @@ impl GlobalState {
     fn update_status_or_notify(&mut self) {
         let status = self.current_status();
         if self.last_reported_status != status {
-            let old_status = std::mem::replace(&mut self.last_reported_status, status.clone());
+            self.last_reported_status = status.clone();
 
             if self.config.server_status_notification() {
                 self.send_notification::<lsp_ext::ServerStatusNotification>(status);
@@ -837,7 +830,7 @@ impl GlobalState {
                 health @ (lsp_ext::Health::Warning | lsp_ext::Health::Error),
                 Some(message),
             ) = (status.health, &status.message)
-                && old_status.message != status.message
+                && self.last_reported_status.message != status.message
             {
                 let open_log_button = tracing::enabled!(tracing::Level::ERROR)
                     && (self.fetch_build_data_error().is_err()
@@ -928,10 +921,7 @@ impl GlobalState {
                         }
                         Err(e) => self.show_message(
                             lsp_types::MessageType::Error,
-                            format!(
-                                "Failed to spawn project discovery command in {}: {e:#}",
-                                current_dir,
-                            ),
+                            format!("Failed to spawn project discovery command: {e:#}"),
                             false,
                         ),
                     }
@@ -1042,15 +1032,11 @@ impl GlobalState {
 
                 let mut message = format!("{n_done}/{n_total}");
                 if let Some(dir) = dir {
-                    let common_std = "lib/rustlib/src/rust";
                     message += &format!(
                         ": {}",
                         match dir.strip_prefix(self.config.workspace_root_for(&dir)) {
                             Some(relative_path) => relative_path.as_utf8_path(),
-                            None => match dir.short_relative_by(common_std) {
-                                Some(short) => short.as_ref(),
-                                None => dir.as_ref(),
-                            },
+                            None => dir.as_ref(),
                         }
                     );
                 }

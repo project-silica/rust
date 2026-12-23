@@ -16,7 +16,7 @@ use hir_def::{
     visibility::{Visibility, VisibilityExplicitness},
 };
 use hir_expand::{HirFileId, name::Name};
-use hir_ide::{
+use hir_ty::{
     db::HirDatabase,
     display::{HirDisplay, hir_display_with_store},
 };

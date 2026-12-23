@@ -145,12 +145,7 @@ impl Command {
     }
 }
 
-fn cmd_exec(
-    command: &mut Command,
-    stdout: Stdio,
-    stderr: Stdio,
-    stdin: Stdio,
-) -> io::Result<(ExitStatus, uefi_command_internal::Image)> {
+pub fn output(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let prog_path = resolve_program(&command.prog)
         .ok_or(io::const_error!(io::ErrorKind::NotFound, "could not find the program."))?;
     let mut cmd = uefi_command_internal::Image::load_image(prog_path.as_os_str())?;
@@ -162,7 +157,7 @@ fn cmd_exec(
     }
 
     // Setup Stdout
-    let stdout = command.stdout.take().unwrap_or(stdout);
+    let stdout = command.stdout.take().unwrap_or(Stdio::MakePipe);
     let stdout = Command::create_pipe(stdout)?;
     if let Some(con) = stdout {
         cmd.stdout_init(con)
@@ -171,7 +166,7 @@ fn cmd_exec(
     };
 
     // Setup Stderr
-    let stderr = command.stderr.take().unwrap_or(stderr);
+    let stderr = command.stderr.take().unwrap_or(Stdio::MakePipe);
     let stderr = Command::create_pipe(stderr)?;
     if let Some(con) = stderr {
         cmd.stderr_init(con)
@@ -180,7 +175,7 @@ fn cmd_exec(
     };
 
     // Setup Stdin
-    let stdin = command.stdin.take().unwrap_or(stdin);
+    let stdin = command.stdin.take().unwrap_or(Stdio::Null);
     let stdin = Command::create_stdin(stdin)?;
     if let Some(con) = stdin {
         cmd.stdin_init(con)
@@ -200,9 +195,9 @@ fn cmd_exec(
         }
     }
 
-    let stat = cmd.start_image();
+    let stat = cmd.start_image()?;
 
-    // Rollback any env changes, even if the image failed to start
+    // Rollback any env changes
     if let Some(e) = env {
         for (k, (v, _)) in e {
             match v {
@@ -212,22 +207,10 @@ fn cmd_exec(
         }
     }
 
-    let stat = stat?;
-
-    Ok((ExitStatus(stat), cmd))
-}
-
-pub fn output(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    let (stat, cmd) = cmd_exec(command, Stdio::MakePipe, Stdio::MakePipe, Stdio::Null)?;
-
     let stdout = cmd.stdout()?;
     let stderr = cmd.stderr()?;
 
-    Ok((stat, stdout, stderr))
-}
-
-pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
-    cmd_exec(command, Stdio::Inherit, Stdio::Inherit, Stdio::Inherit).map(|(x, _)| x)
+    Ok((ExitStatus(stat), stdout, stderr))
 }
 
 impl From<ChildPipe> for Stdio {

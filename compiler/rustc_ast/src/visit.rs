@@ -22,7 +22,7 @@ use thin_vec::ThinVec;
 use crate::ast::*;
 use crate::tokenstream::DelimSpan;
 
-#[derive(Copy, Clone, Hash, Debug, PartialEq, Eq, StableHash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, StableHash)]
 pub enum AssocCtxt {
     Trait,
     Impl { of_trait: bool },
@@ -363,7 +363,6 @@ macro_rules! for_each_ast_visit_hook {
             visit_test_binder_constraints(TestBinderConstraints) => walk_test_binder_constraints;
             visit_test_binder_exists(TestBinderExists) => walk_test_binder_exists;
             visit_test_binder_forall(TestBinderForall) => walk_test_binder_forall;
-            visit_test_binder_item(TestBinderItem) => walk_test_binder_item;
             visit_trait_ref(TraitRef) => walk_trait_ref;
             visit_ty(Ty) => walk_ty;
             visit_ty_pat(TyPat) => walk_ty_pat;
@@ -433,7 +432,6 @@ macro_rules! common_visitor_and_walkers {
         impl_visitable_noop! {
             // tidy-alphabetical-start
             AttrId,
-            GeneratedAttr,
             Movability,
             Mutability,
             Pinnedness,
@@ -446,7 +444,7 @@ macro_rules! common_visitor_and_walkers {
             crate::token::Delimiter,
             crate::token::Lit,
             crate::token::LitKind,
-            crate::tokenstream::LazyTokenStream,
+            crate::tokenstream::LazyAttrTokenStream,
             crate::tokenstream::TokenStream,
             rustc_data_structures::fx::FxHashMap<Symbol, usize>,
             rustc_span::ByteSymbol,
@@ -544,6 +542,7 @@ macro_rules! common_visitor_and_walkers {
             MethodCall,
             ModKind,
             ModSpans,
+            MutTy,
             NormalAttr,
             Parens,
             ParenthesizedArgs,
@@ -553,7 +552,6 @@ macro_rules! common_visitor_and_walkers {
             RangeLimits,
             RangeSyntax,
             Recovered,
-            RescopeKind,
             RestrictionKind,
             Safety,
             StaticItem,
@@ -562,7 +560,6 @@ macro_rules! common_visitor_and_walkers {
             StructExpr,
             StructRest,
             Term,
-            TestBinderRegionEquality,
             Trait,
             TraitBoundModifiers,
             TraitObjectSyntax,
@@ -577,6 +574,7 @@ macro_rules! common_visitor_and_walkers {
             VisibilityKind,
             WhereBoundPredicate,
             WhereClause,
+            WhereEqPredicate,
             WhereRegionPredicate,
             YieldKind,
             // tidy-alphabetical-end
@@ -1102,8 +1100,6 @@ macro_rules! common_visitor_and_walkers {
                     visit_visitable!(vis, f),
                 ExprKind::OffsetOf(container, fields) =>
                     visit_visitable!(vis, container, fields),
-                ExprKind::RawHandle(subexpression) =>
-                    visit_visitable!(vis, subexpression),
                 ExprKind::Yield(kind) =>
                     visit_visitable!(vis, kind),
                 ExprKind::Try(subexpression) =>
@@ -1116,10 +1112,8 @@ macro_rules! common_visitor_and_walkers {
                     visit_visitable!(vis, bytes),
                 ExprKind::UnsafeBinderCast(kind, expr, ty) =>
                     visit_visitable!(vis, kind, expr, ty),
-                ExprKind::Gca(expr) =>
+                ExprKind::GcaMacro(expr) =>
                     visit_visitable!(vis, expr),
-                ExprKind::Rescope(kind, label, expr) =>
-                    visit_visitable!(vis, kind, label, expr),
                 ExprKind::Err(_guar) => {}
                 ExprKind::Dummy => {}
             }

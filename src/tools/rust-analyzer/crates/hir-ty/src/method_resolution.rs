@@ -450,7 +450,10 @@ pub(crate) fn lookup_impl_method_query<'db>(
 
     (
         impl_fn,
-        GenericArgs::new_from_iter(impl_subst.iter().chain(fn_subst.iter().skip(trait_params))),
+        GenericArgs::new_from_iter(
+            interner,
+            impl_subst.iter().chain(fn_subst.iter().skip(trait_params)),
+        ),
     )
 }
 
@@ -711,42 +714,13 @@ impl<'db> TraitImpls<'db> {
         if result.map.is_empty() { None } else { Some(Box::new(result)) }
     }
 
-    #[salsa::tracked(returns(ref))]
-    fn for_crate_and_deps(
-        db: &'db dyn HirDatabase,
-        krate: Crate,
-    ) -> (Box<[Arc<Self>]>, FxHashMap<TraitId, Box<[u32]>>) {
-        let mut crates_by_trait = FxHashMap::<_, Vec<_>>::default();
-        let impls = krate
-            .transitive_deps(db)
-            .into_iter()
-            .enumerate()
-            .map(|(index, dep)| {
-                let impls = Self::for_crate(db, dep);
-                let index = u32::try_from(index).unwrap();
-                for &trait_ in impls.map.keys() {
-                    crates_by_trait.entry(trait_).or_default().push(index);
-                }
-                impls.clone()
-            })
-            .collect();
-        let crates_by_trait =
-            crates_by_trait.into_iter().map(|(id, indices)| (id, indices.into_boxed_slice()));
-        (impls, crates_by_trait.collect())
+    #[salsa::tracked(returns(deref))]
+    pub fn for_crate_and_deps(db: &'db dyn HirDatabase, krate: Crate) -> Box<[Arc<Self>]> {
+        krate.transitive_deps(db).iter().map(|&dep| Self::for_crate(db, dep).clone()).collect()
     }
 }
 
 impl<'db> TraitImpls<'db> {
-    pub(crate) fn for_crate_and_deps_for_trait(
-        db: &'db dyn HirDatabase,
-        krate: Crate,
-        trait_: TraitId,
-    ) -> impl Iterator<Item = &'db Self> + Clone {
-        let (impls, crates_by_trait) = Self::for_crate_and_deps(db, krate);
-        let indices = crates_by_trait.get(&trait_).map(Box::as_ref).unwrap_or_default();
-        indices.iter().map(|&index| impls[index as usize].as_ref())
-    }
-
     fn collect_def_map(db: &'db dyn HirDatabase, def_map: &DefMap) -> Self {
         let lang_items = hir_def::lang_item::lang_items(db, def_map.krate());
         let mut map = FxHashMap::default();
@@ -876,32 +850,31 @@ impl<'db> TraitImpls<'db> {
         }
     }
 
-    pub(crate) fn for_each_blanket_impl<R: VisitorResult, I: Iterator<Item = &'db Self>>(
+    pub fn for_each_crate_and_block<R: VisitorResult>(
         db: &'db dyn HirDatabase,
-        trait_: TraitId,
+        krate: Crate,
         block: Option<BlockIdLt<'db>>,
-        in_self_and_deps: impl FnOnce() -> I,
-        mut for_each: impl FnMut(ImplId) -> R,
+        for_each: &mut dyn FnMut(&TraitImpls<'db>) -> R,
     ) -> R {
         let blocks = std::iter::successors(block, |block| block.module(db).block(db));
-        let impls = blocks
-            .filter_map(|block| Self::for_block(db, block))
-            .chain(std::iter::once_with(in_self_and_deps).flatten());
-        for impls in impls {
-            for &impl_ in impls.blanket_impls(trait_) {
-                try_visit!(for_each(impl_));
-            }
+        for impl_ in blocks.filter_map(|block| Self::for_block(db, block)) {
+            try_visit!(for_each(impl_));
+        }
+        for impl_ in Self::for_crate_and_deps(db, krate) {
+            try_visit!(for_each(impl_));
         }
         R::output()
     }
 
-    pub(crate) fn for_each_crate_and_block_trait_and_type<R: VisitorResult>(
+    /// Like [`Self::for_each_crate_and_block()`], but takes in account two blocks, one for a trait and one for a self type.
+    pub fn for_each_crate_and_block_trait_and_type<R: VisitorResult>(
         db: &'db dyn HirDatabase,
-        in_self_and_deps: impl Iterator<Item = &'db Self>,
+        krate: Crate,
         type_block: Option<BlockIdLt<'db>>,
         trait_block: Option<BlockIdLt<'db>>,
         for_each: &mut dyn FnMut(&TraitImpls<'db>) -> R,
     ) -> R {
+        let in_self_and_deps = TraitImpls::for_crate_and_deps(db, krate);
         for impl_ in in_self_and_deps {
             try_visit!(for_each(impl_));
         }

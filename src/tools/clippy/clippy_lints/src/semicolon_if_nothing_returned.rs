@@ -17,11 +17,15 @@ declare_clippy_lint! {
     ///
     /// ### Example
     /// ```no_run
-    /// println!("Hello world")
+    /// fn main() {
+    ///     println!("Hello world")
+    /// }
     /// ```
     /// Use instead:
     /// ```no_run
-    /// println!("Hello world");
+    /// fn main() {
+    ///     println!("Hello world");
+    /// }
     /// ```
     #[clippy::version = "1.52.0"]
     pub SEMICOLON_IF_NOTHING_RETURNED,

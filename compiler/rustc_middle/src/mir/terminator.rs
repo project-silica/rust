@@ -3,6 +3,7 @@
 use std::slice;
 
 use rustc_ast::InlineAsmOptions;
+use rustc_attr_ir::AttributeKind;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::packed::Pu128;
 use rustc_macros::{StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisitable};
@@ -103,13 +104,7 @@ impl SwitchTargets {
     /// Returns true if all targets (including the fallback target) are distinct.
     #[inline]
     pub fn is_distinct(&self) -> bool {
-        match self.targets.as_slice() {
-            // ~95% of cases in our benchmark suite are 2 or 3 targets,
-            // Avoid allocating the HashSet for those.
-            &[a, b] => a != b,
-            &[a, b, c] => a != b && a != c && b != c,
-            targets => targets.iter().collect::<FxHashSet<_>>().len() == targets.len(),
-        }
+        self.targets.iter().collect::<FxHashSet<_>>().len() == self.targets.len()
     }
 }
 
@@ -424,6 +419,7 @@ impl<O: fmt::Debug> fmt::Display for AssertKind<O> {
 pub struct Terminator<'tcx> {
     pub source_info: SourceInfo,
     pub kind: TerminatorKind<'tcx>,
+    pub attributes: ThinVec<AttributeKind>,
 }
 
 impl<'tcx> Terminator<'tcx> {
@@ -483,11 +479,6 @@ impl<'tcx> TerminatorKind<'tcx> {
     pub fn if_(cond: Operand<'tcx>, t: BasicBlock, f: BasicBlock) -> TerminatorKind<'tcx> {
         TerminatorKind::SwitchInt { discr: cond, targets: SwitchTargets::static_if(0, f, t) }
     }
-
-    #[inline]
-    pub fn goto(target: BasicBlock) -> TerminatorKind<'tcx> {
-        TerminatorKind::Goto { target, loop_hint_attrs: ThinVec::new() }
-    }
 }
 
 pub use helper::*;
@@ -536,7 +527,7 @@ mod helper {
                     mk_successors(slice::from_ref(t), Some(u), None)
                 }
                 // single successor
-                Goto { target: ref t, .. }
+                Goto { target: ref t }
                 | Call { target: None, unwind: UnwindAction::Cleanup(ref t), .. }
                 | Call { target: Some(ref t), unwind: _, .. }
                 | Yield { resume: ref t, drop: None, .. }
@@ -599,7 +590,7 @@ mod helper {
                         f(u)
                     }
                 }
-                Goto { target, .. } => {
+                Goto { target } => {
                     f(target);
                 }
                 UnwindResume
@@ -684,7 +675,7 @@ impl<'tcx> TerminatorKind<'tcx> {
     #[inline]
     pub fn as_goto(&self) -> Option<BasicBlock> {
         match self {
-            TerminatorKind::Goto { target, loop_hint_attrs: _ } => Some(*target),
+            TerminatorKind::Goto { target } => Some(*target),
             _ => None,
         }
     }
@@ -754,7 +745,7 @@ impl<'tcx> TerminatorKind<'tcx> {
             | CoroutineDrop
             | Unreachable => TerminatorEdges::None,
 
-            Goto { target, loop_hint_attrs: _ } => TerminatorEdges::Single(target),
+            Goto { target } => TerminatorEdges::Single(target),
 
             // FIXME: Maybe we need also TerminatorEdges::Trio for async drop
             // (target + unwind + dropline)

@@ -17,9 +17,7 @@
                 "#![feature(f16,f128)]",
                 "#![crate_type = \"lib\"]",
             ],
-            target_kind: Lib {
-                is_proc_macro: false,
-            },
+            is_proc_macro: false,
             proc_macro_cwd: AbsPathBuf(
                 "$ROOT$",
             ),

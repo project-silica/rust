@@ -616,11 +616,10 @@ pub fn run_test(
 ) -> Option<thread::JoinHandle<()>> {
     let TestDescAndFn { desc, testfn } = test;
 
-    // Emscripten can catch panics, and test for `panic=unwind` on other wasm
-    // targets to see if they can catch panics.
+    // Emscripten can catch panics but other wasm targets cannot
     let ignore_because_no_process_support = desc.should_panic != ShouldPanic::No
         && (cfg!(target_family = "wasm") || cfg!(target_os = "zkvm"))
-        && !(cfg!(target_os = "emscripten") || cfg!(panic = "unwind"));
+        && !cfg!(target_os = "emscripten");
 
     if force_ignore || desc.ignore || ignore_because_no_process_support {
         let message = CompletedTest::new(id, desc, TrIgnored, None, Vec::new());
@@ -668,8 +667,7 @@ pub fn run_test(
             // level.
             let supports_threads = !cfg!(target_os = "emscripten")
                 && !cfg!(target_family = "wasm")
-                && !cfg!(target_os = "zkvm")
-                && !cfg!(target_os = "uefi");
+                && !cfg!(target_os = "zkvm");
             if supports_threads {
                 let cfg = thread::Builder::new().name(name.as_slice().to_owned());
                 let mut runtest = Arc::new(Mutex::new(Some(runtest)));

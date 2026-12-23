@@ -1,8 +1,9 @@
 use std::fmt::Debug;
 use std::ops::Deref;
 
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_hir as hir;
+use rustc_hir::GenericArg;
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def_id::DefId;
 use rustc_hir_analysis::hir_ty_lowering::generics::{
     check_generic_arg_count_for_value_path, lower_generic_args,
@@ -13,7 +14,6 @@ use rustc_hir_analysis::hir_ty_lowering::{
 use rustc_infer::infer::{
     BoundRegionConversionTime, DefineOpaqueTypes, InferOk, RegionVariableOrigin,
 };
-use rustc_infer::traits::WellFormedLoc;
 use rustc_lint_defs::builtin::{
     AMBIGUOUS_GLOB_IMPORTED_TRAITS, RESOLVING_TO_ITEMS_SHADOWING_SUPERTRAIT_ITEMS,
 };
@@ -23,8 +23,8 @@ use rustc_middle::ty::adjustment::{
     PointerCoercion,
 };
 use rustc_middle::ty::{
-    self, AssocContainer, GenericArgs, GenericParamDefKind, Ty, TyCtxt, TypeFoldable,
-    TypeVisitableExt, Unnormalized, UserArgs,
+    self, AssocContainer, GenericArgs, GenericArgsRef, GenericParamDefKind, Ty, TyCtxt,
+    TypeFoldable, TypeVisitableExt, Unnormalized, UserArgs,
 };
 use rustc_span::{DUMMY_SP, Span, bug, span_bug};
 use rustc_trait_selection::traits;
@@ -40,7 +40,6 @@ pub(crate) struct ConfirmContext<'a, 'tcx> {
     self_expr: &'tcx hir::Expr<'tcx>,
     call_expr: &'tcx hir::Expr<'tcx>,
     skip_record_for_diagnostics: bool,
-    call_args: Option<&'tcx [hir::Expr<'tcx>]>,
 }
 
 impl<'a, 'tcx> Deref for ConfirmContext<'a, 'tcx> {
@@ -65,7 +64,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         unadjusted_self_ty: Ty<'tcx>,
         pick: &probe::Pick<'tcx>,
         segment: &'tcx hir::PathSegment<'tcx>,
-        args: Option<&'tcx [hir::Expr<'tcx>]>,
     ) -> ConfirmResult<'tcx> {
         debug!(
             "confirm(unadjusted_self_ty={:?}, pick={:?}, generic_args={:?})",
@@ -73,7 +71,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         );
 
         let mut confirm_cx = ConfirmContext::new(self, span, self_expr, call_expr);
-        confirm_cx.call_args = args;
         confirm_cx.confirm(unadjusted_self_ty, pick, segment)
     }
 
@@ -99,14 +96,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
         self_expr: &'tcx hir::Expr<'tcx>,
         call_expr: &'tcx hir::Expr<'tcx>,
     ) -> ConfirmContext<'a, 'tcx> {
-        ConfirmContext {
-            fcx,
-            span,
-            self_expr,
-            call_expr,
-            skip_record_for_diagnostics: false,
-            call_args: None,
-        }
+        ConfirmContext { fcx, span, self_expr, call_expr, skip_record_for_diagnostics: false }
     }
 
     fn confirm(
@@ -234,7 +224,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
 
                 if unsize {
                     let unsized_ty = if let ty::Array(elem_ty, _) = base_ty.kind() {
-                        Ty::new_slice(self.tcx, elem_ty)
+                        Ty::new_slice(self.tcx, *elem_ty)
                     } else {
                         bug!(
                             "AutorefOrPtrAdjustment's unsize flag should only be set for array ty, found {}",
@@ -250,7 +240,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
             }
             Some(probe::AutorefOrPtrAdjustment::ToConstPtr) => {
                 target = match target.kind() {
-                    ty::RawPtr(ty, mutbl) => {
+                    &ty::RawPtr(ty, mutbl) => {
                         assert!(mutbl.is_mut());
                         Ty::new_imm_ptr(self.tcx, ty)
                     }
@@ -269,7 +259,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
                 target = match target.kind() {
                     ty::Adt(pin, args) if self.tcx.is_lang_item(pin.did(), LangItem::Pin) => {
                         let inner_ty = match args[0].expect_ty().kind() {
-                            ty::Ref(_, ty, _) => ty,
+                            ty::Ref(_, ty, _) => *ty,
                             _ => bug!("Expected a reference type for argument to Pin"),
                         };
                         adjustments.push(Adjustment {
@@ -301,7 +291,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
         &mut self,
         self_ty: Ty<'tcx>,
         pick: &probe::Pick<'tcx>,
-    ) -> GenericArgs<'tcx> {
+    ) -> GenericArgsRef<'tcx> {
         match pick.kind {
             probe::InherentImplPick => {
                 let impl_def_id = pick.item.container_id(self.tcx);
@@ -333,32 +323,27 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
                     return ty::GenericArgs::extend_with_error(self.tcx, trait_def_id, &[]);
                 }
 
-                self.extract_existential_trait_ref(
-                    self_ty,
-                    trait_def_id,
-                    |this, object_ty, principal| {
-                        // The object data has no entry for the Self
-                        // Type. For the purposes of this method call, we
-                        // instantiate the object type itself. This
-                        // wouldn't be a sound instantiation in all cases,
-                        // since each instance of the object type is a
-                        // different existential and hence could match
-                        // distinct types (e.g., if `Self` appeared as an
-                        // argument type), but those cases have already
-                        // been ruled out when we deemed the trait to be
-                        // "dyn-compatible".
-                        let original_poly_trait_ref = principal.with_self_ty(this.tcx, object_ty);
-                        let upcast_poly_trait_ref =
-                            this.upcast(original_poly_trait_ref, trait_def_id);
-                        let upcast_trait_ref =
-                            this.instantiate_binder_with_fresh_vars(upcast_poly_trait_ref);
-                        debug!(
-                            "original_poly_trait_ref={:?} upcast_trait_ref={:?} target_trait={:?}",
-                            original_poly_trait_ref, upcast_trait_ref, trait_def_id
-                        );
-                        upcast_trait_ref.args
-                    },
-                )
+                self.extract_existential_trait_ref(self_ty, |this, object_ty, principal| {
+                    // The object data has no entry for the Self
+                    // Type. For the purposes of this method call, we
+                    // instantiate the object type itself. This
+                    // wouldn't be a sound instantiation in all cases,
+                    // since each instance of the object type is a
+                    // different existential and hence could match
+                    // distinct types (e.g., if `Self` appeared as an
+                    // argument type), but those cases have already
+                    // been ruled out when we deemed the trait to be
+                    // "dyn-compatible".
+                    let original_poly_trait_ref = principal.with_self_ty(this.tcx, object_ty);
+                    let upcast_poly_trait_ref = this.upcast(original_poly_trait_ref, trait_def_id);
+                    let upcast_trait_ref =
+                        this.instantiate_binder_with_fresh_vars(upcast_poly_trait_ref);
+                    debug!(
+                        "original_poly_trait_ref={:?} upcast_trait_ref={:?} target_trait={:?}",
+                        original_poly_trait_ref, upcast_trait_ref, trait_def_id
+                    );
+                    upcast_trait_ref.args
+                })
             }
 
             probe::TraitPick { .. } => {
@@ -380,18 +365,9 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
         }
     }
 
-    fn extract_existential_trait_ref<F>(
-        &mut self,
-        self_ty: Ty<'tcx>,
-        trait_def_id: DefId,
-        mut closure: F,
-    ) -> GenericArgs<'tcx>
+    fn extract_existential_trait_ref<R, F>(&mut self, self_ty: Ty<'tcx>, mut closure: F) -> R
     where
-        F: FnMut(
-            &mut ConfirmContext<'a, 'tcx>,
-            Ty<'tcx>,
-            ty::PolyExistentialTraitRef<'tcx>,
-        ) -> GenericArgs<'tcx>,
+        F: FnMut(&mut ConfirmContext<'a, 'tcx>, Ty<'tcx>, ty::PolyExistentialTraitRef<'tcx>) -> R,
     {
         // If we specified that this is an object method, then the
         // self-type ought to be something that can be dereferenced to
@@ -421,11 +397,11 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
                 _ => None,
             })
             .unwrap_or_else(|| {
-                self.dcx().span_delayed_bug(
+                span_bug!(
                     self.span,
-                    format!("self-type `{self_ty}` for ObjectPick never dereferenced to an object"),
-                );
-                ty::GenericArgs::extend_with_error(self.tcx, trait_def_id, &[])
+                    "self-type `{}` for ObjectPick never dereferenced to an object",
+                    self_ty
+                )
             })
     }
 
@@ -433,8 +409,8 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
         &mut self,
         pick: &probe::Pick<'tcx>,
         seg: &hir::PathSegment<'tcx>,
-        parent_args: GenericArgs<'tcx>,
-    ) -> GenericArgs<'tcx> {
+        parent_args: GenericArgsRef<'tcx>,
+    ) -> GenericArgsRef<'tcx> {
         // Determine the values for the generic parameters of the method.
         // If they were not explicitly supplied, just construct fresh
         // variables.
@@ -474,23 +450,23 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
                 &mut self,
                 preceding_args: &[ty::GenericArg<'tcx>],
                 param: &ty::GenericParamDef,
-                arg: &hir::GenericArg<'_>,
+                arg: &GenericArg<'_>,
             ) -> ty::GenericArg<'tcx> {
                 match (&param.kind, arg) {
-                    (GenericParamDefKind::Lifetime, hir::GenericArg::Lifetime(lt)) => self
+                    (GenericParamDefKind::Lifetime, GenericArg::Lifetime(lt)) => self
                         .cfcx
                         .fcx
                         .lowerer()
                         .lower_lifetime(lt, RegionInferReason::Param(param))
                         .into(),
-                    (GenericParamDefKind::Type { .. }, hir::GenericArg::Type(ty)) => {
+                    (GenericParamDefKind::Type { .. }, GenericArg::Type(ty)) => {
                         // We handle the ambig portions of `Ty` in the match arms below
                         self.cfcx.lower_ty(ty.as_unambig_ty()).raw.into()
                     }
-                    (GenericParamDefKind::Type { .. }, hir::GenericArg::Infer(inf)) => {
+                    (GenericParamDefKind::Type { .. }, GenericArg::Infer(inf)) => {
                         self.cfcx.lower_ty(&inf.to_ty()).raw.into()
                     }
-                    (GenericParamDefKind::Const { .. }, hir::GenericArg::Const(ct)) => self
+                    (GenericParamDefKind::Const { .. }, GenericArg::Const(ct)) => self
                         .cfcx
                         // We handle the ambig portions of `ConstArg` in the match arms below
                         .lower_const_arg(
@@ -502,7 +478,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
                                 .skip_norm_wip(),
                         )
                         .into(),
-                    (GenericParamDefKind::Const { .. }, hir::GenericArg::Infer(inf)) => {
+                    (GenericParamDefKind::Const { .. }, GenericArg::Infer(inf)) => {
                         self.cfcx.ct_infer(Some(param), inf.span).into()
                     }
                     (kind, arg) => {
@@ -513,19 +489,10 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
 
             fn inferred_kind(
                 &mut self,
-                preceding_args: &[ty::GenericArg<'tcx>],
+                _preceding_args: &[ty::GenericArg<'tcx>],
                 param: &ty::GenericParamDef,
                 _infer_args: bool,
             ) -> ty::GenericArg<'tcx> {
-                if let Some(pos) = param.kind.arg_pos()
-                    && let Some(args) = self.cfcx.call_args
-                    && let Some(arg) = pos.checked_sub(1).and_then(|index| args.get(index as usize))
-                {
-                    let tcx = self.cfcx.tcx;
-                    let ty =
-                        tcx.type_of(param.def_id).instantiate(tcx, preceding_args).skip_norm_wip();
-                    return self.cfcx.lower_const_arg_expr(arg, ty).into();
-                }
                 self.cfcx.var_for_def(self.cfcx.span, param)
             }
         }
@@ -533,7 +500,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
         let args = lower_generic_args(
             self.fcx,
             pick.item.def_id,
-            parent_args.as_slice(),
+            parent_args,
             false,
             None,
             &arg_count_correct,
@@ -594,8 +561,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
             self_ty, method_self_ty, self.span, pick
         );
         let cause = self.cause(self.self_expr.span, ObligationCauseCode::Misc);
-        match self.sup_raw(&cause, self.param_env, DefineOpaqueTypes::Yes, method_self_ty, self_ty)
-        {
+        match self.at(&cause, self.param_env).sup(DefineOpaqueTypes::Yes, method_self_ty, self_ty) {
             Ok(InferOk { obligations, value: () }) => {
                 self.register_predicates(obligations);
             }
@@ -628,7 +594,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
     fn instantiate_method_sig(
         &mut self,
         pick: &probe::Pick<'tcx>,
-        all_args: GenericArgs<'tcx>,
+        all_args: GenericArgsRef<'tcx>,
     ) -> (ty::FnSig<'tcx>, ty::InstantiatedClauses<'tcx>) {
         debug!("instantiate_method_sig(pick={:?}, all_args={:?})", pick, all_args);
 
@@ -652,7 +618,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
     fn add_obligations(
         &mut self,
         sig: ty::FnSig<'tcx>,
-        all_args: GenericArgs<'tcx>,
+        all_args: GenericArgsRef<'tcx>,
         method_clauses: ty::InstantiatedClauses<'tcx>,
         def_id: DefId,
     ) {
@@ -683,7 +649,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
 
         // this is a projection from a trait reference, so we have to
         // make sure that the trait reference inputs are well-formed.
-        self.add_wf_bounds(all_args, self.call_expr.span, self.call_expr.hir_id);
+        self.add_wf_bounds(all_args, self.call_expr.span);
 
         // the function type must also be well-formed (this is not
         // implied by the args being well-formed because of inherent
@@ -692,7 +658,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
             self.register_wf_obligation(
                 ty.into(),
                 self.span,
-                ObligationCauseCode::WellFormed(WellFormedLoc::HirId(self.call_expr.hir_id)),
+                ObligationCauseCode::WellFormed(None),
             );
         }
     }

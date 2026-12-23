@@ -15,22 +15,20 @@ mod assembly;
 mod effect_goals;
 mod eval_ctxt;
 pub mod inspect;
+mod normalizes_to;
 mod project_goals;
 mod search_graph;
-mod select_assoc_candidate;
 mod trait_goals;
 
 use derive_where::derive_where;
 use rustc_type_ir::inherent::*;
-use rustc_type_ir::lang_items::SolverTraitLangItem;
 pub use rustc_type_ir::solve::*;
-use rustc_type_ir::transmute::Condition;
-use rustc_type_ir::{self as ty, Const, Interner, Region, TraitClause, TypeVisitableExt, Upcast};
-use thin_vec::{ThinVec, thin_vec};
+use rustc_type_ir::{self as ty, Const, Interner, Region, TypeVisitableExt};
 use tracing::instrument;
 
 pub use self::eval_ctxt::{
-    EvalCtxt, SolverDelegateEvalExt, evaluate_root_goal_for_proof_tree_raw_provider, fast_path,
+    EvalCtxt, GenerateProofTree, SolverDelegateEvalExt,
+    evaluate_root_goal_for_proof_tree_raw_provider, fast_path,
 };
 use crate::delegate::SolverDelegate;
 use crate::solve::assembly::Candidate;
@@ -56,7 +54,7 @@ pub enum HasChanged {
 
 // FIXME(trait-system-refactor-initiative#117): we don't detect whether a response
 // ended up pulling down any universes.
-pub(crate) fn has_no_inference_or_external_constraints<I: Interner>(
+fn has_no_inference_or_external_constraints<I: Interner>(
     response: ty::Canonical<I, Response<I>>,
 ) -> bool {
     let ExternalConstraintsData {
@@ -64,7 +62,7 @@ pub(crate) fn has_no_inference_or_external_constraints<I: Interner>(
         ref opaque_types,
         ref normalization_nested_goals,
     } = *response.value.external_constraints;
-    response.value.var_values_is_identity == IsIdentity::Yes
+    response.value.var_values.is_identity()
         && region_constraints.is_empty()
         && opaque_types.is_empty()
         && normalization_nested_goals.is_empty()
@@ -76,7 +74,7 @@ fn has_only_region_constraints<I: Interner>(response: ty::Canonical<I, Response<
         ref opaque_types,
         ref normalization_nested_goals,
     } = *response.value.external_constraints;
-    response.value.var_values_is_identity >= IsIdentity::ModuloRegions
+    response.value.var_values.is_identity_modulo_regions()
         && opaque_types.is_empty()
         && normalization_nested_goals.is_empty()
 }
@@ -92,7 +90,16 @@ where
         goal: Goal<I, ty::OutlivesClause<I, I::Ty>>,
     ) -> QueryResultOrRerunNonErased<I> {
         let ty::OutlivesClause(ty, lt) = goal.predicate;
-        let ty = self.normalize(goal.param_env, ty::Unnormalized::new_wip(ty))?;
+        let ty = self.normalize(GoalSource::Misc, goal.param_env, ty::Unnormalized::new_wip(ty))?;
+
+        if self.cx().assumptions_on_binders() {
+            use rustc_type_ir::region_constraint::RegionConstraint;
+
+            let constraint = self.destructure_type_outlives(ty, lt);
+            self.register_solver_region_constraint(RegionConstraint::new_from_or(constraint));
+        } else {
+            self.register_ty_outlives(ty, lt);
+        }
 
         // The normalized type can still contain non-rigid higher ranked aliases if their
         // normalization ends up with ambiguity. Or we have non-rigid aliases inside rigid ones.
@@ -102,21 +109,6 @@ where
         if ty.has_non_region_infer() || ty.has_non_rigid_aliases() {
             self.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS)
         } else {
-            // We drop region constraints in ambiguous response so there's no need to add them in
-            // the ambiguous branch. Also this guarantees we don't have ty vars when destructuring
-            // type outlives.
-            if self.cx().assumptions_on_binders() {
-                use rustc_type_ir::region_constraint::RegionConstraint;
-
-                let constraint = self.destructure_type_outlives(ty, lt);
-                self.register_solver_region_constraint(
-                    RegionConstraint::new_from_or(constraint),
-                    VisibleForLeakCheck::No,
-                );
-            } else {
-                self.register_ty_outlives(ty, lt);
-            }
-
             self.evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
         }
     }
@@ -129,13 +121,11 @@ where
         let ty::OutlivesClause(a, b) = goal.predicate;
 
         if self.cx().assumptions_on_binders() {
-            use rustc_type_ir::region_constraint::{
-                LeafRegionConstraint, NoSpan, RegionConstraint,
-            };
+            use rustc_type_ir::region_constraint::{LeafRegionConstraint, RegionConstraint};
 
             let constraint =
-                RegionConstraint::new_leaf(LeafRegionConstraint::RegionOutlives(a, b), NoSpan);
-            self.register_solver_region_constraint(constraint, VisibleForLeakCheck::Yes);
+                RegionConstraint::new_leaf(LeafRegionConstraint::RegionOutlives(a, b, ()));
+            self.register_solver_region_constraint(constraint);
         } else {
             self.register_region_outlives(a, b, VisibleForLeakCheck::Yes);
         }
@@ -229,9 +219,20 @@ where
                 self.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS)
             }
 
-            ty::ConstKind::Alias(ty::IsRigid::No, _) => {
-                self.normalize(param_env, ty::Unnormalized::new(ct))?;
-                self.evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
+            ty::ConstKind::Alias(ty::IsRigid::No, alias_const) => {
+                // We never return `NoSolution` here as `evaluate_const` emits an
+                // error itself when failing to evaluate, so emitting an additional fulfillment
+                // error in that case is unnecessary noise. This may change in the future once
+                // evaluation failures are allowed to impact selection, e.g. generic const
+                // expressions in impl headers or `where`-clauses.
+
+                // FIXME(generic_const_exprs): Implement handling for generic
+                // const expressions here.
+                if let Some(_normalized) = self.evaluate_const(param_env, alias_const)? {
+                    self.evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
+                } else {
+                    self.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS)
+                }
             }
 
             // We can freely ICE here as:
@@ -254,10 +255,14 @@ where
 
         let ct_ty = match ct.kind() {
             ty::ConstKind::Infer(_) => {
-                return self.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS);
+                return self
+                    .evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS)
+                    .map_err(Into::into);
             }
             ty::ConstKind::Error(_) => {
-                return self.evaluate_added_goals_and_make_canonical_response(Certainty::Yes);
+                return self
+                    .evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
+                    .map_err(Into::into);
             }
             ty::ConstKind::Alias(ty::IsRigid::Yes, alias_const) => {
                 alias_const.type_of(self.cx()).skip_norm_wip()
@@ -279,8 +284,14 @@ where
         };
 
         self.eq(goal.param_env, ct_ty, ty)?;
-        self.evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
+        self.evaluate_added_goals_and_make_canonical_response(Certainty::Yes).map_err(Into::into)
     }
+}
+
+#[derive(Debug)]
+enum MergeCandidateInfo {
+    AlwaysApplicable(usize),
+    EqualResponse,
 }
 
 impl<D, I> EvalCtxt<'_, D>
@@ -289,45 +300,28 @@ where
     I: Interner,
 {
     /// Try to merge multiple possible ways to prove a goal, if that is not possible returns `None`.
-    /// We only merge candidates which are equal modulo region constraints. Long-term, we want to
-    /// emit an OR of the constraints of all candidates, for now we fail with ambiguity unless all
-    /// candidates have the same constraints or one candidate has no region constraints at all.
     ///
     /// In this case we tend to flounder and return ambiguity by calling `[EvalCtxt::flounder]`.
     #[instrument(level = "trace", skip(self), ret)]
     fn try_merge_candidates(
         &mut self,
         candidates: &[Candidate<I>],
-    ) -> Option<CanonicalResponse<I>> {
-        let Some((first, rest)) = candidates.split_first() else {
+    ) -> Option<(CanonicalResponse<I>, MergeCandidateInfo)> {
+        if candidates.is_empty() {
             return None;
-        };
-
-        // If all candidates are equal, just return that result.
-        if rest.iter().all(|c| first.result == c.result) {
-            return Some(first.result);
         }
 
-        // If not, check whether one of the candidates has no region constraints.
-        // Long-term we likely want to also handle cases where one candidate has
-        // strictly weaker region constraints or emit an OR of the region constraints
-        // if candidates are otherwise equal.
-        //
-        // While we could also prefer candidates with weaker non-region constraints,
-        // that's currently not necessary. We intentionally do not prefer candidates
-        // if there's still am ambiguous candidate. We do so to potentially better
-        // handle region uniquification at the start of MIR borrowck, see #163928 for
-        // more details.
-        if let Some(choice) = candidates
-            .iter()
-            .find(|c| c.result.value.external_constraints.region_constraints.is_empty())
-        {
-            if candidates
-                .iter()
-                .all(|c| self.responses_equal_modulo_region_constraints(&choice.result, &c.result))
-            {
-                return Some(choice.result);
-            }
+        let always_applicable = candidates.iter().enumerate().find(|(_, candidate)| {
+            candidate.result.value.certainty == Certainty::Yes
+                && has_no_inference_or_external_constraints(candidate.result)
+        });
+        if let Some((i, c)) = always_applicable {
+            return Some((c.result, MergeCandidateInfo::AlwaysApplicable(i)));
+        }
+
+        let one: CanonicalResponse<I> = candidates[0].result;
+        if candidates[1..].iter().all(|candidate| candidate.result == one) {
+            return Some((one, MergeCandidateInfo::EqualResponse));
         }
 
         None
@@ -408,7 +402,7 @@ where
             );
             // We normalize the self type to be able to relate it with
             // types from candidates.
-            self.add_goal(GoalSource::Normalization, projection_goal)?;
+            self.add_goal(GoalSource::TypeRelating, projection_goal)?;
             self.try_evaluate_added_goals()?;
             Ok(self.deeply_resolve_ignoring_regions(normalized_term))
         } else {
@@ -441,44 +435,5 @@ pub struct GoalEvaluation<I: Interner> {
     pub has_changed: HasChanged,
     /// If the [`Certainty`] was `Maybe`, then keep track of whether the goal has changed
     /// before rerunning it.
-    pub stalled_on: Option<GoalStalledOn>,
-}
-
-/// Flatten the `Condition` tree into a conjunction of predicates.
-#[instrument(level = "debug", skip(interner, predicate))]
-pub fn flatten_answer_tree<I: Interner>(
-    interner: I,
-    predicate: TraitClause<I>,
-    cond: Condition<Region<I>, I::Ty>,
-) -> ThinVec<I::Predicate> {
-    match cond {
-        // FIXME(bryangarza): Add separate `IfAny` case, instead of treating as `IfAll`
-        // Not possible until the trait solver supports disjunctions of obligations
-        Condition::IfAll(conds) | Condition::IfAny(conds) => conds
-            .into_iter()
-            .flat_map(|cond| flatten_answer_tree(interner, predicate, cond))
-            .collect(),
-        Condition::Immutable { ty } => {
-            let trait_ref = ty::TraitRef::new(
-                interner,
-                interner.require_trait_lang_item(SolverTraitLangItem::Freeze),
-                [I::GenericArg::from(ty)],
-            );
-            thin_vec![trait_ref.upcast(interner)]
-        }
-        Condition::Outlives { long, short } => {
-            let outlives = ty::OutlivesClause(long, short);
-            thin_vec![outlives.upcast(interner)]
-        }
-        Condition::Transmutable { src, dst } => {
-            let transmute_trait = predicate.def_id();
-            let assume = predicate.trait_ref.args.const_at(2);
-            let trait_ref = ty::TraitRef::new(
-                interner,
-                transmute_trait,
-                [I::GenericArg::from(dst), I::GenericArg::from(src), I::GenericArg::from(assume)],
-            );
-            thin_vec![trait_ref.upcast(interner)]
-        }
-    }
+    pub stalled_on: Option<GoalStalledOn<I>>,
 }

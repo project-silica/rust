@@ -14,8 +14,7 @@ use rustc_infer::infer::TyCtxtInferExt as _;
 use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::mir::{Rvalue, StatementKind};
 use rustc_middle::ty::{
-    self, CallerBoundsIterator as _, ClauseKind, EarlyBinder, FnSig, GenericArg, GenericArgKind, ParamTy,
-    ProjectionClause, Ty, Unnormalized,
+    self, ClauseKind, EarlyBinder, FnSig, GenericArg, GenericArgKind, ParamTy, ProjectionClause, Ty, Unnormalized,
 };
 use rustc_span::SyntaxContext;
 use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt as _;
@@ -88,7 +87,7 @@ impl<'tcx> LateLintPass<'tcx> for NeedlessBorrowsForGenericArgs<'tcx> {
             && !use_site.is_ty_unified
             && let use_node = use_site.use_node(cx)
             && let Some(DefinedTy::Mir { def_site_def_id: _, ty }) = use_node.defined_ty(cx)
-            && let ty::Param(param_ty) = ty.skip_binder().kind()
+            && let ty::Param(param_ty) = *ty.skip_binder().kind()
             && let Some((hir_id, fn_id, i)) = match use_node {
                 ExprUseNode::MethodArg(_, _, 0) => None,
                 ExprUseNode::MethodArg(hir_id, None, i) => cx
@@ -168,7 +167,7 @@ fn needless_borrow_count<'tcx>(
     cx: &LateContext<'tcx>,
     possible_borrowers: &mut Vec<(LocalDefId, PossibleBorrowerMap<'tcx, 'tcx>)>,
     fn_id: DefId,
-    callee_args: ty::GenericArgs<'tcx>,
+    callee_args: ty::GenericArgsRef<'tcx>,
     arg_index: usize,
     param_ty: ParamTy,
     mut expr: &Expr<'tcx>,
@@ -185,18 +184,7 @@ fn needless_borrow_count<'tcx>(
         .instantiate_identity()
         .skip_norm_wip()
         .skip_binder();
-    let in_const_context = cx.tcx.hir_is_inside_const_context(expr.hir_id);
-    let clauses = cx
-        .tcx
-        .param_env(fn_id)
-        .caller_bounds()
-        .all_clauses_interned(cx.tcx)
-        .iter()
-        // TODO: remove filter once https://github.com/rust-lang/rust/issues/160895 is in stable
-        //
-        // This sends the old trait solver into unbounded recursion for `[const] Destruct` on self-recursive types
-        .filter(|clause| in_const_context || !matches!(clause.kind().skip_binder(), ClauseKind::HostEffect(_)))
-        .collect::<Vec<_>>();
+    let clauses = cx.tcx.param_env(fn_id).caller_bounds().collect::<Vec<_>>();
     let projection_predicates = clauses
         .iter()
         .filter_map(|clause| {
@@ -247,7 +235,7 @@ fn needless_borrow_count<'tcx>(
 
     // `args_with_referent_ty` can be constructed outside of `check_referent` because the same
     // elements are modified each time `check_referent` is called.
-    let mut args_with_referent_ty = callee_args.as_slice().to_vec();
+    let mut args_with_referent_ty = callee_args.to_vec();
 
     let mut check_reference_and_referent = |reference: &Expr<'tcx>, referent: &Expr<'tcx>| {
         if let ExprKind::Field(base, _) = &referent.kind
@@ -350,7 +338,7 @@ fn is_mixed_projection_predicate<'tcx>(
         // The inner-most self type is a type parameter from the current function.
         let mut projection_term = projection_predicate.projection_term;
         loop {
-            match projection_term.self_ty().kind() {
+            match *projection_term.self_ty().kind() {
                 ty::Alias(
                     _,
                     inner_projection_ty @ ty::AliasTy {
@@ -452,7 +440,7 @@ fn replace_types<'tcx>(
                         .try_normalize_erasing_regions(cx.typing_env(), Unnormalized::new_wip(projection))
                         && args[term_param_ty.index as usize] != GenericArg::from(projected_ty)
                     {
-                        deque.push_back((term_param_ty, projected_ty));
+                        deque.push_back((*term_param_ty, projected_ty));
                     }
                 }
             }

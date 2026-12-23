@@ -54,7 +54,7 @@ fn compute_assumptions<'tcx>(
     def_id: DefId,
     bound_tys: &'tcx ty::List<Ty<'tcx>>,
 ) -> &'tcx ty::List<ty::ArgOutlivesClause<'tcx>> {
-    if !tcx.sess.opts.unstable_opts.higher_ranked_assumptions {
+    if tcx.next_trait_solver_globally() || !tcx.sess.opts.unstable_opts.higher_ranked_assumptions {
         return &ty::List::empty();
     }
 
@@ -75,16 +75,15 @@ fn compute_assumptions<'tcx>(
         }));
         let _errors = ocx.evaluate_obligations_error_on_ambiguity();
 
-        let type_outlives_constraints = infcx.take_registered_type_outlives_constraints();
+        let region_obligations = infcx.take_registered_region_obligations();
         let region_assumptions = infcx.take_registered_region_assumptions();
         let region_constraints = infcx.take_and_reset_region_constraints();
 
         let constraints = infcx.deeply_resolve_via_unification_table(
             make_query_region_constraints(
-                type_outlives_constraints,
+                region_obligations,
                 &region_constraints,
                 region_assumptions,
-                None,
             )
             .constraints,
         );

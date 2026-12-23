@@ -1,4 +1,2 @@
-//@ rustfmt-edition: 2021
-
-type FRT = k#field_of(Type, ident);
-type FRT2 = k#field_of(Type<A, B>, ident);
+type FRT = builtin # field_of(Type, ident);
+type FRT2 = builtin # field_of(Type<A, B>, ident);

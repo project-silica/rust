@@ -1,11 +1,11 @@
 // tidy-alphabetical-start
+#![cfg_attr(bootstrap, feature(never_type))]
+#![cfg_attr(bootstrap, feature(trim_prefix_suffix))]
 #![feature(deref_patterns)]
 #![feature(iter_intersperse)]
 #![feature(iter_order_by)]
 #![feature(option_into_flat_iter)]
 #![feature(option_reference_flattening)]
-#![feature(register_tool)]
-#![register_tool(lint)]
 // tidy-alphabetical-end
 
 mod _match;
@@ -19,7 +19,6 @@ mod coercion;
 mod demand;
 mod diagnostics;
 mod diverges;
-mod errors;
 mod expectation;
 mod expr;
 mod inline_asm;
@@ -166,15 +165,10 @@ fn typeck_with_inspect<'tcx>(
 
         fn_sig.inputs_and_output = tcx.mk_type_list_from_iter(
             fn_sig
-                .inputs()
+                .inputs_and_output
                 .iter()
                 .enumerate()
-                .map(|(idx, ty)| fcx.normalize(arg_span(idx), Unnormalized::new_wip(*ty)))
-                .chain([fcx.normalize_with_cause(
-                    decl.output.span(),
-                    Unnormalized::new_wip(fn_sig.output()),
-                    ObligationCauseCode::ReturnType,
-                )]),
+                .map(|(idx, ty)| fcx.normalize(arg_span(idx), Unnormalized::new_wip(ty))),
         );
 
         if tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::NAKED) {
@@ -199,13 +193,9 @@ fn typeck_with_inspect<'tcx>(
 
         loops::check(tcx, def_id, body);
 
-        let expected_type = fcx.normalize_with_cause(
-            body.value.span,
-            Unnormalized::new_wip(expected_type),
-            ObligationCauseCode::BlockTailExpression(body.value.hir_id, hir::MatchSource::Normal),
-        );
+        let expected_type = fcx.normalize(body.value.span, Unnormalized::new_wip(expected_type));
 
-        let wf_code = ObligationCauseCode::WellFormed(WellFormedLoc::Ty(def_id));
+        let wf_code = ObligationCauseCode::WellFormed(Some(WellFormedLoc::Ty(def_id)));
         fcx.register_wf_obligation(expected_type.into(), body.value.span, wf_code);
 
         if let hir::Node::AnonConst(_) = node {

@@ -1,4 +1,4 @@
-#![feature(rustc_attrs, pattern_types)]
+#![feature(rustc_attrs, pattern_types, pattern_type_macro)]
 #![allow(unused_attributes)]
 
 #[repr(transparent)]

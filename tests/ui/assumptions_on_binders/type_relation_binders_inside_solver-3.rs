@@ -1,5 +1,5 @@
 //@ check-pass
-//@ compile-flags: -Zassumptions-on-binders -Znext-solver=globally
+//@ compile-flags: -Zassumptions-on-binders
 
 #![crate_type = "lib"]
 

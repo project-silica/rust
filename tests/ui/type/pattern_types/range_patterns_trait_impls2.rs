@@ -1,4 +1,6 @@
 #![feature(pattern_types, rustc_attrs)]
+#![feature(pattern_type_macro)]
+#![allow(incomplete_features)]
 
 //! check that pattern types can have local traits
 //! implemented for them.

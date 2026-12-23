@@ -3,13 +3,13 @@ use std::{assert_matches, cmp};
 
 use rustc_abi::FieldIdx;
 use rustc_ast as ast;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_errors::codes::*;
 use rustc_errors::{
     Applicability, Diag, DiagCtxtHandle, Diagnostic, ErrorGuaranteed, Level, MultiSpan, pluralize,
     struct_span_code_err,
 };
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def::{CtorKind, DefKind, Res};
 use rustc_hir::def_id::DefId;
 use rustc_hir::pat_util::EnumerateAndAdjustIterator;
@@ -21,6 +21,7 @@ use rustc_hir_analysis::autoderef::report_autoderef_recursion_limit_error;
 use rustc_infer::infer::RegionVariableOrigin;
 use rustc_lint_defs::builtin::NON_EXHAUSTIVE_OMITTED_PATTERNS;
 use rustc_middle::traits::PatternOriginExpr;
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Pinnedness, Ty, TypeVisitableExt, Unnormalized};
 use rustc_session::diagnostics::feature_err;
 use rustc_span::edit_distance::find_best_match_for_name;
@@ -508,7 +509,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // `tests/ui/rfcs/rfc-2005-default-binding-mode`.
             _ if let AdjustMode::Peel { kind: peel_kind } = adjust_mode
                 && pat.default_binding_modes
-                && let ty::Ref(_, inner_ty, inner_mutability) = expected.kind()
+                && let &ty::Ref(_, inner_ty, inner_mutability) = expected.kind()
                 && self.should_peel_ref(peel_kind, expected) =>
             {
                 debug!("inspecting {:?}", expected);
@@ -539,7 +540,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 // Currently, only pinned reference is specially handled, leaving other
                 // pinned types (e.g. `Pin<Box<T>>` to deref patterns) handled as a
                 // deref pattern.
-                && let ty::Ref(_, inner_ty, inner_mutability) = pinned_ty.kind() =>
+                && let &ty::Ref(_, inner_ty, inner_mutability) = pinned_ty.kind() =>
             {
                 debug!("scrutinee ty {expected:?} is a pinned reference, inserting pin deref");
 
@@ -657,7 +658,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 self.check_pat_ref(pat, inner, pinned, mutbl, expected, pat_info)
             }
             PatKind::Slice(before, slice, after) => {
-                self.check_pat_slice(pat.span, pat.hir_id, before, slice, after, expected, pat_info)
+                self.check_pat_slice(pat.span, before, slice, after, expected, pat_info)
             }
         }
     }
@@ -797,7 +798,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     let mut peeled_ty = lit_ty;
                     let mut pat_ref_layers = 0;
                     while let ty::Ref(_, inner_ty, mutbl) =
-                        self.deeply_resolve_ignoring_regions_with_obligations(peeled_ty).kind()
+                        *self.deeply_resolve_ignoring_regions_with_obligations(peeled_ty).kind()
                     {
                         // We rely on references at the head of constants being immutable.
                         debug_assert!(mutbl.is_not());
@@ -858,7 +859,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         // we can still, e.g., match on a `&mut str` with a string literal pattern. This is because
         // string literal patterns may be used where `str` is expected.
         let mut expected_ref_layers = 0;
-        while let ty::Ref(_, inner_ty, mutbl) = expected.kind() {
+        while let ty::Ref(_, inner_ty, mutbl) = *expected.kind() {
             if mutbl.is_mut() {
                 // Mutable references can't be in the final value of constants, thus they can't be
                 // at the head of their types, thus we should always peel `&mut`.
@@ -878,7 +879,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // FIXME(deref_patterns): we'll get better diagnostics for users trying to
             // implicitly deref generics if we allow them here, but primitives, tuples, and
             // inference vars definitely should be stopped. Figure out what makes most sense.
-            && let ty::Adt(scrutinee_adt, _) = expected.kind()
+            && let ty::Adt(scrutinee_adt, _) = *expected.kind()
             // Don't peel if the pattern type already matches the scrutinee. E.g., stop here if
             // matching on a `Cow<'a, T>` scrutinee with a `Cow::Owned(_)` pattern.
             && until_adt != Some(scrutinee_adt.did())
@@ -912,7 +913,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 let (res, opt_ty, segments) =
                     self.resolve_ty_and_res_fully_qualified_call(qpath, lt.hir_id, lt.span);
                 self.instantiate_value_path(
-                    segments, opt_ty, res, lt.span, lt.span, lt.hir_id, None,
+                    segments, opt_ty, res, lt.span, lt.span, lt.hir_id, false,
                 )
                 .0
             }
@@ -943,7 +944,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         if matches!(lit_kind, ast::LitKind::ByteStr(..)) {
             let tcx = self.tcx;
             let expected = self.structurally_resolve_type(span, expected);
-            match expected.kind() {
+            match *expected.kind() {
                 // Allow `b"...": &[u8]`
                 ty::Ref(_, inner_ty, _)
                     if self
@@ -959,7 +960,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
                 // Allow `b"...": [u8; 3]` for `deref_patterns`
                 ty::Array(..) if tcx.features().deref_patterns() => {
-                    pat_ty = match ty.kind() {
+                    pat_ty = match *ty.kind() {
                         ty::Ref(_, inner_ty, _) => inner_ty,
                         _ => span_bug!(span, "found byte string literal with non-ref type {ty:?}"),
                     }
@@ -996,10 +997,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         if let Err(mut err) = self.demand_suptype_with_origin(&cause, expected, pat_ty) {
             // If scrutinee is String and pattern is &str, suggest .as_str()
             let expected = self.deeply_resolve_ignoring_regions_with_obligations(expected);
-            let top_expected = self.deeply_resolve_ignoring_regions_with_obligations(ti.expected);
             if let ty::Adt(adt, _) = expected.kind()
                 && self.tcx.is_lang_item(adt.did(), LangItem::String)
-                && top_expected == expected
                 && pat_ty.is_ref()
                 && pat_ty.peel_refs().is_str()
                 && let Some(origin_expr) = ti.origin_expr
@@ -1349,7 +1348,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     ) {
         match (expected.kind(), actual.kind(), ba) {
             (ty::Ref(_, inner_ty, _), _, BindingMode::NONE)
-                if self.can_eq(self.param_env, inner_ty, actual) =>
+                if self.can_eq(self.param_env, *inner_ty, actual) =>
             {
                 err.span_suggestion_verbose(
                     span.shrink_to_lo(),
@@ -1359,7 +1358,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 );
             }
             (_, ty::Ref(_, inner_ty, _), BindingMode::REF)
-                if self.can_eq(self.param_env, expected, inner_ty) =>
+                if self.can_eq(self.param_env, expected, *inner_ty) =>
             {
                 err.span_suggestion_verbose(
                     span.with_hi(span.lo() + BytePos(4)),
@@ -1470,27 +1469,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
                 hir::Node::Param(_) | hir::Node::Arm(_) | hir::Node::Pat(_) => {
                     // rely on match ergonomics or it might be nested `&&pat`
-                    let sugg_span =
-                        (|| {
-                            let snippet = tcx
-                                .sess
-                                .source_map()
-                                .span_to_snippet(pat.span.until(inner.span))
-                                .ok()?;
-                            let rest = snippet.strip_prefix('&')?;
-                            let rest = rest.trim_start().strip_prefix(pin_and_mut)?;
-                            if rest.trim().is_empty() {
-                                Some(pat.span.until(inner.span))
-                            } else {
-                                let prefix_len = snippet.len() - rest.len();
-                                Some(pat.span.shrink_to_lo().with_hi(
-                                    pat.span.lo() + rustc_span::BytePos(prefix_len as u32),
-                                ))
-                            }
-                        })()
-                        .unwrap_or(pat.span.until(inner.span));
                     err.span_suggestion_verbose(
-                        sugg_span,
+                        pat.span.until(inner.span),
                         format!("consider removing `&{pin_and_mut}` from the pattern"),
                         "",
                         Applicability::MaybeIncorrect,
@@ -1636,7 +1616,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 return Err(e);
             }
             Res::SelfCtor(def_id) => {
-                if let ty::Adt(adt_def, _) = tcx.type_of(def_id).skip_binder().kind()
+                if let ty::Adt(adt_def, _) = *tcx.type_of(def_id).skip_binder().kind()
                     && adt_def.is_struct()
                     && let Some((CtorKind::Const, _)) = adt_def.non_enum_variant().ctor
                 {
@@ -1666,7 +1646,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         // Find the type of the path pattern, for later checking.
         let (pat_ty, pat_res) =
-            self.instantiate_value_path(segments, opt_ty, res, span, span, path_id, None);
+            self.instantiate_value_path(segments, opt_ty, res, span, span, path_id, false);
         Ok(ResolvedPat { ty: pat_ty, kind: ResolvedPatKind::Path { res, pat_res, segments } })
     }
 
@@ -1827,7 +1807,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         // Type-check the path.
         let (pat_ty, res) = self
-            .instantiate_value_path(segments, opt_ty, res, pat.span, pat.span, pat.hir_id, None);
+            .instantiate_value_path(segments, opt_ty, res, pat.span, pat.span, pat.hir_id, false);
         if !pat_ty.is_fn() {
             return report_unexpected_res(res);
         }
@@ -2336,25 +2316,24 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         unmentioned_fields: &mut Vec<(&'tcx ty::FieldDef, Ident)>,
         pat: &'tcx Pat<'tcx>,
         variant: &ty::VariantDef,
-        args: ty::GenericArgs<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
     ) -> Diag<'a> {
         let tcx = self.tcx;
-        let (field_names, t, plural) = match inexistent_fields {
-            [field] => (format!("a field named `{}`", field.ident), "this", ""),
-            [fields @ .., last] => (
+        let (field_names, t, plural) = if let [field] = inexistent_fields {
+            (format!("a field named `{}`", field.ident), "this", "")
+        } else {
+            (
                 format!(
-                    "fields named {} and `{}`",
-                    fields
+                    "fields named {}",
+                    inexistent_fields
                         .iter()
                         .map(|field| format!("`{}`", field.ident))
                         .collect::<Vec<String>>()
-                        .join(", "),
-                    last.ident,
+                        .join(", ")
                 ),
                 "these",
                 "s",
-            ),
-            [] => unreachable!(),
+            )
         };
         let spans = inexistent_fields.iter().map(|field| field.ident.span).collect::<Vec<_>>();
         let mut err = struct_span_code_err!(
@@ -2652,34 +2631,23 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         have_inaccessible_fields: bool,
         fields: &'tcx [hir::PatField<'tcx>],
     ) -> Diag<'a> {
-        let field_names = match unmentioned_fields {
-            [(_, field)] if have_inaccessible_fields => {
-                format!("field `{field}` and inaccessible fields")
-            }
-            [(_, field)] => format!("field `{field}`"),
-            fields if have_inaccessible_fields => format!(
-                "fields {} and inaccessible fields",
-                fields
-                    .iter()
-                    .map(|(_, name)| format!("`{name}`"))
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ),
-            [fields @ .., (_, last)] => format!(
-                "fields {} and `{last}`",
-                fields
-                    .iter()
-                    .map(|(_, name)| format!("`{name}`"))
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ),
-            [] => unreachable!("{pat:?} with unmentioned fields but no fields?"),
+        let inaccessible = if have_inaccessible_fields { " and inaccessible fields" } else { "" };
+        let field_names = if let [(_, field)] = unmentioned_fields {
+            format!("field `{field}`{inaccessible}")
+        } else {
+            let fields = unmentioned_fields
+                .iter()
+                .map(|(_, name)| format!("`{name}`"))
+                .collect::<Vec<String>>()
+                .join(", ");
+            format!("fields {fields}{inaccessible}")
         };
         let mut err = struct_span_code_err!(
             self.dcx(),
             pat.span,
             E0027,
-            "pattern does not mention {field_names}",
+            "pattern does not mention {}",
+            field_names
         );
         err.span_label(pat.span, format!("missing {field_names}"));
         let len = unmentioned_fields.len();
@@ -2857,7 +2825,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     return expected;
                 }
                 InheritedRefMatchRule::EatInner => {
-                    if let ty::Ref(_, _, r_mutbl) = expected.kind()
+                    if let ty::Ref(_, _, r_mutbl) = *expected.kind()
                         && pat_mutbl <= r_mutbl
                     {
                         // Match against the reference type; don't consume the inherited ref.
@@ -2899,7 +2867,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     // Reset binding mode on old editions
                     pat_info.binding_mode = ByRef::No;
 
-                    if let ty::Ref(_, inner_ty, _) = expected.kind() {
+                    if let ty::Ref(_, inner_ty, _) = *expected.kind() {
                         // Consume both the inherited and inner references.
                         if pat_mutbl.is_mut() && inh_mut.is_mut() {
                             // As a special case, a `&mut` reference pattern will be able to match
@@ -3118,7 +3086,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     fn check_pat_slice(
         &self,
         span: Span,
-        slice_id: HirId,
         before: &'tcx [Pat<'tcx>],
         slice: Option<&'tcx Pat<'tcx>>,
         after: &'tcx [Pat<'tcx>],
@@ -3141,7 +3108,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let expected = self.structurally_resolve_type(span, expected);
         debug!(?expected);
 
-        let (element_ty, opt_slice_ty, inferred) = match expected.kind() {
+        let (element_ty, opt_slice_ty, inferred) = match *expected.kind() {
             // An array, so we might have something like `let [a, b, c] = [0, 1, 2];`.
             ty::Array(element_ty, len) => {
                 let min = before.len() as u64 + after.len() as u64;
@@ -3156,7 +3123,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // The expected type must be an array or slice, but was neither, so error.
             _ => {
                 let guar = expected.error_reported().err().unwrap_or_else(|| {
-                    self.error_expected_array_or_slice(span, slice_id, expected, pat_info)
+                    self.error_expected_array_or_slice(span, expected, pat_info)
                 });
                 let err = Ty::new_error(self.tcx, guar);
                 (err, Some(err), err)
@@ -3284,7 +3251,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     fn error_expected_array_or_slice(
         &self,
         span: Span,
-        slice_id: HirId,
         expected_ty: Ty<'tcx>,
         pat_info: PatInfo<'tcx>,
     ) -> ErrorGuaranteed {
@@ -3308,18 +3274,12 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             let (is_slice_or_array_or_vector, resolved_ty) =
                 self.is_slice_or_array_or_vector(resolved_ty);
             match resolved_ty.kind() {
-                ty::Adt(adt_def, args)
+                ty::Adt(adt_def, _)
                     if self.tcx.is_diagnostic_item(sym::Option, adt_def.did())
                         || self.tcx.is_diagnostic_item(sym::Result, adt_def.did()) =>
                 {
-                    let is_option = self.tcx.is_diagnostic_item(sym::Option, adt_def.did());
-                    let deref_ty = args.type_at(0).peel_refs();
-                    if self.can_eq(self.param_env, expected_ty.peel_refs(), deref_ty)
-                        && self.slice_pattern_is_direct_payload(ti.hir_id, slice_id, is_option)
-                    {
-                        as_deref =
-                            Some(diagnostics::AsDerefSuggestion { span: span.shrink_to_hi() });
-                    }
+                    // Slicing won't work here, but `.as_deref()` might (issue #91328).
+                    as_deref = Some(diagnostics::AsDerefSuggestion { span: span.shrink_to_hi() });
                 }
                 _ => (),
             }
@@ -3338,83 +3298,12 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         })
     }
 
-    fn slice_pattern_is_direct_payload(
-        &self,
-        top_pat_id: HirId,
-        slice_id: HirId,
-        is_option: bool,
-    ) -> bool {
-        let Some(ctor_id) = self.next_significant_pat(slice_id, top_pat_id) else {
-            return false;
-        };
-        self.hir_pat_is_some_or_ok(ctor_id, is_option)
-            && self.only_transparent_pats_until(ctor_id, top_pat_id)
-    }
-
-    /// First ancestor pattern that is not `&`, a guard, a binding, or an or-pattern.
-    /// `None` when that walk reaches `top_pat_id` or leaves the pattern without one.
-    fn next_significant_pat(&self, start: HirId, top_pat_id: HirId) -> Option<HirId> {
-        for (id, node) in self.tcx.hir_parent_iter(start) {
-            let hir::Node::Pat(pat) = node else { return None };
-            if self.pat_is_transparent(pat) {
-                if id == top_pat_id {
-                    return None;
-                }
-                continue;
-            }
-            return Some(id);
-        }
-        None
-    }
-
-    /// `start` is `top_pat_id`, or every pattern from `start` up through `top_pat_id`
-    /// is `&`, a guard, a binding, or an or-pattern.
-    fn only_transparent_pats_until(&self, start: HirId, top_pat_id: HirId) -> bool {
-        if start == top_pat_id {
-            return true;
-        }
-        for (id, node) in self.tcx.hir_parent_iter(start) {
-            let hir::Node::Pat(pat) = node else { return false };
-            if !self.pat_is_transparent(pat) {
-                return false;
-            }
-            if id == top_pat_id {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn pat_is_transparent(&self, pat: &Pat<'_>) -> bool {
-        matches!(
-            pat.kind,
-            PatKind::Ref(..) | PatKind::Guard(..) | PatKind::Binding(..) | PatKind::Or(..)
-        )
-    }
-
-    fn hir_pat_is_some_or_ok(&self, hir_id: HirId, is_option: bool) -> bool {
-        let hir::Node::Pat(pat) = self.tcx.hir_node(hir_id) else { return false };
-        let PatKind::TupleStruct(ref qpath, ..) = pat.kind else { return false };
-        self.tuple_struct_is_some_or_ok(qpath, is_option)
-    }
-
-    fn tuple_struct_is_some_or_ok(&self, qpath: &hir::QPath<'tcx>, is_option: bool) -> bool {
-        let lang_item = if is_option { LangItem::OptionSome } else { LangItem::ResultOk };
-        let hir::QPath::Resolved(_, path) = qpath else { return false };
-        let variant_id = match path.res {
-            Res::Def(DefKind::Ctor(..), ctor_id) => self.tcx.parent(ctor_id),
-            Res::Def(DefKind::Variant, variant_id) => variant_id,
-            _ => return false,
-        };
-        self.tcx.is_lang_item(variant_id, lang_item)
-    }
-
     fn is_slice_or_array_or_vector(&self, ty: Ty<'tcx>) -> (bool, Ty<'tcx>) {
         match ty.kind() {
             ty::Adt(adt_def, _) if self.tcx.is_diagnostic_item(sym::Vec, adt_def.did()) => {
                 (true, ty)
             }
-            ty::Ref(_, ty, _) => self.is_slice_or_array_or_vector(ty),
+            ty::Ref(_, ty, _) => self.is_slice_or_array_or_vector(*ty),
             ty::Slice(..) | ty::Array(..) => (true, ty),
             _ => (false, ty),
         }

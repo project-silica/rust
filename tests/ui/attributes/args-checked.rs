@@ -1,4 +1,5 @@
 #![feature(rustc_attrs)]
+#![feature(optimize_attribute)]
 #![feature(coverage_attribute)]
 #![feature(custom_test_frameworks)]
 #![allow(unused_attributes)]
@@ -20,7 +21,7 @@
 //~^ ERROR malformed
 #[optimize(size(x, y, z))]
 //~^ ERROR malformed
-//~| ERROR duplicate `optimize` attributes
+//~| ERROR multiple `optimize` attributes
 #[coverage(off = 5)]
 //~^ ERROR malformed
 #[coverage(off(x, y, z))]

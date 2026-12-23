@@ -3,6 +3,7 @@
 //! [`PointerCoercion::Unsize`]: `rustc_middle::ty::adjustment::PointerCoercion::Unsize`
 
 use rustc_codegen_ssa::base::validate_trivial_unsize;
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::layout::HasTypingEnv;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
 
@@ -77,11 +78,11 @@ fn unsize_ptr<'tcx>(
     dst_layout: TyAndLayout<'tcx>,
     old_info: Option<Value>,
 ) -> (Value, Value) {
-    match (src_layout.ty.kind(), dst_layout.ty.kind()) {
-        (ty::Ref(_, a, _), ty::Ref(_, b, _))
-        | (ty::Ref(_, a, _), ty::RawPtr(b, _))
-        | (ty::RawPtr(a, _), ty::RawPtr(b, _)) => (src, unsized_info(fx, a, b, old_info)),
-        (ty::Adt(def_a, _), ty::Adt(def_b, _)) => {
+    match (&src_layout.ty.kind(), &dst_layout.ty.kind()) {
+        (&ty::Ref(_, a, _), &ty::Ref(_, b, _))
+        | (&ty::Ref(_, a, _), &ty::RawPtr(b, _))
+        | (&ty::RawPtr(a, _), &ty::RawPtr(b, _)) => (src, unsized_info(fx, *a, *b, old_info)),
+        (&ty::Adt(def_a, _), &ty::Adt(def_b, _)) => {
             assert_eq!(def_a, def_b);
 
             if src_layout == dst_layout {

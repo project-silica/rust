@@ -142,15 +142,7 @@ impl<'tcx> LateLintPass<'tcx> for MissingConstForFn {
             let parent = cx.tcx.hir_get_parent_item(hir_id).def_id;
             if parent != CRATE_DEF_ID
                 && let hir::Node::Item(item) = cx.tcx.hir_node_by_def_id(parent)
-                && matches!(
-                    &item.kind,
-                    // We should check item constness to make sure the lint triggers on non-const impls
-                    hir::ItemKind::Trait { .. }
-                        | hir::ItemKind::Impl(hir::Impl {
-                            constness: Constness::Const { .. },
-                            ..
-                        })
-                )
+                && let hir::ItemKind::Trait { .. } = &item.kind
             {
                 return;
             }
@@ -224,7 +216,7 @@ fn fn_inputs_has_impl_trait_ty(cx: &LateContext<'_>, def_id: LocalDefId) -> bool
     inputs.iter().any(|input| {
         matches!(
             input.kind(),
-            ty::Alias(_, ty::AliasTy { kind: ty::Free{def_id} , ..})
+            &ty::Alias(_, ty::AliasTy { kind: ty::Free{def_id} , ..})
                 if cx.tcx.type_of(def_id).skip_binder().is_opaque()
         )
     })

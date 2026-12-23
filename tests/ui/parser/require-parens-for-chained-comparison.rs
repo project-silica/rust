@@ -20,14 +20,18 @@ fn main() {
     //~| HELP use `::<...>` instead of `<...>` to specify lifetime, type, or const arguments
 
     let _ = f<'_, i8>();
-    //~^ ERROR cannot find function `f` in this scope
-    //~| ERROR use `::<...>` instead of `<...>` to specify lifetime, type, or const arguments
-    //~| HELP add `::`
+    //~^ ERROR expected one of
+    //~| HELP use `::<...>` instead of `<...>` to specify lifetime, type, or const arguments
+    //~| ERROR expected
+    //~| HELP add `'` to close the char literal
+    //~| ERROR labels cannot use keyword names
 
     f<'_>();
-    //~^ ERROR cannot find function `f` in this scope
-    //~| ERROR use `::<...>` instead of `<...>` to specify lifetime, type, or const arguments
-    //~| HELP add `::`
+    //~^ ERROR comparison operators cannot be chained
+    //~| HELP use `::<...>` instead of `<...>` to specify lifetime, type, or const arguments
+    //~| ERROR expected
+    //~| HELP add `'` to close the char literal
+    //~| ERROR labels cannot use keyword names
 
     let _ = f<u8>;
     //~^ ERROR comparison operators cannot be chained

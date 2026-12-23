@@ -5,16 +5,15 @@ use std::ops::ControlFlow;
 
 use either::Either;
 use hir::{ClosureKind, Path};
-use rustc_attr_ir::diagnostic::{CustomDiagnostic, FormatArgs};
-use rustc_attr_ir::find_attr;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxIndexSet;
 use rustc_errors::codes::*;
 use rustc_errors::{Applicability, Diag, MultiSpan, struct_span_code_err};
 use rustc_hir as hir;
+use rustc_hir::attrs::diagnostic::{CustomDiagnostic, FormatArgs};
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::intravisit::{Visitor, walk_block, walk_expr};
-use rustc_hir::{CoroutineDesugaring, CoroutineKind, CoroutineSource, PatField};
+use rustc_hir::{CoroutineDesugaring, CoroutineKind, CoroutineSource, PatField, find_attr};
 use rustc_index::bit_set::DenseBitSet;
 use rustc_infer::traits::TraitErrors;
 use rustc_middle::hir::nested_filter::OnlyBodies;
@@ -26,10 +25,10 @@ use rustc_middle::mir::{
 };
 use rustc_middle::ty::print::PrintTraitRefExt as _;
 use rustc_middle::ty::{
-    self, CallerBoundsIterator, PredicateKind, Ty, TyCtxt, TypeSuperVisitable, TypeVisitor, Upcast,
+    self, PredicateKind, Ty, TyCtxt, TypeSuperVisitable, TypeVisitor, Upcast,
     suggest_constraining_type_params,
 };
-use rustc_mir_dataflow::move_paths::{Init, InitLocation, MoveOutIndex, MovePathIndex};
+use rustc_mir_dataflow::move_paths::{Init, InitKind, InitLocation, MoveOutIndex, MovePathIndex};
 use rustc_span::def_id::{DefId, LocalDefId};
 use rustc_span::hygiene::DesugaringKind;
 use rustc_span::{BytePos, ExpnKind, Ident, MacroKind, Span, Symbol, bug, kw, sym};
@@ -129,7 +128,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             }
 
             let is_partial_move = move_site_vec.iter().any(|move_site| {
-                let move_out = self.move_data.move_outs[move_site.moi];
+                let move_out = self.move_data.move_outs[(*move_site).moi];
                 let moved_place = &self.move_data.move_paths[move_out.path].place;
                 // `*(_1)` where `_1` is a `Box` is actually a move out.
                 let is_box_move = moved_place.as_ref().projection == [ProjectionElem::Deref]
@@ -154,7 +153,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                     .generics_of(item_def.did())
                     .own_params
                     .iter()
-                    .map(|param| (param.name, args[param.index as usize].to_string()))
+                    .filter_map(|param| Some((param.name, args[param.index as usize].to_string())))
                     .collect();
                 generic_args.push((kw::SelfUpper, this.clone()));
 
@@ -215,7 +214,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             let mut seen_spans = FxIndexSet::default();
 
             for move_site in &move_site_vec {
-                let move_out = self.move_data.move_outs[move_site.moi];
+                let move_out = self.move_data.move_outs[(*move_site).moi];
                 let moved_place = &self.move_data.move_paths[move_out.path].place;
 
                 let move_spans = self.move_spans(moved_place.as_ref(), move_out.source);
@@ -285,12 +284,11 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             let place = &self.move_data.move_paths[mpi].place;
             let ty = place.ty(self.body, self.infcx.tcx).ty;
 
-            if self.infcx.param_env.caller_bounds().trait_clauses(self.infcx.tcx).iter().any(
-                |clause| {
-                    clause.skip_binder().self_ty() == ty
-                        && self.infcx.tcx.is_fn_trait(clause.def_id())
-                },
-            ) {
+            if self.infcx.param_env.caller_bounds().any(|c| {
+                c.as_trait_clause().is_some_and(|pred| {
+                    pred.skip_binder().self_ty() == ty && self.infcx.tcx.is_fn_trait(pred.def_id())
+                })
+            }) {
                 // Suppress the next suggestion since we don't want to put more bounds onto
                 // something that already has `Fn`-like bounds (or is a closure), so we can't
                 // restrict anyways.
@@ -455,7 +453,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                     && let hir::ExprKind::Call(call, args) = parent_expr.kind
                     && let ty::FnDef(def_id, _) = typeck.node_type(call.hir_id).kind()
                 {
-                    (Some(def_id), args, 0)
+                    (Some(*def_id), args, 0)
                 } else {
                     (None, &[][..], 0)
                 };
@@ -494,7 +492,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
 
                     // If the moved place is used generically by the callee and a reference to it
                     // would still satisfy any bounds on its type, suggest borrowing.
-                    if let Some(param) = arg_param
+                    if let Some(&param) = arg_param
                         && let hir::Node::Expr(call_expr) = parent
                         && let Some(ref_mutability) = self.suggest_borrow_generic_arg(
                             err,
@@ -680,7 +678,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             // For normal calls, generic arguments are in the callee's type.
             // This diagnostic is only run for `FnDef` callees.
             hir::ExprKind::Call(callee, _)
-                if let ty::FnDef(_, args) = typeck.node_type(callee.hir_id).kind() =>
+                if let &ty::FnDef(_, args) = typeck.node_type(callee.hir_id).kind() =>
             {
                 args.no_bound_vars().unwrap()
             }
@@ -813,7 +811,9 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             }
             if visited.insert(block) {
                 let data = &self.body.basic_blocks[block];
-                stack.extend(data.terminator.successors());
+                for successor in data.terminator().successors() {
+                    stack.push(successor);
+                }
             }
         }
         false
@@ -870,7 +870,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
         let body = tcx.hir_body_owned_by(self.mir_def_id());
         let mut visitor =
             ConditionVisitor { tcx, spans: all_init_spans.clone(), name, errors: vec![] };
-        visitor.visit_body(body);
+        visitor.visit_body(&body);
 
         let mut show_assign_sugg = false;
         let isnt_initialized = if let InitializationRequiringAction::PartialAssignment
@@ -893,7 +893,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                 .errors
                 .iter()
                 .map(|error| error.span)
-                .any(|sp| span.lo_hi() < sp.lo_hi() && !sp.contains(span))
+                .any(|sp| span < sp && !sp.contains(span))
         }) {
             show_assign_sugg = true;
             if all_init_spans.iter().any(|init_span| !init_span.contains(span))
@@ -929,7 +929,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
         let mut shown = false;
         let mut shown_condition_value = false;
         for error in visitor.errors {
-            if error.span.lo_hi() < span.lo_hi() && !error.span.overlaps(span) {
+            if error.span < span && !error.span.overlaps(span) {
                 // When we have a case like `match-cfg-fake-edges.rs`, we don't want to mention
                 // match arms coming after the primary span because they aren't relevant:
                 // ```
@@ -950,7 +950,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
         }
         if !shown {
             for sp in &reachable_spans {
-                if sp.lo_hi() < span.lo_hi() && !sp.overlaps(span) {
+                if *sp < span && !sp.overlaps(span) {
                     err.span_label(*sp, "binding initialized here in some conditions");
                 }
             }
@@ -993,7 +993,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             }
 
             let mut visitor = LetVisitor { decl_span, sugg: None };
-            visitor.visit_body(body);
+            visitor.visit_body(&body);
             if let Some((span, strip_ref)) = visitor.sugg {
                 self.suggest_assign_value(&mut err, moved_place, span, strip_ref);
             }
@@ -1010,7 +1010,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
     ) {
         let mut ty = moved_place.ty(self.body, self.infcx.tcx).ty;
         if strip_ref && let ty::Ref(_, inner, _) = ty.kind() {
-            ty = inner;
+            ty = *inner;
         }
         debug!("ty: {:?}, kind: {:?}", ty, ty.kind());
 
@@ -1104,16 +1104,20 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             }
             match e.kind {
                 hir::ExprKind::Let(_) => {
-                    if let hir::Node::Expr(hir::Expr { kind: hir::ExprKind::If(cond, ..), .. }) =
-                        tcx.parent_hir_node(e.hir_id)
-                        && (Finder { hir_id: expr.hir_id }).visit_expr(cond).is_break()
-                    {
-                        // The expression where the move error happened is in a `while let`
-                        // condition. Do not suggest clone, because it will likely cause
-                        // an infinite loop.
-                        // while let Some(_) = foo(non_copy.clone()) { }
-                        // ---------                       ^^^^^^^^
-                        can_suggest_clone = false;
+                    match tcx.parent_hir_node(e.hir_id) {
+                        hir::Node::Expr(hir::Expr {
+                            kind: hir::ExprKind::If(cond, ..), ..
+                        }) => {
+                            if (Finder { hir_id: expr.hir_id }).visit_expr(cond).is_break() {
+                                // The expression where the move error happened is in a `while let`
+                                // condition Don't suggest clone as it will likely end in an
+                                // infinite loop.
+                                // while let Some(_) = foo(non_copy.clone()) { }
+                                // ---------                       ^^^^^^^^
+                                can_suggest_clone = false;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 hir::ExprKind::Loop(..) => {
@@ -1373,7 +1377,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             let ty_span = self.infcx.tcx.def_span(def.did());
             let mut span: MultiSpan = ty_span.into();
             let mut derive_clone = false;
-            self.infcx.tcx.for_each_impl_reject_via_simplified_self_ty(
+            self.infcx.tcx.for_each_relevant_impl(
                 self.infcx.tcx.lang_items().clone_trait().unwrap(),
                 ty,
                 |def_id| {
@@ -1419,7 +1423,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
         } else if let ty::Param(param) = ty.kind()
             && let Some(_clone_trait_def) = self.infcx.tcx.lang_items().clone_trait()
             && let generics = self.infcx.tcx.generics_of(self.mir_def_id())
-            && let generic_param = generics.type_param(param, self.infcx.tcx)
+            && let generic_param = generics.type_param(*param, self.infcx.tcx)
             && let param_span = self.infcx.tcx.def_span(generic_param.def_id)
             && if let Some(UseSpans::FnSelfUse { kind, .. }) = use_spans
                 && let CallKind::FnCall { fn_trait_id, self_ty } = kind
@@ -1477,7 +1481,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                     types.insert(
                         self.infcx
                             .tcx
-                            .short_string(clause.self_ty().skip_binder(), err.long_ty_path()),
+                            .short_string(clause.self_ty().skip_binder(), &mut err.long_ty_path()),
                     );
                 }
                 let mut span: MultiSpan = type_spans.clone().into();
@@ -1650,7 +1654,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             .into_iter()
             .map(|err| match err.obligation.predicate.kind().skip_binder() {
                 PredicateKind::Clause(ty::ClauseKind::Trait(predicate)) => {
-                    match predicate.self_ty().kind() {
+                    match *predicate.self_ty().kind() {
                         ty::Param(param_ty) => Ok((
                             generics.type_param(param_ty, tcx),
                             predicate.trait_ref.print_trait_sugared().to_string(),
@@ -1717,7 +1721,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
         });
 
         self.explain_why_borrow_contains_point(location, borrow, None)
-            .add_explanation_to_diagnostic(self, &mut err, "", Some(borrow_span), None);
+            .add_explanation_to_diagnostic(&self, &mut err, "", Some(borrow_span), None);
         self.suggest_copy_for_type_in_cloned_ref(&mut err, place);
         let typeck_results = self.infcx.tcx.typeck(self.mir_def_id());
         if let Some(expr) = self.find_expr(borrow_span) {
@@ -1784,7 +1788,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
         });
 
         self.explain_why_borrow_contains_point(location, borrow, None)
-            .add_explanation_to_diagnostic(self, &mut err, "", None, None);
+            .add_explanation_to_diagnostic(&self, &mut err, "", None, None);
         err
     }
 
@@ -2080,14 +2084,14 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             });
         }
 
-        if !union_type_name.is_empty() {
+        if union_type_name != "" {
             err.note(format!(
                 "{msg_place} is a field of the union `{union_type_name}`, so it overlaps the field {msg_borrow}",
             ));
         }
 
         explanation.add_explanation_to_diagnostic(
-            self,
+            &self,
             &mut err,
             first_borrow_desc,
             None,
@@ -2540,7 +2544,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
 
                 if let hir::ExprKind::MethodCall(body_call, recv, ..) = ex.kind
                     && body_call.ident.name == sym::next
-                    && recv.span.lo_hi() == self.expr_span.lo_hi()
+                    && recv.span.source_equal(self.expr_span)
                 {
                     self.body_expr = Some(ex);
                 }
@@ -2835,7 +2839,6 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             closure_local_id: Option<hir::HirId> = None,
             closure_call_changes: Vec<(Span, String)> = vec![],
         }
-
         impl<'hir> Visitor<'hir> for ExpressionFinder<'hir> {
             fn visit_expr(&mut self, e: &'hir hir::Expr<'hir>) {
                 if e.span.contains(self.capture_span)
@@ -2849,7 +2852,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                     && let hir::Node::Expr(body) = self.tcx.hir_node(body.hir_id)
                 {
                     self.suggest_arg = "this: &Self".to_string();
-                    if !inputs.is_empty() {
+                    if inputs.len() > 0 {
                         self.suggest_arg.push_str(", ");
                     }
                     self.in_closure = true;
@@ -2897,7 +2900,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                     && let Res::Local(hir_id) = seg.res
                     && Some(hir_id) == self.closure_local_id
                 {
-                    let (span, arg_str) = if !args.is_empty() {
+                    let (span, arg_str) = if args.len() > 0 {
                         (args[0].span.shrink_to_lo(), "self, ".to_string())
                     } else {
                         let span = e.span.trim_start(seg.ident.span).unwrap_or(e.span);
@@ -2984,10 +2987,15 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             ty.ty_adt_def().filter(|adt| adt.is_union()).map(|_| ty)
         };
 
-        // If we have a conflicting borrow of the same place, then we don't want to add
-        // an extraneous "via x.y" to our diagnostics, so filter out this case.
-        (first_borrowed_place != second_borrowed_place)
-            .then_some(())
+        // Start with an empty tuple, so we can use the functions on `Option` to reduce some
+        // code duplication (particularly around returning an empty description in the failure
+        // case).
+        Some(())
+            .filter(|_| {
+                // If we have a conflicting borrow of the same place, then we don't want to add
+                // an extraneous "via x.y" to our diagnostics, so filter out this case.
+                first_borrowed_place != second_borrowed_place
+            })
             .and_then(|_| {
                 // We're going to want to traverse the first borrowed place to see if we can find
                 // field access to a union. If we find that, then we will keep the place of the
@@ -3224,18 +3232,30 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                 format!("{name} would have to be valid for `{region_name}`..."),
             );
 
-            let tcx = self.infcx.tcx;
-            let def_id = self.mir_def_id();
-            let scope_end = match tcx.opt_item_name(def_id.to_def_id()) {
-                Some(fn_name) => format!("the function `{fn_name}` returns"),
-                None if matches!(tcx.hir_node_by_def_id(def_id), hir::Node::ConstBlock(_)) => {
-                    "the enclosing const block ends".to_string()
-                }
-                None => format!("the enclosing {} returns", tcx.def_descr(def_id.to_def_id())),
-            };
             err.span_label(
                 drop_span,
-                format!("...but {name} will be dropped here, when {scope_end}"),
+                format!(
+                    "...but {name} will be dropped here, when the {} returns",
+                    self.infcx
+                        .tcx
+                        .opt_item_name(self.mir_def_id().to_def_id())
+                        .map(|name| format!("function `{name}`"))
+                        .unwrap_or_else(|| {
+                            match &self.infcx.tcx.def_kind(self.mir_def_id()) {
+                                DefKind::Closure
+                                    if self
+                                        .infcx
+                                        .tcx
+                                        .is_coroutine(self.mir_def_id().to_def_id()) =>
+                                {
+                                    "enclosing coroutine"
+                                }
+                                DefKind::Closure => "enclosing closure",
+                                kind => bug!("expected closure or coroutine, found {:?}", kind),
+                            }
+                            .to_string()
+                        })
+                ),
             );
 
             err.note(
@@ -3249,7 +3269,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
 
             if let BorrowExplanation::MustBeValidFor { .. } = explanation {
             } else {
-                explanation.add_explanation_to_diagnostic(self, &mut err, "", None, None);
+                explanation.add_explanation_to_diagnostic(&self, &mut err, "", None, None);
             }
         } else {
             err.span_label(borrow_span, "borrowed value does not live long enough");
@@ -3262,7 +3282,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                 }
             });
 
-            explanation.add_explanation_to_diagnostic(self, &mut err, "", Some(borrow_span), None);
+            explanation.add_explanation_to_diagnostic(&self, &mut err, "", Some(borrow_span), None);
 
             // Detect buffer reuse pattern
             if let BorrowExplanation::UsedLater(_dropped_local, _, _, _) = explanation {
@@ -3348,7 +3368,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             _ => {}
         }
 
-        explanation.add_explanation_to_diagnostic(self, &mut err, "", None, None);
+        explanation.add_explanation_to_diagnostic(&self, &mut err, "", None, None);
 
         self.buffer_error(err);
     }
@@ -3530,7 +3550,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             }
             _ => {}
         }
-        explanation.add_explanation_to_diagnostic(self, &mut err, "", None, None);
+        explanation.add_explanation_to_diagnostic(&self, &mut err, "", None, None);
 
         borrow_spans.args_subdiag(&mut err, |args_span| {
             crate::session_diagnostics::CaptureArgLabel::Capture {
@@ -3822,11 +3842,8 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             location: Location,
         ) -> impl Iterator<Item = Location> {
             if location.statement_index == 0 {
-                Either::Left(
-                    body.basic_blocks.predecessors()[location.block]
-                        .iter()
-                        .map(|&bb| body.terminator_loc(bb)),
-                )
+                let predecessors = body.basic_blocks.predecessors()[location.block].to_vec();
+                Either::Left(predecessors.into_iter().map(move |bb| body.terminator_loc(bb)))
             } else {
                 Either::Right(std::iter::once(Location {
                     statement_index: location.statement_index - 1,
@@ -3925,12 +3942,25 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             }
 
             // check for inits
+            let mut any_match = false;
             for ii in &self.move_data.init_loc_map[location] {
                 let init = self.move_data.inits[*ii];
-                if mpis.contains(&init.path) {
-                    reinits.push(location);
-                    return true;
+                match init.kind {
+                    InitKind::Deep | InitKind::NonPanicPathOnly => {
+                        if mpis.contains(&init.path) {
+                            any_match = true;
+                        }
+                    }
+                    InitKind::Shallow => {
+                        if mpi == init.path {
+                            any_match = true;
+                        }
+                    }
                 }
+            }
+            if any_match {
+                reinits.push(location);
+                return true;
             }
             false
         };
@@ -4042,7 +4072,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
         });
 
         self.explain_why_borrow_contains_point(location, loan, None)
-            .add_explanation_to_diagnostic(self, &mut err, "", None, None);
+            .add_explanation_to_diagnostic(&self, &mut err, "", None, None);
 
         self.explain_deref_coercion(loan, &mut err);
 
@@ -4051,7 +4081,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
 
     fn explain_deref_coercion(&mut self, loan: &BorrowData<'tcx>, err: &mut Diag<'_>) {
         let tcx = self.infcx.tcx;
-        if let Terminator { kind: TerminatorKind::Call { call_source, fn_span, .. }, .. } =
+        if let Some(Terminator { kind: TerminatorKind::Call { call_source, fn_span, .. }, .. }) =
             &self.body[loan.reserve_location.block].terminator
             && let Some((method_did, method_args)) = mir::find_self_call(
                 tcx,
@@ -4263,8 +4293,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                         ProjectionElem::ConstantIndex { .. }
                         | ProjectionElem::Subslice { .. }
                         | ProjectionElem::Index(_)
-                        | ProjectionElem::UnwrapUnsafeBinder(_)
-                        | ProjectionElem::Wrap(_) => kind,
+                        | ProjectionElem::UnwrapUnsafeBinder(_) => kind,
                     },
                     place_ty.projection_ty(tcx, elem),
                 )
@@ -4426,10 +4455,12 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                     // Otherwise, look at other types of assignment.
                     let assigned_from = match rvalue {
                         Rvalue::Ref(_, _, assigned_from) => assigned_from,
-                        Rvalue::Use(
-                            Operand::Copy(assigned_from) | Operand::Move(assigned_from),
-                            _,
-                        ) => assigned_from,
+                        Rvalue::Use(operand, _) => match operand {
+                            Operand::Copy(assigned_from) | Operand::Move(assigned_from) => {
+                                assigned_from
+                            }
+                            _ => continue,
+                        },
                         _ => continue,
                     };
                     debug!(
@@ -4474,7 +4505,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             }
 
             // Check the terminator if we didn't find anything in the statements.
-            let terminator = &self.body[location.block].terminator;
+            let terminator = &self.body[location.block].terminator();
             debug!(
                 "annotate_argument_and_return_for_borrow: target={:?} terminator={:?}",
                 target, terminator
@@ -4568,7 +4599,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                         // `return_region`. Then use the `rustc_hir` type to get only
                         // the lifetime span.
                         match &fn_decl.inputs[index].kind {
-                            hir::TyKind::Ref(lifetime, ..) => {
+                            hir::TyKind::Ref(lifetime, _) => {
                                 // With access to the lifetime, we can get
                                 // the span of it.
                                 arguments.push((*argument, lifetime.ident.span));
@@ -4583,7 +4614,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                                         .hir_node_by_def_id(alias_to)
                                         .expect_item()
                                         .expect_impl()
-                                    && let hir::TyKind::Ref(lifetime, ..) = self_ty.kind
+                                    && let hir::TyKind::Ref(lifetime, _) = self_ty.kind
                                 {
                                     arguments.push((*argument, lifetime.ident.span));
                                 }
@@ -4605,7 +4636,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                 let return_ty = sig.output().skip_binder();
                 let mut return_span = fn_decl.output.span();
                 if let hir::FnRetTy::Return(ty) = &fn_decl.output
-                    && let hir::TyKind::Ref(lifetime, ..) = ty.kind
+                    && let hir::TyKind::Ref(lifetime, _) = ty.kind
                 {
                     return_span = lifetime.ident.span;
                 }

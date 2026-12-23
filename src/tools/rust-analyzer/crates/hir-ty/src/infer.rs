@@ -33,7 +33,6 @@ pub(crate) mod unify;
 
 use std::{
     cell::{OnceCell, RefCell},
-    cmp,
     convert::identity,
     fmt,
     hash::Hash,
@@ -48,7 +47,7 @@ use hir_def::{
     VariantId,
     attrs::AttrFlags,
     expr_store::{Body, ExpressionStore, HygieneId, body::Param, path::Path},
-    hir::{BindingId, Expr, ExprId, ExprOrPatId, ExprOrPatIdPacked, LabelId, PatId, UnaryOp},
+    hir::{BindingId, ExprId, ExprOrPatId, ExprOrPatIdPacked, LabelId, PatId, UnaryOp},
     lang_item::LangItems,
     layout::Integer,
     resolver::{HasResolver, ResolveValueResult, Resolver, TypeNs, ValueNs},
@@ -75,7 +74,7 @@ use thin_vec::ThinVec;
 
 use crate::{
     ImplTraitId, IncorrectGenericsLenKind, InferBodyId, PathLoweringDiagnostic, Span,
-    TargetFeatures, ThinFxHashMap, ThinFxHashSet, ValueTyDefId,
+    TargetFeatures, ValueTyDefId,
     closure_analysis::PlaceBase,
     consteval::{create_anon_const, path_to_const},
     db::{AnonConstId, GeneralConstId, HirDatabase, InternedOpaqueTyId},
@@ -101,10 +100,9 @@ use crate::{
     },
     method_resolution::CandidateId,
     next_solver::{
-        AliasTy, Const, ConstKind, DbInterner, GenericArgs, Region, StoredFnSig, StoredGenericArg,
-        StoredGenericArgs, StoredTerm, StoredTy, StoredTys, Term, TermRefIdPacked, Ty, TyKind, Tys,
+        AliasTy, Const, ConstKind, DbInterner, ErrorGuaranteed, GenericArgs, Region, StoredFnSig,
+        StoredGenericArg, StoredGenericArgs, StoredTy, StoredTys, Term, Ty, TyKind, Tys,
         abi::Safety,
-        default_types,
         infer::{InferCtxt, ObligationInspector, traits::ObligationCause},
     },
     solver_errors::SolverDiagnostic,
@@ -185,11 +183,14 @@ pub fn infer_query_with_inspect<'db>(
 }
 
 fn infer_cycle_result<'db>(
-    _: &'db dyn HirDatabase,
+    db: &'db dyn HirDatabase,
     _: salsa::Id,
     _: DefWithBodyId,
 ) -> InferenceResult<'db> {
-    InferenceResult { has_errors: true, ..InferenceResult::new() }
+    InferenceResult {
+        has_errors: true,
+        ..InferenceResult::new(Ty::new_error(DbInterner::new_no_crate(db), ErrorGuaranteed))
+    }
 }
 
 /// Infer types for an anonymous const expression.
@@ -225,11 +226,14 @@ fn infer_anon_const_query<'db>(
 }
 
 fn infer_anon_const_cycle_result<'db>(
-    _: &'db dyn HirDatabase,
+    db: &'db dyn HirDatabase,
     _: salsa::Id,
     _: AnonConstId<'db>,
 ) -> InferenceResult<'db> {
-    InferenceResult { has_errors: true, ..InferenceResult::new() }
+    InferenceResult {
+        has_errors: true,
+        ..InferenceResult::new(Ty::new_error(DbInterner::new_no_crate(db), ErrorGuaranteed))
+    }
 }
 
 fn infer_finalize<'db>(mut ctx: InferenceContext<'db>) -> InferenceResult<'db> {
@@ -540,16 +544,6 @@ pub enum InferenceDiagnostic {
         #[type_visitable(ignore)]
         missed_fields: Vec<LocalFieldId>,
     },
-    InvalidPatPathRes {
-        #[type_visitable(ignore)]
-        pat: PatId,
-        #[type_visitable(ignore)]
-        res: ValueNs,
-    },
-    MatchInheritedImmRefWithMutRefPat {
-        #[type_visitable(ignore)]
-        pat: PatId,
-    },
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -759,41 +753,45 @@ pub enum PatAdjust {
 #[derive(Clone, PartialEq, Eq, Debug, SalsaValue)]
 pub struct InferenceResult<'db> {
     /// For each method call expr, records the function it resolves to.
-    method_resolutions: ThinFxHashMap<ExprId, (FunctionId, StoredGenericArgs)>,
+    method_resolutions: FxHashMap<ExprId, (FunctionId, StoredGenericArgs)>,
     /// For each field access expr, records the field it resolves to.
-    field_resolutions: ThinFxHashMap<ExprId, Either<FieldId, TupleFieldId>>,
+    field_resolutions: FxHashMap<ExprId, Either<FieldId, TupleFieldId>>,
     /// For each struct literal or pattern, records the variant it resolves to.
-    variant_resolutions: ThinFxHashMap<ExprOrPatIdPacked, VariantId>,
+    variant_resolutions: FxHashMap<ExprOrPatIdPacked, VariantId>,
     /// For each associated item record what it resolves to
-    assoc_resolutions: ThinFxHashMap<ExprOrPatIdPacked, (CandidateId, StoredGenericArgs)>,
+    assoc_resolutions: FxHashMap<ExprOrPatIdPacked, (CandidateId, StoredGenericArgs)>,
     /// Whenever a tuple field expression access a tuple field, we allocate a tuple id in
     /// [`InferenceContext`] and store the tuples substitution there. This map is the reverse of
     /// that which allows us to resolve a [`TupleFieldId`]s type.
     tuple_field_access_types: ThinVec<StoredTys>,
 
-    pub type_of_expr: ArenaMap<ExprId, StoredTy>,
+    pub(crate) type_of_expr: ArenaMap<ExprId, StoredTy>,
     /// For each pattern record the type it resolves to.
     ///
     /// **Note**: When a pattern type is resolved it may still contain
     /// unresolved or missing subpatterns or subpatterns of mismatched types.
-    pub type_of_pat: ArenaMap<PatId, StoredTy>,
-    pub type_of_binding: ArenaMap<BindingId, StoredTy>,
-    pub term_of_term_placeholders: ThinFxHashMap<TermRefIdPacked, StoredTerm>,
-    pub type_of_opaque: ThinFxHashMap<InternedOpaqueTyId<'db>, StoredTy>,
+    pub(crate) type_of_pat: ArenaMap<PatId, StoredTy>,
+    pub(crate) type_of_binding: ArenaMap<BindingId, StoredTy>,
+    pub(crate) type_of_type_placeholder: FxHashMap<TypeRefId, StoredTy>,
+    pub(crate) type_of_opaque: FxHashMap<InternedOpaqueTyId<'db>, StoredTy>,
 
     /// Whether there are any type-mismatching errors in the result.
     // FIXME: This isn't as useful as initially thought due to us falling back placeholders to
     // `TyKind::Error`.
     // Which will then mark this field.
-    pub has_errors: bool,
+    pub(crate) has_errors: bool,
     /// During inference this field is empty and [`InferenceContext::diagnostics`] is filled instead.
     diagnostics: ThinVec<InferenceDiagnostic>,
     // FIXME: Remove this, change it to be in `InferenceContext`:
-    nodes_with_type_mismatches: ThinFxHashSet<ExprOrPatIdPacked>,
+    nodes_with_type_mismatches: Option<Box<FxHashSet<ExprOrPatIdPacked>>>,
 
-    pub expr_adjustments: FxHashMap<ExprId, Box<[Adjustment]>>,
+    /// Interned `Error` type to return references to.
+    // FIXME: Remove this.
+    error_ty: StoredTy,
+
+    pub(crate) expr_adjustments: FxHashMap<ExprId, Box<[Adjustment]>>,
     /// Stores the types which were implicitly dereferenced in pattern binding modes.
-    pub pat_adjustments: ThinFxHashMap<PatId, Vec<PatAdjustment>>,
+    pub(crate) pat_adjustments: FxHashMap<PatId, Vec<PatAdjustment>>,
     /// Stores the binding mode (`ref` in `let ref x = 2`) of bindings.
     ///
     /// This one is tied to the `PatId` instead of `BindingId`, because in some rare cases, a binding in an
@@ -807,15 +805,15 @@ pub struct InferenceResult<'db> {
     /// }
     /// ```
     /// the first `rest` has implicit `ref` binding mode, but the second `rest` binding mode is `move`.
-    pub binding_modes: ArenaMap<PatId, BindingMode>,
+    pub(crate) binding_modes: ArenaMap<PatId, BindingMode>,
 
     /// Set of reference patterns that match against a match-ergonomics inserted reference
     /// (as opposed to against a reference in the scrutinee type).
-    skipped_ref_pats: ThinFxHashSet<PatId>,
+    skipped_ref_pats: FxHashSet<PatId>,
 
-    pub coercion_casts: ThinFxHashSet<ExprId>,
+    pub(crate) coercion_casts: FxHashSet<ExprId>,
 
-    pub closures_data: ThinFxHashMap<ExprId, ClosureData>,
+    pub closures_data: FxHashMap<ExprId, ClosureData>,
 
     defined_anon_consts: ThinVec<AnonConstId<'db>>,
 }
@@ -1062,32 +1060,16 @@ pub struct CaptureInfo {
 /// during `typeck`, specifically by `regionck`.
 #[derive(Eq, PartialEq, Clone, Debug, Copy, Hash)]
 pub enum UpvarCapture {
-    /// Upvar is captured by reference.
-    ByRef(BorrowKind),
-
-    /// Upvar is captured by use. This is true when the closure is labeled `use`.
-    ByUse,
-
     /// Upvar is captured by value. This is always true when the
     /// closure is labeled `move`, but can also be true in other cases
     /// depending on inference.
     ByValue,
-}
 
-// Used in closure::analysis::determine_capture_info
-impl PartialOrd for UpvarCapture {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
-        match (self, other) {
-            (Self::ByValue, Self::ByValue) | (Self::ByUse, Self::ByUse) => {
-                Some(cmp::Ordering::Equal)
-            }
-            (Self::ByValue | Self::ByUse, Self::ByRef(_)) => Some(cmp::Ordering::Greater),
-            (Self::ByRef(_), Self::ByValue | Self::ByUse) => Some(cmp::Ordering::Less),
-            (Self::ByRef(left), Self::ByRef(right)) => Some(left.cmp(right)),
-            (Self::ByUse, Self::ByValue) | (Self::ByValue, Self::ByUse) => None,
-        }
-    }
+    /// Upvar is captured by use. This is true when the closure is labeled `use`.
+    ByUse,
+
+    /// Upvar is captured by reference.
+    ByRef(BorrowKind),
 }
 
 #[salsa::tracked]
@@ -1122,7 +1104,7 @@ impl<'db> InferenceResult<'db> {
 }
 
 impl<'db> InferenceResult<'db> {
-    fn new() -> Self {
+    fn new(error_ty: Ty<'_>) -> Self {
         Self {
             method_resolutions: Default::default(),
             field_resolutions: Default::default(),
@@ -1134,10 +1116,11 @@ impl<'db> InferenceResult<'db> {
             type_of_expr: Default::default(),
             type_of_pat: Default::default(),
             type_of_binding: Default::default(),
-            term_of_term_placeholders: Default::default(),
+            type_of_type_placeholder: Default::default(),
             type_of_opaque: Default::default(),
             skipped_ref_pats: Default::default(),
             has_errors: Default::default(),
+            error_ty: error_ty.store(),
             pat_adjustments: Default::default(),
             binding_modes: Default::default(),
             expr_adjustments: Default::default(),
@@ -1187,7 +1170,7 @@ impl<'db> InferenceResult<'db> {
         }
     }
     pub fn expr_or_pat_has_type_mismatch(&self, node: ExprOrPatIdPacked) -> bool {
-        self.nodes_with_type_mismatches.contains(&node)
+        self.nodes_with_type_mismatches.as_ref().is_some_and(|it| it.contains(&node))
     }
     pub fn expr_has_type_mismatch(&self, expr: ExprId) -> bool {
         self.expr_or_pat_has_type_mismatch(expr.into())
@@ -1196,18 +1179,18 @@ impl<'db> InferenceResult<'db> {
         self.expr_or_pat_has_type_mismatch(pat.into())
     }
     pub fn exprs_have_type_mismatches(&self) -> bool {
-        self.nodes_with_type_mismatches.iter().any(|node| node.is_expr())
+        self.nodes_with_type_mismatches
+            .as_ref()
+            .is_some_and(|it| it.iter().any(|node| node.is_expr()))
     }
     pub fn has_type_mismatches(&self) -> bool {
-        !self.nodes_with_type_mismatches.is_empty()
+        self.nodes_with_type_mismatches.is_some()
     }
-    pub fn term_of_term_placeholders<'a>(
-        &self,
-    ) -> impl Iterator<Item = (TermRefIdPacked, Term<'a>)> {
-        self.term_of_term_placeholders.iter().map(|(&term_ref, term)| (term_ref, term.as_ref()))
+    pub fn placeholder_types<'a>(&self) -> impl Iterator<Item = (TypeRefId, Ty<'a>)> {
+        self.type_of_type_placeholder.iter().map(|(&type_ref, ty)| (type_ref, ty.as_ref()))
     }
-    pub fn term_of_term_placeholder<'a>(&self, term_ref: TermRefIdPacked) -> Option<Term<'a>> {
-        self.term_of_term_placeholders.get(&term_ref).map(|term| term.as_ref())
+    pub fn type_of_type_placeholder<'a>(&self, type_ref: TypeRefId) -> Option<Ty<'a>> {
+        self.type_of_type_placeholder.get(&type_ref).map(|ty| ty.as_ref())
     }
     pub fn type_of_expr_or_pat<'a>(&self, id: ExprOrPatId) -> Option<Ty<'a>> {
         match id {
@@ -1291,19 +1274,19 @@ impl<'db> InferenceResult<'db> {
     }
 
     pub fn expr_ty<'a>(&self, id: ExprId) -> Ty<'a> {
-        self.type_of_expr.get(id).map_or(default_types().types.error, |it| it.as_ref())
+        self.type_of_expr.get(id).map_or(self.error_ty.as_ref(), |it| it.as_ref())
     }
 
     pub fn pat_ty<'a>(&self, id: PatId) -> Ty<'a> {
-        self.type_of_pat.get(id).map_or(default_types().types.error, |it| it.as_ref())
+        self.type_of_pat.get(id).map_or(self.error_ty.as_ref(), |it| it.as_ref())
     }
 
     pub fn expr_or_pat_ty<'a>(&self, id: ExprOrPatId) -> Ty<'a> {
-        self.type_of_expr_or_pat(id).unwrap_or(default_types().types.error)
+        self.type_of_expr_or_pat(id).unwrap_or(self.error_ty.as_ref())
     }
 
     pub fn binding_ty<'a>(&self, id: BindingId) -> Ty<'a> {
-        self.type_of_binding.get(id).map_or(default_types().types.error, |it| it.as_ref())
+        self.type_of_binding.get(id).map_or(self.error_ty.as_ref(), |it| it.as_ref())
     }
 
     /// This does not deduplicate, which means you'll get the types once per capture.
@@ -1443,7 +1426,7 @@ impl<'db> InferenceContext<'db> {
         let table = unify::InferenceTable::new(db, trait_env, resolver.krate(), owner);
         let types = crate::next_solver::default_types();
         InferenceContext {
-            result: InferenceResult::new(),
+            result: InferenceResult::new(types.types.error),
             return_ty: types.types.error, // set in collect_* calls
             types,
             target_features: OnceCell::new(),
@@ -1486,10 +1469,11 @@ impl<'db> InferenceContext<'db> {
             type_of_expr,
             type_of_pat,
             type_of_binding,
-            term_of_term_placeholders: placeholders,
+            type_of_type_placeholder,
             type_of_opaque,
             has_errors: _,
             diagnostics: _,
+            error_ty: _,
             expr_adjustments,
             pat_adjustments,
             binding_modes,
@@ -1499,9 +1483,9 @@ impl<'db> InferenceContext<'db> {
             nodes_with_type_mismatches,
             defined_anon_consts: _,
         } = &mut self.result;
-        merge_thin_hash_maps(method_resolutions, &other.method_resolutions);
-        merge_thin_hash_maps(variant_resolutions, &other.variant_resolutions);
-        merge_thin_hash_maps(assoc_resolutions, &other.assoc_resolutions);
+        merge_hash_maps(method_resolutions, &other.method_resolutions);
+        merge_hash_maps(variant_resolutions, &other.variant_resolutions);
+        merge_hash_maps(assoc_resolutions, &other.assoc_resolutions);
         field_resolutions.extend(other.field_resolutions.iter().map(
             |(&field_expr, &field_resolution)| {
                 let mut field_resolution = field_resolution;
@@ -1516,22 +1500,24 @@ impl<'db> InferenceContext<'db> {
         merge_arena_maps(type_of_expr, &other.type_of_expr);
         merge_arena_maps(type_of_pat, &other.type_of_pat);
         merge_arena_maps(type_of_binding, &other.type_of_binding);
-        merge_thin_hash_maps(placeholders, &other.term_of_term_placeholders);
-        merge_thin_hash_maps(type_of_opaque, &other.type_of_opaque);
+        merge_hash_maps(type_of_type_placeholder, &other.type_of_type_placeholder);
+        merge_hash_maps(type_of_opaque, &other.type_of_opaque);
         merge_hash_maps(expr_adjustments, &other.expr_adjustments);
-        merge_thin_hash_maps(pat_adjustments, &other.pat_adjustments);
+        merge_hash_maps(pat_adjustments, &other.pat_adjustments);
         merge_arena_maps(binding_modes, &other.binding_modes);
-        merge_thin_hash_set(skipped_ref_pats, &other.skipped_ref_pats);
-        merge_thin_hash_set(coercion_casts, &other.coercion_casts);
-        merge_thin_hash_maps(closures_data, &other.closures_data);
-        merge_thin_hash_set(nodes_with_type_mismatches, &other.nodes_with_type_mismatches);
+        merge_hash_set(skipped_ref_pats, &other.skipped_ref_pats);
+        merge_hash_set(coercion_casts, &other.coercion_casts);
+        merge_hash_maps(closures_data, &other.closures_data);
+        if let Some(other_nodes_with_type_mismatches) = &other.nodes_with_type_mismatches {
+            merge_hash_set(
+                nodes_with_type_mismatches.get_or_insert_default(),
+                other_nodes_with_type_mismatches,
+            );
+        }
         self.defined_anon_consts.borrow_mut().extend(other.defined_anon_consts.iter().copied());
         self.diagnostics.extend(&other.diagnostics);
 
-        fn merge_thin_hash_set<T: Hash + Eq + Clone>(
-            dest: &mut ThinFxHashSet<T>,
-            source: &ThinFxHashSet<T>,
-        ) {
+        fn merge_hash_set<T: Hash + Eq + Clone>(dest: &mut FxHashSet<T>, source: &FxHashSet<T>) {
             dest.extend(source.iter().cloned());
         }
 
@@ -1539,20 +1525,6 @@ impl<'db> InferenceContext<'db> {
         fn merge_hash_maps<K: Hash + Eq + Clone, V: Clone + PartialEq>(
             dest: &mut FxHashMap<K, V>,
             source: &FxHashMap<K, V>,
-        ) {
-            if cfg!(debug_assertions) {
-                for (key, src) in source {
-                    assert!(dest.get(key).is_none_or(|dst| dst == src));
-                }
-            }
-
-            dest.extend(source.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
-
-        #[cfg_attr(debug_assertions, track_caller)]
-        fn merge_thin_hash_maps<K: Hash + Eq + Clone, V: Clone + PartialEq>(
-            dest: &mut ThinFxHashMap<K, V>,
-            source: &ThinFxHashMap<K, V>,
         ) {
             if cfg!(debug_assertions) {
                 for (key, src) in source {
@@ -1664,11 +1636,12 @@ impl<'db> InferenceContext<'db> {
             type_of_expr,
             type_of_pat,
             type_of_binding,
-            term_of_term_placeholders,
+            type_of_type_placeholder,
             type_of_opaque,
             skipped_ref_pats,
             closures_data,
             has_errors,
+            error_ty: _,
             pat_adjustments,
             binding_modes: _,
             expr_adjustments,
@@ -1698,16 +1671,16 @@ impl<'db> InferenceContext<'db> {
             resolver.resolve_completely(ty);
         }
         type_of_binding.shrink_to_fit();
-        for term in term_of_term_placeholders.values_mut() {
-            resolver.resolve_completely(term);
+        for ty in type_of_type_placeholder.values_mut() {
+            resolver.resolve_completely(ty);
         }
-        term_of_term_placeholders.shrink_to_fit();
+        type_of_type_placeholder.shrink_to_fit();
         type_of_opaque.shrink_to_fit();
 
-        if !nodes_with_type_mismatches.is_empty() {
+        if let Some(nodes_with_type_mismatches) = nodes_with_type_mismatches {
             *has_errors = true;
+            nodes_with_type_mismatches.shrink_to_fit();
         }
-        nodes_with_type_mismatches.shrink_to_fit();
         for (_, subst) in method_resolutions.values_mut() {
             resolver.resolve_completely(subst);
         }
@@ -1957,7 +1930,7 @@ impl<'db> InferenceContext<'db> {
     fn with_ty_lowering<R>(&mut self, f: impl FnOnce(&mut TyLoweringContext<'db, '_>) -> R) -> R {
         let mut infer_vars = InferenceTyLoweringVarsCtx {
             table: &mut self.table,
-            term_of_term_placeholders: &mut self.result.term_of_term_placeholders,
+            type_of_type_placeholder: &mut self.result.type_of_type_placeholder,
         };
         let mut ctx = TyLoweringContext::new(
             self.db,
@@ -1991,7 +1964,12 @@ impl<'db> InferenceContext<'db> {
         })
     }
 
-    pub(crate) fn create_anon_const(&mut self, expr: ExprId, expected_ty: Ty<'db>) -> Const<'db> {
+    pub(crate) fn create_anon_const(
+        &mut self,
+        expr: ExprId,
+        expected_ty: Ty<'db>,
+        allow_using_generic_params: bool,
+    ) -> Const<'db> {
         never!(expected_ty.has_infer(), "cannot have infer vars in an anon const's ty");
         let konst = create_anon_const(
             self.interner(),
@@ -2003,11 +1981,7 @@ impl<'db> InferenceContext<'db> {
             &|| self.generics(),
             Some(&mut |span| self.table.next_const_var(span)),
             self.lowering_mode,
-            (!self.allow_using_generic_params).then_some(0),
-            // The situation around body anon consts using generic params is complicated.
-            // rustc disallows them all, except for array repeat expressions. However in another place even repeat exprs
-            // are disallowed, so in practice they cause an error.
-            false,
+            (!(allow_using_generic_params && self.allow_using_generic_params)).then_some(0),
         );
 
         if let Ok(konst) = konst
@@ -2135,20 +2109,13 @@ impl<'db> InferenceContext<'db> {
         if result.is_ty_var() { self.type_must_be_known_at_this_point(node, ty) } else { result }
     }
 
-    pub(crate) fn innermost_tail_expr(&self, mut expr: ExprId) -> ExprId {
-        while let Expr::Block { tail: Some(tail), label: None, .. } = self.store[expr] {
-            expr = tail;
-        }
-        expr
-    }
-
     pub(crate) fn emit_type_mismatch(
         &mut self,
         node: ExprOrPatIdPacked,
         expected: Ty<'db>,
         found: Ty<'db>,
     ) {
-        if self.result.nodes_with_type_mismatches.insert(node) {
+        if self.result.nodes_with_type_mismatches.get_or_insert_default().insert(node) {
             self.diagnostics.push(InferenceDiagnostic::TypeMismatch {
                 node,
                 expected: expected.store(),
@@ -2264,7 +2231,7 @@ impl<'db> InferenceContext<'db> {
         let interner = self.interner();
         let mut vars_ctx = InferenceTyLoweringVarsCtx {
             table: &mut self.table,
-            term_of_term_placeholders: &mut self.result.term_of_term_placeholders,
+            type_of_type_placeholder: &mut self.result.type_of_type_placeholder,
         };
         let mut ctx = TyLoweringContext::new(
             self.db,
@@ -2343,6 +2310,7 @@ impl<'db> InferenceContext<'db> {
         }
 
         let mut path_ctx = ctx.at_path(path, node);
+        let interner = DbInterner::conjure();
         let (resolution, unresolved) = if value_ns {
             let Some(res) = path_ctx.resolve_path_in_value_ns(HygieneId::ROOT) else {
                 return (self.types.types.error, None);

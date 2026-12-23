@@ -14,7 +14,9 @@ SOURCE_FILE
         WHITESPACE "\n    "
         EXPR_STMT
           ASM_EXPR
-            ASM_KW "k#asm"
+            BUILTIN_KW "builtin"
+            POUND "#"
+            ASM_KW "asm"
             L_PAREN "("
             WHITESPACE "\n        "
             LITERAL

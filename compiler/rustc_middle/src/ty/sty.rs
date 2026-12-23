@@ -7,7 +7,7 @@ use std::debug_assert_matches;
 use std::ops::{ControlFlow, Range};
 
 use hir::def::{CtorKind, DefKind};
-use rustc_abi::{ExternAbi, FIRST_VARIANT, FieldIdx, NumScalableVectors, ScalableElt, VariantIdx};
+use rustc_abi::{FIRST_VARIANT, FieldIdx, NumScalableVectors, ScalableElt, VariantIdx};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::{ErrorGuaranteed, MultiSpan};
 use rustc_hir as hir;
@@ -18,8 +18,7 @@ use rustc_type_ir::TyKind::*;
 use rustc_type_ir::solve::SizedTraitKind;
 use rustc_type_ir::walk::TypeWalker;
 use rustc_type_ir::{
-    self as ir, BoundVar, CallerBoundsIterator, CollectAndApply, MayBeErased, TypeVisitableExt,
-    elaborate,
+    self as ir, BoundVar, CollectAndApply, MayBeErased, TypeVisitableExt, elaborate,
 };
 use tracing::instrument;
 use ty::util::IntTypeExt;
@@ -28,9 +27,10 @@ use super::{AdtFlags, GenericParamDefKind};
 use crate::infer::canonical::Canonical;
 use crate::traits::ObligationCause;
 use crate::ty::InferTy::*;
+use crate::ty::consts::ConstExt;
 use crate::ty::{
-    self, AdtDef, Const, Discr, GenericArg, GenericArgs, List, ParamEnv, Region, Ty, TyCtxt,
-    TypeSuperVisitable, TypeVisitable, TypeVisitor, UintTy, ValTree,
+    self, AdtDef, Const, Discr, GenericArg, GenericArgs, GenericArgsRef, List, ParamEnv, Region,
+    Ty, TyCtxt, TypeSuperVisitable, TypeVisitable, TypeVisitor, UintTy, ValTree,
 };
 
 // Re-export and re-parameterize some `I = TyCtxt<'tcx>` types here
@@ -178,9 +178,9 @@ impl<'tcx> ty::CoroutineArgs<TyCtxt<'tcx>> {
 
 #[derive(Debug, Copy, Clone, StableHash, TypeFoldable, TypeVisitable)]
 pub enum UpvarArgs<'tcx> {
-    Closure(GenericArgs<'tcx>),
-    Coroutine(GenericArgs<'tcx>),
-    CoroutineClosure(GenericArgs<'tcx>),
+    Closure(GenericArgsRef<'tcx>),
+    Coroutine(GenericArgsRef<'tcx>),
+    CoroutineClosure(GenericArgsRef<'tcx>),
 }
 
 impl<'tcx> UpvarArgs<'tcx> {
@@ -225,12 +225,12 @@ impl<'tcx> UpvarArgs<'tcx> {
 pub struct InlineConstArgs<'tcx> {
     /// Generic parameters from the enclosing item,
     /// concatenated with the inferred type of the constant.
-    pub args: GenericArgs<'tcx>,
+    pub args: GenericArgsRef<'tcx>,
 }
 
 /// Struct returned by `split()`.
-pub struct InlineConstArgsParts<'tcx, 'a, T> {
-    pub parent_args: &'a [GenericArg<'tcx>],
+pub struct InlineConstArgsParts<'tcx, T> {
+    pub parent_args: &'tcx [GenericArg<'tcx>],
     pub ty: T,
 }
 
@@ -238,7 +238,7 @@ impl<'tcx> InlineConstArgs<'tcx> {
     /// Construct `InlineConstArgs` from `InlineConstArgsParts`.
     pub fn new(
         tcx: TyCtxt<'tcx>,
-        parts: InlineConstArgsParts<'tcx, '_, Ty<'tcx>>,
+        parts: InlineConstArgsParts<'tcx, Ty<'tcx>>,
     ) -> InlineConstArgs<'tcx> {
         InlineConstArgs {
             args: tcx.mk_args_from_iter(
@@ -249,15 +249,15 @@ impl<'tcx> InlineConstArgs<'tcx> {
 
     /// Divides the inline const args into their respective components.
     /// The ordering assumed here must match that used by `InlineConstArgs::new` above.
-    fn split(&self) -> InlineConstArgsParts<'tcx, '_, GenericArg<'tcx>> {
-        match self.args.as_slice() {
-            [parent_args @ .., ty] => InlineConstArgsParts { parent_args, ty: *ty },
+    fn split(self) -> InlineConstArgsParts<'tcx, GenericArg<'tcx>> {
+        match self.args[..] {
+            [ref parent_args @ .., ty] => InlineConstArgsParts { parent_args, ty },
             _ => bug!("inline const args missing synthetics"),
         }
     }
 
     /// Returns the generic parameters of the inline const's parent.
-    pub fn parent_args(&self) -> &[GenericArg<'tcx>] {
+    pub fn parent_args(self) -> &'tcx [GenericArg<'tcx>] {
         self.split().parent_args
     }
 
@@ -328,7 +328,7 @@ impl ParamConst {
 
     #[instrument(level = "debug")]
     pub fn find_const_ty_from_env<'tcx>(self, env: ParamEnv<'tcx>) -> Ty<'tcx> {
-        let mut candidates = env.caller_bounds().non_trait_clauses().iter().filter_map(|clause| {
+        let mut candidates = env.caller_bounds().filter_map(|clause| {
             // `ConstArgHasType` are never desugared to be higher ranked.
             match clause.kind().skip_binder() {
                 ty::ClauseKind::ConstArgHasType(param_ct, ty) => {
@@ -362,19 +362,26 @@ impl ParamConst {
 
 /// Constructors for `Ty`
 impl<'tcx> Ty<'tcx> {
+    /// Avoid using this in favour of more specific `new_*` methods, where possible.
+    /// The more specific methods will often optimize their creation.
+    #[inline]
+    fn new(tcx: TyCtxt<'tcx>, st: TyKind<'tcx>) -> Ty<'tcx> {
+        tcx.mk_ty_from_kind(st)
+    }
+
     #[inline]
     pub fn new_infer(tcx: TyCtxt<'tcx>, infer: ty::InferTy) -> Ty<'tcx> {
-        tcx.interners.intern_infer(infer)
+        Ty::new(tcx, TyKind::Infer(infer))
     }
 
     #[inline]
     pub fn new_var(tcx: TyCtxt<'tcx>, v: ty::TyVid) -> Ty<'tcx> {
         // Use a pre-interned one when possible.
         tcx.types
-            .infer_ty_vars
+            .ty_vars
             .get(v.as_usize())
             .copied()
-            .unwrap_or_else(|| tcx.interners.intern_infer(TyVar(v)))
+            .unwrap_or_else(|| Ty::new(tcx, Infer(TyVar(v))))
     }
 
     #[inline]
@@ -391,7 +398,7 @@ impl<'tcx> Ty<'tcx> {
     pub fn new_fresh(tcx: TyCtxt<'tcx>, n: u32) -> Ty<'tcx> {
         // Use a pre-interned one when possible.
         tcx.types
-            .infer_fresh_tys
+            .fresh_tys
             .get(n as usize)
             .copied()
             .unwrap_or_else(|| Ty::new_infer(tcx, ty::FreshTy(n)))
@@ -401,7 +408,7 @@ impl<'tcx> Ty<'tcx> {
     pub fn new_fresh_int(tcx: TyCtxt<'tcx>, n: u32) -> Ty<'tcx> {
         // Use a pre-interned one when possible.
         tcx.types
-            .infer_fresh_int_tys
+            .fresh_int_tys
             .get(n as usize)
             .copied()
             .unwrap_or_else(|| Ty::new_infer(tcx, ty::FreshIntTy(n)))
@@ -411,7 +418,7 @@ impl<'tcx> Ty<'tcx> {
     pub fn new_fresh_float(tcx: TyCtxt<'tcx>, n: u32) -> Ty<'tcx> {
         // Use a pre-interned one when possible.
         tcx.types
-            .infer_fresh_float_tys
+            .fresh_float_tys
             .get(n as usize)
             .copied()
             .unwrap_or_else(|| Ty::new_infer(tcx, ty::FreshFloatTy(n)))
@@ -419,7 +426,7 @@ impl<'tcx> Ty<'tcx> {
 
     #[inline]
     pub fn new_param(tcx: TyCtxt<'tcx>, index: u32, name: Symbol) -> Ty<'tcx> {
-        tcx.interners.intern_param(ParamTy { index, name })
+        Ty::new(tcx, Param(ParamTy { index, name }))
     }
 
     #[inline]
@@ -430,39 +437,34 @@ impl<'tcx> Ty<'tcx> {
     ) -> Ty<'tcx> {
         // Use a pre-interned one when possible.
         if let ty::BoundTy { var, kind: ty::BoundTyKind::Anon } = bound_ty
-            && let Some(inner) = tcx.types.bound_bound_anons.get(index.as_usize())
+            && let Some(inner) = tcx.types.anon_bound_tys.get(index.as_usize())
             && let Some(ty) = inner.get(var.as_usize()).copied()
         {
             ty
         } else {
-            tcx.interners.intern_bound(ty::BoundVarIndexKind::Bound(index), bound_ty)
+            Ty::new(tcx, Bound(ty::BoundVarIndexKind::Bound(index), bound_ty))
         }
     }
 
     #[inline]
     pub fn new_canonical_bound(tcx: TyCtxt<'tcx>, var: BoundVar) -> Ty<'tcx> {
         // Use a pre-interned one when possible.
-        if let Some(ty) = tcx.types.bound_canonical_anons.get(var.as_usize()).copied() {
+        if let Some(ty) = tcx.types.anon_canonical_bound_tys.get(var.as_usize()).copied() {
             ty
         } else {
-            tcx.interners.intern_bound(
-                ty::BoundVarIndexKind::Canonical,
-                ty::BoundTy { var, kind: ty::BoundTyKind::Anon },
+            Ty::new(
+                tcx,
+                Bound(
+                    ty::BoundVarIndexKind::Canonical,
+                    ty::BoundTy { var, kind: ty::BoundTyKind::Anon },
+                ),
             )
         }
     }
 
     #[inline]
     pub fn new_placeholder(tcx: TyCtxt<'tcx>, placeholder: ty::PlaceholderType<'tcx>) -> Ty<'tcx> {
-        if placeholder.universe.is_root()
-            && placeholder.bound.kind == ty::BoundTyKind::Anon
-            && let Some(ty) =
-                tcx.types.placeholder_root_anons.get(placeholder.bound.var.as_usize()).copied()
-        {
-            ty
-        } else {
-            tcx.interners.intern_placeholder(placeholder)
-        }
+        Ty::new(tcx, Placeholder(placeholder))
     }
 
     #[inline]
@@ -471,12 +473,12 @@ impl<'tcx> Ty<'tcx> {
         is_rigid: ty::IsRigid,
         alias_ty: ty::AliasTy<'tcx>,
     ) -> Ty<'tcx> {
-        tcx.interners.intern_alias(is_rigid, alias_ty)
+        Ty::new(tcx, Alias(is_rigid, alias_ty))
     }
 
     #[inline]
     pub fn new_pat(tcx: TyCtxt<'tcx>, base: Ty<'tcx>, pat: ty::Pattern<'tcx>) -> Ty<'tcx> {
-        tcx.interners.intern_pat(base, pat)
+        Ty::new(tcx, Pat(base, pat))
     }
 
     #[inline]
@@ -514,14 +516,14 @@ impl<'tcx> Ty<'tcx> {
         tcx: TyCtxt<'tcx>,
         is_rigid: ty::IsRigid,
         def_id: DefId,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
     ) -> Ty<'tcx> {
         Ty::new_alias(tcx, is_rigid, AliasTy::new_from_args(tcx, ty::Opaque { def_id }, args))
     }
 
     /// Constructs a `TyKind::Error` type with current `ErrorGuaranteed`
     pub fn new_error(tcx: TyCtxt<'tcx>, guar: ErrorGuaranteed) -> Ty<'tcx> {
-        tcx.interners.intern_error(guar)
+        Ty::new(tcx, Error(guar))
     }
 
     /// Constructs a `TyKind::Error` type and registers a `span_delayed_bug` to ensure it gets used.
@@ -539,7 +541,7 @@ impl<'tcx> Ty<'tcx> {
         msg: impl Into<Cow<'static, str>>,
     ) -> Ty<'tcx> {
         let reported = tcx.dcx().span_delayed_bug(span, msg);
-        tcx.interners.intern_error(reported)
+        Ty::new(tcx, Error(reported))
     }
 
     #[inline]
@@ -586,7 +588,7 @@ impl<'tcx> Ty<'tcx> {
         ty: Ty<'tcx>,
         mutbl: ty::Mutability,
     ) -> Ty<'tcx> {
-        tcx.interners.intern_ref(r, ty, mutbl)
+        Ty::new(tcx, Ref(r, ty, mutbl))
     }
 
     #[inline]
@@ -611,7 +613,7 @@ impl<'tcx> Ty<'tcx> {
 
     #[inline]
     pub fn new_ptr(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, mutbl: ty::Mutability) -> Ty<'tcx> {
-        tcx.interners.intern_raw_ptr(ty, mutbl)
+        Ty::new(tcx, ty::RawPtr(ty, mutbl))
     }
 
     #[inline]
@@ -625,20 +627,54 @@ impl<'tcx> Ty<'tcx> {
     }
 
     #[inline]
-    pub fn new_adt(tcx: TyCtxt<'tcx>, def: AdtDef<'tcx>, args: GenericArgs<'tcx>) -> Ty<'tcx> {
+    pub fn new_adt(tcx: TyCtxt<'tcx>, def: AdtDef<'tcx>, args: GenericArgsRef<'tcx>) -> Ty<'tcx> {
         tcx.debug_assert_args_compatible(def.did(), args);
-        tcx.debug_assert_adt_def_kind_compatible(def);
-        tcx.interners.intern_adt(def, args)
+        if cfg!(debug_assertions) {
+            match tcx.def_kind(def.did()) {
+                DefKind::Struct | DefKind::Union | DefKind::Enum => {}
+                DefKind::Mod
+                | DefKind::Variant
+                | DefKind::Trait
+                | DefKind::TyAlias
+                | DefKind::ForeignTy
+                | DefKind::TraitAlias
+                | DefKind::AssocTy
+                | DefKind::TyParam
+                | DefKind::Fn
+                | DefKind::Const
+                | DefKind::ConstParam
+                | DefKind::Static { .. }
+                | DefKind::Ctor(..)
+                | DefKind::AssocFn
+                | DefKind::AssocConst
+                | DefKind::Macro(..)
+                | DefKind::ExternCrate
+                | DefKind::Use
+                | DefKind::ForeignMod
+                | DefKind::AnonConst
+                | DefKind::OpaqueTy
+                | DefKind::Field
+                | DefKind::LifetimeParam
+                | DefKind::GlobalAsm
+                | DefKind::Impl { .. }
+                | DefKind::Closure
+                | DefKind::SyntheticCoroutineBody
+                | DefKind::TestBinderConstraints => {
+                    bug!("not an adt: {def:?} ({:?})", tcx.def_kind(def.did()))
+                }
+            }
+        }
+        Ty::new(tcx, Adt(def, args))
     }
 
     #[inline]
     pub fn new_foreign(tcx: TyCtxt<'tcx>, def_id: DefId) -> Ty<'tcx> {
-        tcx.interners.intern_foreign(def_id)
+        Ty::new(tcx, Foreign(def_id))
     }
 
     #[inline]
     pub fn new_array(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, n: u64) -> Ty<'tcx> {
-        tcx.interners.intern_array(ty, ty::Const::from_target_usize(tcx, n))
+        Ty::new(tcx, Array(ty, ty::Const::from_target_usize(tcx, n)))
     }
 
     #[inline]
@@ -647,21 +683,17 @@ impl<'tcx> Ty<'tcx> {
         ty: Ty<'tcx>,
         ct: ty::Const<'tcx>,
     ) -> Ty<'tcx> {
-        tcx.interners.intern_array(ty, ct)
+        Ty::new(tcx, Array(ty, ct))
     }
 
     #[inline]
     pub fn new_slice(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
-        tcx.interners.intern_slice(ty)
+        Ty::new(tcx, Slice(ty))
     }
 
     #[inline]
     pub fn new_tup(tcx: TyCtxt<'tcx>, ts: &[Ty<'tcx>]) -> Ty<'tcx> {
-        if ts.is_empty() {
-            tcx.types.unit
-        } else {
-            tcx.interners.intern_tuple(tcx.mk_type_list(ts))
-        }
+        if ts.is_empty() { tcx.types.unit } else { Ty::new(tcx, Tuple(tcx.mk_type_list(ts))) }
     }
 
     pub fn new_tup_from_iter<I, T>(tcx: TyCtxt<'tcx>, iter: I) -> T::Output
@@ -684,18 +716,18 @@ impl<'tcx> Ty<'tcx> {
             DefKind::AssocFn | DefKind::Fn | DefKind::Ctor(_, CtorKind::Fn)
         );
         let args = args.map_bound(|args| tcx.check_and_mk_args(def_id, args));
-        tcx.interners.intern_fn_def(def_id, args)
+        Ty::new(tcx, FnDef(def_id, args))
     }
 
     #[inline]
     pub fn new_fn_ptr(tcx: TyCtxt<'tcx>, fty: PolyFnSig<'tcx>) -> Ty<'tcx> {
         let (sig_tys, hdr) = fty.split();
-        tcx.interners.intern_fn_ptr(sig_tys, hdr)
+        Ty::new(tcx, FnPtr(sig_tys, hdr))
     }
 
     #[inline]
     pub fn new_unsafe_binder(tcx: TyCtxt<'tcx>, b: Binder<'tcx, Ty<'tcx>>) -> Ty<'tcx> {
-        tcx.interners.intern_unsafe_binder(b.into())
+        Ty::new(tcx, UnsafeBinder(b.into()))
     }
 
     #[inline]
@@ -731,7 +763,7 @@ impl<'tcx> Ty<'tcx> {
                 but it has {projection_count}"
             );
         }
-        tcx.interners.intern_dynamic(obj, reg)
+        Ty::new(tcx, Dynamic(obj, reg))
     }
 
     #[inline]
@@ -739,7 +771,7 @@ impl<'tcx> Ty<'tcx> {
         tcx: TyCtxt<'tcx>,
         is_rigid: ty::IsRigid,
         item_def_id: DefId,
-        args: ty::GenericArgs<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
     ) -> Ty<'tcx> {
         Ty::new_alias(
             tcx,
@@ -766,48 +798,48 @@ impl<'tcx> Ty<'tcx> {
     pub fn new_closure(
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        closure_args: GenericArgs<'tcx>,
+        closure_args: GenericArgsRef<'tcx>,
     ) -> Ty<'tcx> {
         tcx.debug_assert_args_compatible(def_id, closure_args);
-        tcx.interners.intern_closure(def_id, closure_args)
+        Ty::new(tcx, Closure(def_id, closure_args))
     }
 
     #[inline]
     pub fn new_coroutine_closure(
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        closure_args: GenericArgs<'tcx>,
+        closure_args: GenericArgsRef<'tcx>,
     ) -> Ty<'tcx> {
         tcx.debug_assert_args_compatible(def_id, closure_args);
-        tcx.interners.intern_coroutine_closure(def_id, closure_args)
+        Ty::new(tcx, CoroutineClosure(def_id, closure_args))
     }
 
     #[inline]
     pub fn new_coroutine(
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        coroutine_args: GenericArgs<'tcx>,
+        coroutine_args: GenericArgsRef<'tcx>,
     ) -> Ty<'tcx> {
         tcx.debug_assert_args_compatible(def_id, coroutine_args);
-        tcx.interners.intern_coroutine(def_id, coroutine_args)
+        Ty::new(tcx, Coroutine(def_id, coroutine_args))
     }
 
     #[inline]
     pub fn new_coroutine_witness(
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
     ) -> Ty<'tcx> {
         if cfg!(debug_assertions) {
             tcx.debug_assert_args_compatible(tcx.typeck_root_def_id(def_id), args);
         }
-        tcx.interners.intern_coroutine_witness(def_id, args)
+        Ty::new(tcx, CoroutineWitness(def_id, args))
     }
 
     pub fn new_coroutine_witness_for_coroutine(
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        coroutine_args: GenericArgs<'tcx>,
+        coroutine_args: GenericArgsRef<'tcx>,
     ) -> Ty<'tcx> {
         tcx.debug_assert_args_compatible(def_id, coroutine_args);
         // HACK: Coroutine witness types are lifetime erased, so they
@@ -827,35 +859,6 @@ impl<'tcx> Ty<'tcx> {
                 }
             });
         Ty::new_coroutine_witness(tcx, def_id, args)
-    }
-
-    pub fn new_view(
-        tcx: TyCtxt<'tcx>,
-        def: AdtDef<'tcx>,
-        args: GenericArgs<'tcx>,
-        fields: &[FieldIdx],
-    ) -> Ty<'tcx> {
-        let base = Ty::new_adt(tcx, def, args);
-
-        let fields = fields
-            .iter()
-            .map(|field| Ty::new_field_representing_type(tcx, base, FIRST_VARIANT, *field));
-        let fields = Ty::new_tup_from_iter(tcx, fields);
-
-        Ty::new_encoded_view(tcx, def, args, fields)
-    }
-
-    fn new_encoded_view(
-        tcx: TyCtxt<'tcx>,
-        def: AdtDef<'tcx>,
-        args: GenericArgs<'tcx>,
-        fields: Ty<'tcx>,
-    ) -> Ty<'tcx> {
-        tcx.debug_assert_args_compatible(def.did(), args);
-        tcx.debug_assert_adt_def_kind_compatible(def);
-        tcx.debug_assert_encoded_viewed_fields_compatible(def, args, fields);
-
-        tcx.interners.intern_view(def, args, fields)
     }
 
     // misc
@@ -979,18 +982,9 @@ impl<'tcx> rustc_type_ir::inherent::Ty<TyCtxt<'tcx>> for Ty<'tcx> {
     fn new_adt(
         interner: TyCtxt<'tcx>,
         adt_def: ty::AdtDef<'tcx>,
-        args: ty::GenericArgs<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
     ) -> Self {
         Ty::new_adt(interner, adt_def, args)
-    }
-
-    fn new_view(
-        interner: TyCtxt<'tcx>,
-        adt_def: ty::AdtDef<'tcx>,
-        args: ty::GenericArgs<'tcx>,
-        fields: Ty<'tcx>,
-    ) -> Self {
-        Ty::new_encoded_view(interner, adt_def, args, fields)
     }
 
     fn new_foreign(interner: TyCtxt<'tcx>, def_id: DefId) -> Self {
@@ -1005,26 +999,30 @@ impl<'tcx> rustc_type_ir::inherent::Ty<TyCtxt<'tcx>> for Ty<'tcx> {
         Ty::new_dynamic(interner, preds, region)
     }
 
-    fn new_coroutine(interner: TyCtxt<'tcx>, def_id: DefId, args: ty::GenericArgs<'tcx>) -> Self {
+    fn new_coroutine(
+        interner: TyCtxt<'tcx>,
+        def_id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Self {
         Ty::new_coroutine(interner, def_id, args)
     }
 
     fn new_coroutine_closure(
         interner: TyCtxt<'tcx>,
         def_id: DefId,
-        args: ty::GenericArgs<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
     ) -> Self {
         Ty::new_coroutine_closure(interner, def_id, args)
     }
 
-    fn new_closure(interner: TyCtxt<'tcx>, def_id: DefId, args: ty::GenericArgs<'tcx>) -> Self {
+    fn new_closure(interner: TyCtxt<'tcx>, def_id: DefId, args: ty::GenericArgsRef<'tcx>) -> Self {
         Ty::new_closure(interner, def_id, args)
     }
 
     fn new_coroutine_witness(
         interner: TyCtxt<'tcx>,
         def_id: DefId,
-        args: ty::GenericArgs<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
     ) -> Self {
         Ty::new_coroutine_witness(interner, def_id, args)
     }
@@ -1032,7 +1030,7 @@ impl<'tcx> rustc_type_ir::inherent::Ty<TyCtxt<'tcx>> for Ty<'tcx> {
     fn new_coroutine_witness_for_coroutine(
         interner: TyCtxt<'tcx>,
         def_id: DefId,
-        coroutine_args: ty::GenericArgs<'tcx>,
+        coroutine_args: ty::GenericArgsRef<'tcx>,
     ) -> Self {
         Ty::new_coroutine_witness_for_coroutine(interner, def_id, coroutine_args)
     }
@@ -1092,7 +1090,7 @@ impl<'tcx> rustc_type_ir::inherent::Ty<TyCtxt<'tcx>> for Ty<'tcx> {
     fn new_fn_def(
         interner: TyCtxt<'tcx>,
         def_id: DefId,
-        args: ty::Binder<'tcx, ty::GenericArgs<'tcx>>,
+        args: ty::Binder<'tcx, ty::GenericArgsRef<'tcx>>,
     ) -> Self {
         Ty::new_fn_def(interner, def_id, args)
     }
@@ -1128,15 +1126,12 @@ impl<'tcx> rustc_type_ir::inherent::Ty<TyCtxt<'tcx>> for Ty<'tcx> {
 
 /// Type utilities
 impl<'tcx> Ty<'tcx> {
+    // It would be nicer if this returned the value instead of a reference,
+    // like how `Predicate::kind` and `Region::kind` do. (It would result in
+    // many fewer subsequent dereferences.) But that gives a small but
+    // noticeable performance hit. See #126069 for details.
     #[inline(always)]
-    pub fn kind(self) -> TyKind<'tcx> {
-        **self.0.0
-    }
-
-    // Like `kind`, but returns a reference. `kind` is preferable everywhere except a few very hot
-    // functions where `kind_ref` gives slightly better performance.
-    #[inline(always)]
-    pub fn kind_ref(self) -> &'tcx TyKind<'tcx> {
+    pub fn kind(self) -> &'tcx TyKind<'tcx> {
         self.0.0
     }
 
@@ -1197,7 +1192,7 @@ impl<'tcx> Ty<'tcx> {
     #[inline]
     pub fn ty_vid(self) -> Option<ty::TyVid> {
         match self.kind() {
-            Infer(TyVar(vid)) => Some(vid),
+            &Infer(TyVar(vid)) => Some(vid),
             _ => None,
         }
     }
@@ -1205,7 +1200,7 @@ impl<'tcx> Ty<'tcx> {
     #[inline]
     pub fn float_vid(self) -> Option<ty::FloatVid> {
         match self.kind() {
-            Infer(FloatVar(vid)) => Some(vid),
+            &Infer(FloatVar(vid)) => Some(vid),
             _ => None,
         }
     }
@@ -1227,13 +1222,13 @@ impl<'tcx> Ty<'tcx> {
 
     #[inline]
     pub fn is_bool(self) -> bool {
-        self.kind() == Bool
+        *self.kind() == Bool
     }
 
     /// Returns `true` if this type is a `str`.
     #[inline]
     pub fn is_str(self) -> bool {
-        self.kind() == Str
+        *self.kind() == Str
     }
 
     /// Returns true if this type is `&str`. The reference's lifetime is ignored.
@@ -1287,7 +1282,7 @@ impl<'tcx> Ty<'tcx> {
 
     pub fn sequence_element_type(self, tcx: TyCtxt<'tcx>) -> Ty<'tcx> {
         match self.kind() {
-            Array(ty, _) | Slice(ty) => ty,
+            Array(ty, _) | Slice(ty) => *ty,
             Str => tcx.types.u8,
             _ => bug!("`sequence_element_type` called on non-sequence value: {}", self),
         }
@@ -1301,7 +1296,7 @@ impl<'tcx> Ty<'tcx> {
             return None;
         };
         let (num_vectors, vec_def) = match def.repr().scalable? {
-            ScalableElt::ElementCount(_) => (NumScalableVectors::for_non_tuple(), def),
+            ScalableElt::ElementCount(_) => (NumScalableVectors::for_non_tuple(), *def),
             ScalableElt::Container => (
                 NumScalableVectors::from_field_count(def.non_enum_variant().fields.len())?,
                 def.non_enum_variant().fields[FieldIdx::ZERO]
@@ -1338,7 +1333,7 @@ impl<'tcx> Ty<'tcx> {
             f0_len
                 .try_to_target_usize(tcx)
                 .expect("expected SIMD field to have definite array size"),
-            f0_elem_ty,
+            *f0_elem_ty,
         )
     }
 
@@ -1351,7 +1346,7 @@ impl<'tcx> Ty<'tcx> {
     #[inline]
     pub fn ref_mutability(self) -> Option<hir::Mutability> {
         match self.kind() {
-            Ref(_, _, mutability) => Some(mutability),
+            Ref(_, _, mutability) => Some(*mutability),
             _ => None,
         }
     }
@@ -1424,11 +1419,11 @@ impl<'tcx> Ty<'tcx> {
         match self.kind() {
             Adt(def, args)
                 if def.is_pin()
-                    && let ty::Ref(region, ty, mutbl) = args.type_at(0).kind() =>
+                    && let &ty::Ref(region, ty, mutbl) = args.type_at(0).kind() =>
             {
                 Some((ty, ty::Pinnedness::Pinned, mutbl, region))
             }
-            Ref(region, ty, mutbl) => Some((ty, ty::Pinnedness::Not, mutbl, region)),
+            &Ref(region, ty, mutbl) => Some((ty, ty::Pinnedness::Not, mutbl, region)),
             _ => None,
         }
     }
@@ -1589,7 +1584,7 @@ impl<'tcx> Ty<'tcx> {
             let ty::Coroutine(def_id, args) = ty.kind() else { return cor_ty };
             cor_ty = ty;
             f(ty);
-            if !tcx.is_async_drop_in_place_coroutine(def_id) {
+            if !tcx.is_async_drop_in_place_coroutine(*def_id) {
                 return cor_ty;
             }
             ty = args.first().unwrap().expect_ty();
@@ -1601,7 +1596,7 @@ impl<'tcx> Ty<'tcx> {
     /// The parameter `explicit` indicates if this is an *explicit* dereference.
     /// Some types -- notably raw ptrs -- can only be dereferenced explicitly.
     pub fn builtin_deref(self, explicit: bool) -> Option<Ty<'tcx>> {
-        match self.kind() {
+        match *self.kind() {
             _ if let Some(boxed) = self.boxed_ty() => Some(boxed),
             Ref(_, ty, _) => Some(ty),
             RawPtr(ty, _) if explicit => Some(ty),
@@ -1612,7 +1607,7 @@ impl<'tcx> Ty<'tcx> {
     /// Returns the type of `ty[i]`.
     pub fn builtin_index(self) -> Option<Ty<'tcx>> {
         match self.kind() {
-            Array(ty, _) | Slice(ty) => Some(ty),
+            Array(ty, _) | Slice(ty) => Some(*ty),
             _ => None,
         }
     }
@@ -1620,20 +1615,6 @@ impl<'tcx> Ty<'tcx> {
     #[tracing::instrument(level = "trace", skip(tcx))]
     pub fn fn_sig(self, tcx: TyCtxt<'tcx>) -> PolyFnSig<'tcx> {
         self.kind().fn_sig(tcx)
-    }
-
-    /// `ty.fn_sig_abi(tcx)` is much faster than `ty.fn_sig(tcx).abi()` because the latter requires
-    /// instantiating the signature.
-    #[tracing::instrument(level = "trace", skip(tcx))]
-    pub fn fn_sig_abi(self, tcx: TyCtxt<'tcx>) -> ExternAbi {
-        self.kind().fn_sig_abi(tcx)
-    }
-
-    /// `ty.fn_sig_safety(tcx)` is much faster than `ty.fn_sig(tcx).safety()` because the latter
-    /// requires instantiating the signature.
-    #[tracing::instrument(level = "trace", skip(tcx))]
-    pub fn fn_sig_safety(self, tcx: TyCtxt<'tcx>) -> hir::Safety {
-        self.kind().fn_sig_safety(tcx)
     }
 
     #[tracing::instrument(level = "trace", skip(tcx))]
@@ -1659,61 +1640,9 @@ impl<'tcx> Ty<'tcx> {
     #[inline]
     pub fn ty_adt_def(self) -> Option<AdtDef<'tcx>> {
         match self.kind() {
-            Adt(adt, _) => Some(adt),
+            Adt(adt, _) => Some(*adt),
             _ => None,
         }
-    }
-
-    /// Returns true if `self` is the provided `lang_item`.
-    #[inline]
-    pub fn is_lang_item(self, tcx: TyCtxt<'_>, lang_item: LangItem) -> bool {
-        let def_id = match self.kind() {
-            ty::Adt(adt_def, _) => adt_def.did(),
-
-            ty::FnDef(def_id, _) | ty::Foreign(def_id) => def_id,
-
-            ty::Alias(_, alias) => match alias.kind {
-                ty::AliasTyKind::Projection { def_id }
-                | ty::AliasTyKind::Inherent { def_id }
-                | ty::AliasTyKind::Opaque { def_id }
-                | ty::AliasTyKind::Free { def_id } => def_id,
-            },
-
-            // Do not have a def id of their own
-            ty::Bool
-            | ty::Char
-            | ty::Int(_)
-            | ty::Uint(_)
-            | ty::Str
-            | ty::Pat(..)
-            | ty::Array(..)
-            | ty::Slice(..)
-            | ty::RawPtr(..)
-            | ty::Ref(..)
-            | ty::Tuple(_)
-            | ty::FnPtr(..)
-            | ty::UnsafeBinder(_)
-            | ty::Placeholder(..)
-            | ty::Param(_)
-            | ty::Infer(_)
-            | ty::Bound(..)
-            | ty::Error(_)
-            | ty::Never
-            | ty::Float(_)
-            | ty::View(..) => return false,
-
-            // could technically use the principal trait def id,
-            // but that feels more confusing than helpful
-            ty::Dynamic(..) => return false,
-
-            // have a def id, but can't be marked as a lang item
-            ty::Closure(_def_id, _)
-            | ty::CoroutineClosure(_def_id, _)
-            | ty::Coroutine(_def_id, _)
-            | ty::CoroutineWitness(_def_id, _) => return false,
-        };
-
-        tcx.is_lang_item(def_id, lang_item)
     }
 
     /// Returns a list of tuple type arguments.
@@ -1743,7 +1672,9 @@ impl<'tcx> Ty<'tcx> {
     pub fn variant_range(self, tcx: TyCtxt<'tcx>) -> Option<Range<VariantIdx>> {
         match self.kind() {
             TyKind::Adt(adt, _) => Some(adt.variant_range()),
-            TyKind::Coroutine(def_id, args) => Some(args.as_coroutine().variant_range(def_id, tcx)),
+            TyKind::Coroutine(def_id, args) => {
+                Some(args.as_coroutine().variant_range(*def_id, tcx))
+            }
             TyKind::UnsafeBinder(bound_ty) => {
                 tcx.instantiate_bound_regions_with_erased((*bound_ty).into()).variant_range(tcx)
             }
@@ -1766,7 +1697,7 @@ impl<'tcx> Ty<'tcx> {
                 Some(adt.discriminant_for_variant(tcx, variant_index))
             }
             TyKind::Coroutine(def_id, args) => {
-                Some(args.as_coroutine().discriminant_for_variant(def_id, tcx, variant_index))
+                Some(args.as_coroutine().discriminant_for_variant(*def_id, tcx, variant_index))
             }
             TyKind::UnsafeBinder(bound_ty) => tcx
                 .instantiate_bound_regions_with_erased((*bound_ty).into())
@@ -1826,9 +1757,6 @@ impl<'tcx> Ty<'tcx> {
             | ty::Infer(FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_)) => {
                 bug!("`discriminant_ty` applied to unexpected type: {:?}", self)
             }
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1861,8 +1789,6 @@ impl<'tcx> Ty<'tcx> {
             | ty::Error(_) => Ok(tcx.types.unit),
             // Extern types have metadata = ().
             ty::Foreign(..) => Ok(tcx.types.unit),
-            // FIXME(scrabsha): i expect views to behave like foreign types here?
-            ty::View(..) => Ok(tcx.types.unit),
             // If returned by `struct_tail_raw` this is a unit struct
             // without any fields, or not a struct, and therefore is Sized.
             ty::Adt(..) => Ok(tcx.types.unit),
@@ -2069,9 +1995,7 @@ impl<'tcx> Ty<'tcx> {
                 ty.instantiate(tcx, args).skip_norm_wip().has_trivial_sizedness(tcx, sizedness)
             }),
 
-            ty::Alias(..) | ty::Param(_) | ty::Placeholder(..) | ty::Bound(..) | ty::View(..) => {
-                false
-            }
+            ty::Alias(..) | ty::Param(_) | ty::Placeholder(..) | ty::Bound(..) => false,
 
             ty::Infer(ty::TyVar(_)) => false,
 
@@ -2137,14 +2061,11 @@ impl<'tcx> Ty<'tcx> {
             ty::Param(..) | ty::Placeholder(..) | ty::Bound(..) | ty::Infer(..) | ty::Error(..) => {
                 false
             }
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
     pub fn is_trivially_wf(self, tcx: TyCtxt<'tcx>) -> bool {
-        match self.kind() {
+        match *self.kind() {
             ty::Bool
             | ty::Char
             | ty::Int(_)
@@ -2185,7 +2106,6 @@ impl<'tcx> Ty<'tcx> {
             | ty::Coroutine(..)
             | ty::CoroutineWitness(..)
             | ty::Alias(..)
-            | ty::View(..)
             | ty::Error(_) => false,
         }
     }
@@ -2195,9 +2115,28 @@ impl<'tcx> Ty<'tcx> {
         match self.kind() {
             ty::Bool => Some(sym::bool),
             ty::Char => Some(sym::char),
-            ty::Int(i) => Some(i.name()),
-            ty::Uint(u) => Some(u.name()),
-            ty::Float(f) => Some(f.name()),
+            ty::Float(f) => match f {
+                ty::FloatTy::F16 => Some(sym::f16),
+                ty::FloatTy::F32 => Some(sym::f32),
+                ty::FloatTy::F64 => Some(sym::f64),
+                ty::FloatTy::F128 => Some(sym::f128),
+            },
+            ty::Int(f) => match f {
+                ty::IntTy::Isize => Some(sym::isize),
+                ty::IntTy::I8 => Some(sym::i8),
+                ty::IntTy::I16 => Some(sym::i16),
+                ty::IntTy::I32 => Some(sym::i32),
+                ty::IntTy::I64 => Some(sym::i64),
+                ty::IntTy::I128 => Some(sym::i128),
+            },
+            ty::Uint(f) => match f {
+                ty::UintTy::Usize => Some(sym::usize),
+                ty::UintTy::U8 => Some(sym::u8),
+                ty::UintTy::U16 => Some(sym::u16),
+                ty::UintTy::U32 => Some(sym::u32),
+                ty::UintTy::U64 => Some(sym::u64),
+                ty::UintTy::U128 => Some(sym::u128),
+            },
             ty::Str => Some(sym::str),
             _ => None,
         }
@@ -2212,7 +2151,7 @@ impl<'tcx> Ty<'tcx> {
 
     pub fn is_async_drop_in_place_coroutine(self, tcx: TyCtxt<'_>) -> bool {
         match self.kind() {
-            ty::Coroutine(def, ..) => tcx.is_async_drop_in_place_coroutine(def),
+            ty::Coroutine(def, ..) => tcx.is_async_drop_in_place_coroutine(*def),
             _ => false,
         }
     }

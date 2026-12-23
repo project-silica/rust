@@ -7,11 +7,7 @@
                       //[duplicate]~| ERROR cannot find derive macro `Unresolved` in this scope
 struct S;
 
-#[global_allocator]
-static A: usize = 0;
-//~^ ERROR E0277
-//[duplicate]~| ERROR E0277
-//[duplicate]~| ERROR E0277
-//[duplicate]~| ERROR E0277
-
+#[deny("literal")] //~ ERROR malformed lint attribute input
+                   //[duplicate]~| ERROR malformed lint attribute input
+                   //[duplicate]~| ERROR malformed lint attribute input
 fn main() {}

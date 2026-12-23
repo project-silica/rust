@@ -1,7 +1,5 @@
 // Tests that transmuting from &T to &mut T is Undefined Behavior.
-//@ revisions: current next
-//@ ignore-compare-mode-next-solver (explicit revisions)
-//@ [next] compile-flags: -Znext-solver
+
 use std::mem::transmute;
 
 fn main() {

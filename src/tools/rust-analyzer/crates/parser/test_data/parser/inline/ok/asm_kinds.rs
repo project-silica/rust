@@ -1,5 +1,5 @@
 fn foo() {
-    k#asm("");
-    k#global_asm("");
-    k#naked_asm("");
+    builtin#asm("");
+    builtin#global_asm("");
+    builtin#naked_asm("");
 }

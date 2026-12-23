@@ -106,14 +106,17 @@ extern crate minicore;
 #[rustc_intrinsic]
 pub unsafe fn unchecked_div<T>(x: T, y: T) -> T;
 
+#[rustc_intrinsic]
+pub fn abort() -> !;
+
 // NOTRAP-NOT: teq
 // TRAP: teq
 #[no_mangle]
 pub fn div_i32(a: i32, b: i32) -> i32 {
     match a {
-        0 => -1,
+        0 => abort(),
         -1 => match b {
-            -2147483648 => -1,
+            -2147483648 => abort(),
             _ => unsafe { unchecked_div(a, b) },
         },
         _ => unsafe { unchecked_div(a, b) },

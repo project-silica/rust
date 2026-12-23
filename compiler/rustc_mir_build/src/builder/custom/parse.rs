@@ -1,3 +1,4 @@
+use rustc_data_structures::thin_vec::ThinVec;
 use rustc_index::IndexSlice;
 use rustc_middle::mir::*;
 use rustc_middle::thir::*;
@@ -46,7 +47,7 @@ macro_rules! parse_by_kind {
                 ExprKind::Call { ty, fun: _, args: $args, .. } if {
                     match ty.kind() {
                         ty::FnDef(did, _) => {
-                            $self.tcx.is_diagnostic_item(rustc_span::sym::$name, did)
+                            $self.tcx.is_diagnostic_item(rustc_span::sym::$name, *did)
                         }
                         _ => false,
                     }
@@ -67,7 +68,6 @@ macro_rules! parse_by_kind {
     }};
 }
 pub(crate) use parse_by_kind;
-use rustc_data_structures::thin_vec::thin_vec;
 
 impl<'a, 'tcx> ParseCtxt<'a, 'tcx> {
     /// Expressions should only ever be matched on after preparsing them. This removes extra scopes
@@ -181,18 +181,10 @@ impl<'a, 'tcx> ParseCtxt<'a, 'tcx> {
             ExprKind::Block { block } => &self.thir[*block].stmts,
         );
         for (i, block_def) in block_defs.iter().enumerate() {
-            let bb = BasicBlock::from_usize(i);
-            let is_cleanup = self.block_decls[bb];
+            let is_cleanup = self.body.basic_blocks_mut()[BasicBlock::from_usize(i)].is_cleanup;
             let block = self.parse_block_def(self.statement_as_expr(*block_def)?, is_cleanup)?;
-            let inserted_bb = self.body.basic_blocks_mut().push(block);
-            // just a sanity check to make sure that we inserted the block
-            // to the correct position (basic block idx)
-            assert_eq!(inserted_bb, bb);
+            self.body.basic_blocks_mut()[BasicBlock::from_usize(i)] = block;
         }
-        // check that declarations, definitions and block_map counts match
-        assert_eq!(self.block_decls.len(), self.body.basic_blocks.len());
-        // +1 because block_map doesn't contain the entry block
-        assert_eq!(self.block_decls.len(), self.block_map.len() + 1);
 
         Ok(())
     }
@@ -208,11 +200,14 @@ impl<'a, 'tcx> ParseCtxt<'a, 'tcx> {
         match &self.thir[stmt].kind {
             StmtKind::Let { pattern, initializer: Some(initializer), .. } => {
                 let (var, ..) = self.parse_var(pattern)?;
-                let is_cleanup = parse_by_kind!(self, *initializer, _, "basic block declaration",
-                    @variant(mir_basic_block, Normal) => false,
-                    @variant(mir_basic_block, Cleanup) => true,
+                let data = BasicBlockData::new(
+                    None,
+                    parse_by_kind!(self, *initializer, _, "basic block declaration",
+                        @variant(mir_basic_block, Normal) => false,
+                        @variant(mir_basic_block, Cleanup) => true,
+                    ),
                 );
-                let block = self.block_decls.push(is_cleanup);
+                let block = self.body.basic_blocks_mut().push(data);
                 self.block_map.insert(var, block);
                 Ok(())
             }
@@ -309,24 +304,24 @@ impl<'a, 'tcx> ParseCtxt<'a, 'tcx> {
             ExprKind::Block { block } => &self.thir[*block],
         );
 
-        let mut statements = thin_vec![];
+        let mut data = BasicBlockData::new(None, is_cleanup);
         for stmt_id in &*block.stmts {
             let stmt = self.statement_as_expr(*stmt_id)?;
             let span = self.thir[stmt].span;
             let statement = self.parse_statement(stmt)?;
-            statements
+            data.statements
                 .push(Statement::new(SourceInfo { span, scope: self.source_scope }, statement));
         }
 
         let Some(trailing) = block.expr else { return Err(self.expr_error(expr_id, "terminator")) };
         let span = self.thir[trailing].span;
         let terminator = self.parse_terminator(trailing)?;
-
-        let terminator = Terminator {
+        data.terminator = Some(Terminator {
             source_info: SourceInfo { span, scope: self.source_scope },
             kind: terminator,
-        };
+            attributes: ThinVec::new(),
+        });
 
-        Ok(BasicBlockData::new_stmts(statements, terminator, is_cleanup))
+        Ok(data)
     }
 }

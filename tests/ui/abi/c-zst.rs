@@ -1,6 +1,5 @@
 //@ add-minicore
-//@ normalize-stderr: "(align|unadjusted_abi_align): Align\([1-8] bytes\)" -> "$1: $$SOME_ALIGN"
-//@ normalize-stderr: "(randomization_seed): \d+" -> "$1: $$SEED"
+//@ normalize-stderr: "(abi|pref|unadjusted_abi_align): Align\([1-8] bytes\)" -> "$1: $$SOME_ALIGN"
 /*!
 C doesn't have zero-sized types... except it does.
 
@@ -11,11 +10,8 @@ e.g. despite being "zero-sized", sometimes C compilers decide ZSTs consume regis
 That means these two function signatures may not be compatible:
 
 ```
-#[repr(C)]
-struct Czst;
-
-extern "C" fn(Czst, i32, i32);
-extern "C" fn(i32, Czst, i32);
+extern "C" fn((), i32, i32);
+extern "C" fn(i32, (), i32);
 ```
 */
 
@@ -67,15 +63,5 @@ extern "C" fn(i32, Czst, i32);
 extern crate minicore;
 use minicore::*;
 
-#[repr(C)]
-struct Czst;
-
 #[rustc_abi(debug)]
-extern "C" fn pass_zst(_: Czst) -> Czst {
-    //~^ ERROR: fn_abi
-    Czst
-}
-
-#[rustc_dump_layout(debug)]
-type Array = [u8; 0];
-//~^ ERROR: layout_of
+extern "C" fn pass_zst(_: ()) {} //~ ERROR: fn_abi

@@ -214,6 +214,7 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
                                     span,
                                 );
                                 let args = GenericArgs::new_from_iter(
+                                    self.ctx.interner,
                                     trait_ref
                                         .args
                                         .iter()
@@ -499,9 +500,7 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
                         assoc_name.clone(),
                     )
                 else {
-                    self.on_diagnostic(PathLoweringDiagnostic::UnresolvedAssociatedType {
-                        segment: self.current_segment_u32(),
-                    });
+                    // FIXME: Emit an error.
                     return self.ctx.types.types.error;
                 };
                 assoc_type
@@ -522,9 +521,7 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
                         assoc_name.clone(),
                     )
                 else {
-                    self.on_diagnostic(PathLoweringDiagnostic::UnresolvedAssociatedType {
-                        segment: self.current_segment_u32(),
-                    });
+                    // FIXME: Emit an error.
                     return self.ctx.types.types.error;
                 };
                 let (assoc_type, trait_args) = assoc_type
@@ -547,6 +544,7 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
         let substs = self.substs_from_path_segment(assoc_type.into(), infer_args, None, true, span);
 
         let substs = GenericArgs::new_from_iter(
+            interner,
             trait_args.iter().chain(substs.iter().skip(trait_args.len())),
         );
 
@@ -747,7 +745,7 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
                         };
                         self.ctx
                             .ctx
-                            .lower_const(konst, const_param_ty(self.ctx.ctx.db, const_id), false)
+                            .lower_const(konst, const_param_ty(self.ctx.ctx.db, const_id))
                             .into()
                     }
                     _ => unreachable!("unmatching param kinds were passed to `provided_kind()`"),
@@ -811,13 +809,12 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
             }
 
             fn parent_arg(&mut self, _param_idx: u32, param_id: GenericParamId) -> GenericArg<'db> {
-                let interner = self.ctx.interner();
                 match param_id {
                     GenericParamId::TypeParamId(_) => {
-                        Ty::new_error(interner, ErrorGuaranteed).into()
+                        Ty::new_error(self.ctx.ctx.interner, ErrorGuaranteed).into()
                     }
-                    GenericParamId::ConstParamId(_) => Region::error(interner).into(),
-                    GenericParamId::LifetimeParamId(_) => Const::error(interner).into(),
+                    GenericParamId::ConstParamId(_) => self.ctx.ctx.types.consts.error.into(),
+                    GenericParamId::LifetimeParamId(_) => self.ctx.ctx.types.regions.error.into(),
                 }
             }
 
@@ -931,6 +928,7 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
                         )
                     });
                 let args = GenericArgs::new_from_iter(
+                    interner,
                     super_trait_args.iter().chain(args.iter().skip(super_trait_args.len())),
                 );
                 let projection_term = AliasTerm::new_from_args(
@@ -1289,16 +1287,23 @@ pub(crate) fn substs_from_args_and_bindings<'db>(
                     params.next();
                     force_infer_lt = Some((arg_idx as u32, param_id));
                 }
-                (HirGenericArg::Type(type_ref), GenericParamDataRef::ConstParamData(_))
-                    if let Some(konst) = type_looks_like_const(store, *type_ref) =>
-                {
-                    let GenericParamId::ConstParamId(param_id) = param_id else {
-                        panic!("unmatching param kinds");
-                    };
-                    let const_ty = const_param_ty(db, param_id);
-                    substs.push(ctx.provided_type_like_const(*type_ref, const_ty, konst).into());
-                    args.next();
-                    params.next();
+                (HirGenericArg::Type(type_ref), GenericParamDataRef::ConstParamData(_)) => {
+                    if let Some(konst) = type_looks_like_const(store, *type_ref) {
+                        let GenericParamId::ConstParamId(param_id) = param_id else {
+                            panic!("unmatching param kinds");
+                        };
+                        let const_ty = const_param_ty(db, param_id);
+                        substs
+                            .push(ctx.provided_type_like_const(*type_ref, const_ty, konst).into());
+                        args.next();
+                        params.next();
+                    } else {
+                        // See the `_ => { ... }` branch.
+                        if !had_count_error {
+                            ctx.report_arg_mismatch(param_id, arg_idx as u32, has_self_arg);
+                        }
+                        while args.next().is_some() {}
+                    }
                 }
                 _ => {
                     // We expected one kind of parameter, but the user provided

@@ -61,12 +61,12 @@ impl<'tcx> crate::MirPass<'tcx> for CleanupPostBorrowck {
             }
 
             // If we change any terminator, we need to ensure that we invalidated the CFG cache.
-            let terminator = &mut basic_block.terminator;
+            let terminator = basic_block.terminator_mut();
             match terminator.kind {
                 TerminatorKind::FalseEdge { real_target, .. }
                 | TerminatorKind::FalseUnwind { real_target, .. } => {
                     invalidate_cfg = true;
-                    terminator.kind = TerminatorKind::goto(real_target);
+                    terminator.kind = TerminatorKind::Goto { target: real_target };
                 }
                 _ => {}
             }

@@ -17,14 +17,13 @@ use span::Span;
 use stdx::JodChild;
 
 use crate::{
-    ProcMacroKind, ProtocolFormat,
+    ProcMacro, ProcMacroKind, ProtocolFormat, ServerError,
     bidirectional_protocol::{
         self, SubCallback,
         msg::{BidirectionalMessage, SubResponse},
         reject_subrequests,
     },
-    client::{ProcMacro, ServerError},
-    legacy_protocol::{self, msg::SpanMode},
+    legacy_protocol::{self, SpanMode},
     version,
 };
 

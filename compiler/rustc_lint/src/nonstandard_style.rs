@@ -1,13 +1,13 @@
 use rustc_abi::ExternAbi;
 use rustc_ast as ast;
-use rustc_attr_ir::{Attribute, AttributeKind, ReprAttr, find_attr};
+use rustc_attr_ir::{AttributeKind, ReprAttr, find_attr};
 use rustc_attr_parsing::AttributeParser;
 use rustc_errors::{Applicability, Diag, DiagCtxtHandle, Diagnostic, Level};
 use rustc_hir as hir;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::DefId;
 use rustc_hir::intravisit::{FnKind, Visitor};
-use rustc_hir::{GenericParamKind, Node, PatExprKind, PatKind};
+use rustc_hir::{Attribute, GenericParamKind, PatExprKind, PatKind};
 use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::hir::nested_filter::All;
 use rustc_middle::ty::AssocContainer;
@@ -42,7 +42,7 @@ declare_lint! {
     /// non-letters (such as `X86_64`).
     pub NON_CAMEL_CASE_TYPES,
     Warn,
-    "types, variants, traits and type parameters should have camel case names",
+    "types, variants, traits and type parameters should have camel case names"
 }
 
 declare_lint_pass!(NonCamelCaseTypes => [NON_CAMEL_CASE_TYPES]);
@@ -203,9 +203,7 @@ impl EarlyLintPass for NonCamelCaseTypes {
     }
 
     fn check_generic_param(&mut self, cx: &EarlyContext<'_>, param: &ast::GenericParam) {
-        if let ast::GenericParamKind::Type { .. } = param.kind
-            && !cx.in_external_macro_item
-        {
+        if let ast::GenericParamKind::Type { .. } = param.kind {
             self.check_case(cx, "type parameter", &param.ident);
         }
     }
@@ -230,7 +228,7 @@ declare_lint! {
     /// single underscore, such as `my_value`.
     pub NON_SNAKE_CASE,
     Warn,
-    "variables, methods, functions, lifetime parameters and modules should have snake case names",
+    "variables, methods, functions, lifetime parameters and modules should have snake case names"
 }
 
 declare_lint_pass!(NonSnakeCase => [NON_SNAKE_CASE]);
@@ -430,35 +428,28 @@ impl<'tcx> LateLintPass<'tcx> for NonSnakeCase {
     }
 
     fn check_trait_item(&mut self, cx: &LateContext<'_>, item: &hir::TraitItem<'_>) {
-        if let hir::TraitItemKind::Fn(_, hir::TraitFn::Required(_)) = item.kind {
+        if let hir::TraitItemKind::Fn(_, hir::TraitFn::Required(param_idents)) = item.kind {
             self.check_snake_case(cx, "trait method", &item.ident);
+            for param_ident in param_idents {
+                if let Some(param_ident) = param_ident {
+                    self.check_snake_case(cx, "variable", param_ident);
+                }
+            }
         }
     }
 
     fn check_pat(&mut self, cx: &LateContext<'_>, p: &hir::Pat<'_>) {
-        let PatKind::Binding(_, hid, ident, _) = p.kind else { return };
-
-        // Ignore patterns in foreign items for
-        // FIXME(#33995) remove this check
-        if let Node::ForeignItem(_) = cx
-            .tcx
-            .hir_parent_iter(p.hir_id)
-            .find(|(_, n)| !matches!(n, Node::Pat(_) | Node::Param(_)))
-            .unwrap()
-            .1
-        {
-            return;
-        }
-
-        if let hir::Node::PatField(field) = cx.tcx.parent_hir_node(hid) {
-            if !field.is_shorthand {
-                // Only check if a new name has been introduced, to avoid warning
-                // on both the struct definition and this pattern.
-                self.check_snake_case(cx, "variable", &ident);
+        if let PatKind::Binding(_, hid, ident, _) = p.kind {
+            if let hir::Node::PatField(field) = cx.tcx.parent_hir_node(hid) {
+                if !field.is_shorthand {
+                    // Only check if a new name has been introduced, to avoid warning
+                    // on both the struct definition and this pattern.
+                    self.check_snake_case(cx, "variable", &ident);
+                }
+                return;
             }
-            return;
+            self.check_snake_case(cx, "variable", &ident);
         }
-        self.check_snake_case(cx, "variable", &ident);
     }
 
     fn check_field_def(&mut self, cx: &LateContext<'_>, field: &hir::FieldDef<'_>) {
@@ -484,7 +475,7 @@ declare_lint! {
     /// letters such as `MAX_POINTS`.
     pub NON_UPPER_CASE_GLOBALS,
     Warn,
-    "static constants should have uppercase identifiers",
+    "static constants should have uppercase identifiers"
 }
 
 declare_lint_pass!(NonUpperCaseGlobals => [NON_UPPER_CASE_GLOBALS]);
@@ -650,11 +641,6 @@ impl<'tcx> LateLintPass<'tcx> for NonUpperCaseGlobals {
 
     fn check_generic_param(&mut self, cx: &LateContext<'_>, param: &hir::GenericParam<'_>) {
         if let GenericParamKind::Const { .. } = param.kind {
-            // Derived impls reuse the spans of the derive input, so the external macro check on
-            // the lint span alone does not catch them.
-            if cx.tcx.def_span(param.hir_id.owner).in_external_macro(cx.sess().source_map()) {
-                return;
-            }
             NonUpperCaseGlobals::check_upper_case(
                 cx,
                 "const parameter",

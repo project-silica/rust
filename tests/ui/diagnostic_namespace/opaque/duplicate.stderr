@@ -1,4 +1,4 @@
-error: duplicate `diagnostic::opaque` attributes
+error: unused attribute
   --> $DIR/duplicate.rs:5:1
    |
 LL | #[diagnostic::opaque]

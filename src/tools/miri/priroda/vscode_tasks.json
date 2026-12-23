@@ -8,11 +8,7 @@
             "args": [
                 "run",
                 "--manifest-path",
-                "${workspaceFolder}/../Cargo.toml",
-                "--bin",
-                "priroda",
-                "--features",
-                "priroda",
+                "${workspaceFolder}/Cargo.toml",
                 "--",
                 "--dap",
                 "--port",

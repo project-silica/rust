@@ -1,4 +1,4 @@
-use crate::spec::{StdCrate, StdSupport, Target, TargetMetadata};
+use crate::spec::{Target, TargetMetadata};
 
 pub(crate) fn target() -> Target {
     let mut base = super::riscv64gc_unknown_linux_gnu::target();
@@ -8,7 +8,6 @@ pub(crate) fn target() -> Target {
         tier: Some(3),
         host_tools: Some(false),
         std: Some(true),
-        standard_library_support: StdSupport::from_crate(StdCrate::Std),
     };
 
     base.llvm_target = "riscv64-oe-linux-gnu".into();

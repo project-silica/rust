@@ -122,7 +122,7 @@ impl<'tcx> UnsafeExprCollector<'tcx> {
             .into_iter()
             .map(|(span, msg)| (msg, span))
             .collect::<Vec<_>>();
-        unsafe_ops.sort_unstable_by_key(|(s, span)| (*s, span.lo_hi()));
+        unsafe_ops.sort_unstable();
         unsafe_ops
     }
 
@@ -166,15 +166,6 @@ impl<'tcx> UnsafeExprCollector<'tcx> {
         }
 
         self.visit_expr(base);
-    }
-
-    fn visit_lhs(&mut self, mut expr: &'tcx hir::Expr<'tcx>) {
-        while let ExprKind::Field(base, _) = expr.kind
-            && self.typeck_results.expr_adjustments(base).is_empty()
-        {
-            expr = base;
-        }
-        self.visit_expr(expr);
     }
 }
 
@@ -237,7 +228,7 @@ impl<'tcx> Visitor<'tcx> for UnsafeExprCollector<'tcx> {
             },
 
             ExprKind::Call(path_expr, _) => {
-                let opt_sig = match self.typeck_results.expr_ty_adjusted(path_expr).kind() {
+                let opt_sig = match *self.typeck_results.expr_ty_adjusted(path_expr).kind() {
                     ty::FnDef(id, _) => Some(self.tcx.fn_sig(id).skip_binder()),
                     ty::FnPtr(sig_tys, hdr) => Some(sig_tys.with(hdr)),
                     _ => None,
@@ -257,7 +248,7 @@ impl<'tcx> Visitor<'tcx> for UnsafeExprCollector<'tcx> {
                 }
             },
 
-            ExprKind::AssignOp(_, lhs, rhs) | ExprKind::Assign(lhs, rhs, _)
+            ExprKind::AssignOp(_, lhs, rhs) | ExprKind::Assign(lhs, rhs, _) => {
                 if matches!(
                     lhs.kind,
                     ExprKind::Path(QPath::Resolved(
@@ -273,17 +264,10 @@ impl<'tcx> Visitor<'tcx> for UnsafeExprCollector<'tcx> {
                             ..
                         }
                     ))
-                ) =>
-            {
-                self.insert_span(expr.span, "modification of a mutable static occurs here");
-                self.visit_expr(rhs);
-                return;
-            },
-
-            ExprKind::Assign(lhs, rhs, _) => {
-                self.visit_lhs(lhs);
-                self.visit_expr(rhs);
-                return;
+                ) {
+                    self.insert_span(expr.span, "modification of a mutable static occurs here");
+                    return self.visit_expr(rhs);
+                }
             },
 
             _ => {},

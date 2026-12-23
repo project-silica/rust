@@ -4,4 +4,4 @@
 fn main() {}
 
 #[track_caller] //~ ERROR attribute cannot be used on
-static _A: () = panic!();
+static _A: () = ();

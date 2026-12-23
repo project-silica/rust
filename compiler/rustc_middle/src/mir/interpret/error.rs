@@ -16,7 +16,6 @@ use super::{AllocId, AllocRange, ConstAllocation, Pointer, Scalar};
 use crate::diagnostics;
 use crate::mir::interpret::CtfeProvenance;
 use crate::mir::{ConstAlloc, ConstValue};
-use crate::ty::normalize_erasing_regions::NormalizationError;
 use crate::ty::{self, Ty, TyCtxt, ValTree, layout, tls};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, StableHash, TyEncodable, TyDecodable)]
@@ -363,8 +362,7 @@ pub enum UndefinedBehaviorInfo<'tcx> {
         alloc_size: Size,
         ptr_offset: i64,
         /// The size of the memory range that was expected to be in-bounds.
-        /// Can be negative if the pointer marks the *end* of the desired access range.
-        inbounds_size: i128,
+        inbounds_size: i64,
         msg: CheckInAllocMsg,
     },
     /// Using an integer as a pointer in the wrong way.
@@ -372,8 +370,7 @@ pub enum UndefinedBehaviorInfo<'tcx> {
         addr: u64,
         /// The size of the memory range that was expected to be in-bounds (or 0 if we need an
         /// allocation but not any actual memory there, e.g. for function pointers).
-        /// Can be negative if the pointer marks the *end* of the desired access range.
-        inbounds_size: i128,
+        inbounds_size: i64,
         msg: CheckInAllocMsg,
     },
     /// Used a pointer with bad alignment.
@@ -443,7 +440,7 @@ impl<'tcx> fmt::Display for UndefinedBehaviorInfo<'tcx> {
         fn fmt_in_alloc_attempt(
             f: &mut fmt::Formatter<'_>,
             msg: CheckInAllocMsg,
-            inbounds_size: i128,
+            inbounds_size: i64,
         ) -> fmt::Result {
             let inbounds_size_fmt = if inbounds_size == 1 {
                 format_args!("1 byte")
@@ -661,8 +658,6 @@ impl<'tcx> fmt::Display for UndefinedBehaviorInfo<'tcx> {
 pub enum InvalidProgramInfo<'tcx> {
     /// Resolution can fail if we are in a too generic context.
     TooGeneric,
-    /// Normalization failed during concrete evaluation.
-    NormalizationFailure(NormalizationError<'tcx>),
     /// Abort in case errors are already reported.
     AlreadyReported(ReportedErrorInfo),
     /// An error occurred during layout computation.
@@ -674,13 +669,6 @@ impl<'tcx> fmt::Display for InvalidProgramInfo<'tcx> {
         use InvalidProgramInfo::*;
         match self {
             TooGeneric => write!(f, "encountered overly generic constant"),
-            NormalizationFailure(error) => {
-                write!(
-                    f,
-                    "unable to normalize `{}` during evaluation",
-                    error.get_type_for_failure()
-                )
-            }
             AlreadyReported(_) => {
                 write!(
                     f,

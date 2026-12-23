@@ -1,7 +1,9 @@
 //! Contains infrastructure for configuring the compiler, including parsing
 //! command-line options.
 
-use std::collections::btree_map::Iter as BTreeMapIter;
+use std::collections::btree_map::{
+    Iter as BTreeMapIter, Keys as BTreeMapKeysIter, Values as BTreeMapValuesIter,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::hash::Hash;
@@ -13,15 +15,13 @@ use std::{cmp, fs, iter, thread};
 
 use externs::{ExternOpt, split_extern_opt};
 use rustc_data_structures::fx::FxHashSet;
-use rustc_data_structures::stable_hash::StableHasher;
+use rustc_data_structures::stable_hash::{StableHasher, StableOrd};
 use rustc_errors::emitter::HumanReadableErrorType;
 use rustc_errors::{ColorConfig, DiagCtxtFlags};
 use rustc_feature::UnstableFeatures;
 use rustc_hashes::Hash64;
 use rustc_macros::{BlobDecodable, Decodable, Encodable, StableHash};
-use rustc_span::edition::{
-    DEFAULT_EDITION, EDITION_NAME_LIST, EDITION_NAME_LIST_STABLE, Edition, LATEST_STABLE_EDITION,
-};
+use rustc_span::edition::{DEFAULT_EDITION, EDITION_NAME_LIST, Edition, LATEST_STABLE_EDITION};
 use rustc_span::source_map::FilePathMapping;
 use rustc_span::{
     FileName, RealFileName, RemapPathScopeComponents, SourceFileHashAlgorithm, Symbol, sym,
@@ -41,7 +41,6 @@ pub use crate::config::print_request::{
 use crate::diagnostics::FileWriteFail;
 use crate::macros::AllVariants;
 pub use crate::options::*;
-use crate::output::{ErrorOutputType, OutputType, OutputTypes, ResolveDocLinks};
 use crate::search_paths::SearchPath;
 use crate::utils::CanonicalizedPath;
 use crate::{EarlyDiagCtxt, Session, filesearch, lint};
@@ -51,9 +50,6 @@ mod externs;
 mod native_libs;
 mod print_request;
 pub mod sigpipe;
-
-/// A recommended stack size for worker threads spawned within a session.
-pub const DEFAULT_STACK_SIZE: usize = 17 * 1024 * 1024;
 
 /// Special CPU name requesting the CPU of the current host.
 pub const NATIVE_CPU: &str = "native";
@@ -125,33 +121,6 @@ impl OptLevel {
             _ => 2,
         }
     }
-
-    /// Maps a general opt-level onto the objective it is trying to achieve.
-    pub fn objective(&self) -> OptimizationObjective {
-        match self {
-            OptLevel::No => OptimizationObjective::None,
-            OptLevel::Less => OptimizationObjective::Balanced,
-            OptLevel::More | OptLevel::Aggressive => OptimizationObjective::Speed,
-            OptLevel::Size | OptLevel::SizeMin => OptimizationObjective::Size,
-        }
-    }
-}
-
-/// What a compilation, or a single item, is being asked to optimize *for*.
-///
-/// Unlike [`OptLevel`], speed and size are alternatives here rather than degrees of the same
-/// thing. Sites that map a level onto an LLVM or linker flag, where `s` and `z` produce different
-/// flags, still match on [`OptLevel`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptimizationObjective {
-    /// Nothing is optimized, so there is no objective (`-Copt-level=0`).
-    None,
-    /// Optimize, without a strong preference for speed over size (`-Copt-level=1`).
-    Balanced,
-    /// Favor runtime speed over binary size (`-Copt-level=2`/`3`, `#[optimize(speed)]`).
-    Speed,
-    /// Favor binary size over runtime speed (`-Copt-level=s`/`z`, `#[optimize(size)]`).
-    Size,
 }
 
 /// This is what the `LtoCli` values get mapped to after resolving defaults and
@@ -242,23 +211,19 @@ pub enum CoverageLevel {
 // The different settings that the `-Z offload` flag can have.
 #[derive(Clone, PartialEq, Hash, Debug, Encodable, Decodable)]
 pub enum Offload {
-    /// The device step in the offload pipeline, enables kernel compilation for a gpu device
+    /// Second step in the offload pipeline, enables kernel compilation for a gpu device
     /// Reads a manifest of required generic kernel instantiations
-    /// produced by a previous `Host` or `HostMetadata` pass. An empty manifest
+    /// produced by a previous `HostMetadata` pass. An empty manifest
     /// means there are no generic kernels at all, or that generic kernels are only
     /// called from non-generic device entry points and never from the host, so we
     /// don't need to track their instantiations.
     Device(String),
-    /// The host step in the offload pipeline. Generates the host code to call kernels
-    /// and outputs the offload manifest to the `--out-dir`.
-    Host,
-    /// The device image must be provided for any host step that also performs linking.
-    /// It is passed as `-Zoffload=DeviceImage=<Absolute-Path>` and will embed
-    /// the device image in the artifact.
-    DeviceImage(String),
-    /// Runs the host step, but stops after writing the offload manifest. This is useful for
-    /// calls that need to pass the `DeviceImage` since the offload manifest is a prerequisite of
-    /// the device image. The offload manifest is written at the named path instead of `--out-dir`.
+    /// Third step in the offload pipeline, generates the host code to call kernels.
+    Host(String),
+    /// Test is similar to Host, but allows testing without a device artifact.
+    Test,
+    /// First step in the offload pipeline: compile for the host but only emit a manifest of
+    /// kernel instantiations required by the host code.
     HostMetadata(String),
 }
 
@@ -453,14 +418,9 @@ impl LinkSelfContained {
             return Ok(());
         }
 
-        // `-C link-self-contained=-linker` is only stable on x64 and loongarch64 linux.
+        // `-C link-self-contained=-linker` is only stable on x64 linux.
         let has_minus_linker = self.disabled_components.is_linker_enabled();
-        if has_minus_linker
-            && !matches!(
-                target_tuple.tuple(),
-                "x86_64-unknown-linux-gnu" | "loongarch64-unknown-linux-gnu"
-            )
-        {
+        if has_minus_linker && target_tuple.tuple() != "x86_64-unknown-linux-gnu" {
             return Err(format!(
                 "`-C link-self-contained=-linker` is unstable on the `{target_tuple}` \
                     target. The `-Z unstable-options` flag must also be passed to use it on this target",
@@ -548,17 +508,12 @@ impl LinkerFeaturesCli {
 
     /// When *not* using `-Z unstable-options` on the CLI, ensure only stable linker features are
     /// used, for the given `TargetTuple`. Returns `Ok` if no unstable variants are used.
-    /// The caller should ensure that e.g. [`nightly_options::unstable_options_enabled`]
+    /// The caller should ensure that e.g. `nightly_options::is_unstable_enabled()`
     /// returns false.
     pub(crate) fn check_unstable_variants(&self, target_tuple: &TargetTuple) -> Result<(), String> {
-        // `-C linker-features=-lld` is only stable on x64 and loongarch64 linux.
+        // `-C linker-features=-lld` is only stable on x64 linux.
         let has_minus_lld = self.disabled.is_lld_enabled();
-        if has_minus_lld
-            && !matches!(
-                target_tuple.tuple(),
-                "x86_64-unknown-linux-gnu" | "loongarch64-unknown-linux-gnu"
-            )
-        {
+        if has_minus_lld && target_tuple.tuple() != "x86_64-unknown-linux-gnu" {
             return Err(format!(
                 "`-C linker-features=-lld` is unstable on the `{target_tuple}` \
                     target. The `-Z unstable-options` flag must also be passed to use it on this target",
@@ -705,6 +660,298 @@ impl FromStr for SplitDwarfKind {
     }
 }
 
+macro_rules! define_output_types {
+    (
+        $(
+            $(#[doc = $doc:expr])*
+            $Variant:ident => {
+                shorthand: $shorthand:expr,
+                extension: $extension:expr,
+                description: $description:expr,
+                default_filename: $default_filename:expr,
+                is_text: $is_text:expr,
+                compatible_with_cgus_and_single_output: $compatible:expr
+            }
+        ),* $(,)?
+    ) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, StableHash)]
+        #[derive(Encodable, Decodable)]
+        pub enum OutputType {
+            $(
+                $(#[doc = $doc])*
+                $Variant,
+            )*
+        }
+
+        impl StableOrd for OutputType {
+            const CAN_USE_UNSTABLE_SORT: bool = true;
+
+            // Trivial C-Style enums have a stable sort order across compilation sessions.
+            const THIS_IMPLEMENTATION_HAS_BEEN_TRIPLE_CHECKED: () = ();
+        }
+
+        impl OutputType {
+            pub fn iter_all() -> impl Iterator<Item = OutputType> {
+                static ALL_VARIANTS: &[OutputType] = &[
+                    $(
+                        OutputType::$Variant,
+                    )*
+                ];
+                ALL_VARIANTS.iter().copied()
+            }
+
+            fn is_compatible_with_codegen_units_and_single_output_file(&self) -> bool {
+                match *self {
+                    $(
+                        OutputType::$Variant => $compatible,
+                    )*
+                }
+            }
+
+            pub fn shorthand(&self) -> &'static str {
+                match *self {
+                    $(
+                        OutputType::$Variant => $shorthand,
+                    )*
+                }
+            }
+
+            fn from_shorthand(shorthand: &str) -> Option<Self> {
+                match shorthand {
+                    $(
+                        s if s == $shorthand => Some(OutputType::$Variant),
+                    )*
+                    _ => None,
+                }
+            }
+
+            fn shorthands_display() -> String {
+                let shorthands = vec![
+                    $(
+                        format!("`{}`", $shorthand),
+                    )*
+                ];
+                shorthands.join(", ")
+            }
+
+            pub fn extension(&self) -> &'static str {
+                match *self {
+                    $(
+                        OutputType::$Variant => $extension,
+                    )*
+                }
+            }
+
+            pub fn is_text_output(&self) -> bool {
+                match *self {
+                    $(
+                        OutputType::$Variant => $is_text,
+                    )*
+                }
+            }
+
+            pub fn description(&self) -> &'static str {
+                match *self {
+                    $(
+                        OutputType::$Variant => $description,
+                    )*
+                }
+            }
+
+            pub fn default_filename(&self) -> &'static str {
+                match *self {
+                    $(
+                        OutputType::$Variant => $default_filename,
+                    )*
+                }
+            }
+
+
+        }
+    }
+}
+
+define_output_types! {
+    Assembly => {
+        shorthand: "asm",
+        extension: "s",
+        description: "Generates a file with the crate's assembly code",
+        default_filename: "CRATE_NAME.s",
+        is_text: true,
+        compatible_with_cgus_and_single_output: false
+    },
+    #[doc = "This is the optimized bitcode, which could be either pre-LTO or non-LTO bitcode,"]
+    #[doc = "depending on the specific request type."]
+    Bitcode => {
+        shorthand: "llvm-bc",
+        extension: "bc",
+        description: "Generates a binary file containing the LLVM bitcode",
+        default_filename: "CRATE_NAME.bc",
+        is_text: false,
+        compatible_with_cgus_and_single_output: false
+    },
+    DepInfo => {
+        shorthand: "dep-info",
+        extension: "d",
+        description: "Generates a file with Makefile syntax that indicates all the source files that were loaded to generate the crate",
+        default_filename: "CRATE_NAME.d",
+        is_text: true,
+        compatible_with_cgus_and_single_output: true
+    },
+    Exe => {
+        shorthand: "link",
+        extension: "",
+        description: "Generates the crates specified by --crate-type. This is the default if --emit is not specified",
+        default_filename: "(platform and crate-type dependent)",
+        is_text: false,
+        compatible_with_cgus_and_single_output: true
+    },
+    LlvmAssembly => {
+        shorthand: "llvm-ir",
+        extension: "ll",
+        description: "Generates a file containing LLVM IR",
+        default_filename: "CRATE_NAME.ll",
+        is_text: true,
+        compatible_with_cgus_and_single_output: false
+    },
+    Metadata => {
+        shorthand: "metadata",
+        extension: "rmeta",
+        description: "Generates a file containing metadata about the crate",
+        default_filename: "libCRATE_NAME.rmeta",
+        is_text: false,
+        compatible_with_cgus_and_single_output: true
+    },
+    Mir => {
+        shorthand: "mir",
+        extension: "mir",
+        description: "Generates a file containing rustc's mid-level intermediate representation",
+        default_filename: "CRATE_NAME.mir",
+        is_text: true,
+        compatible_with_cgus_and_single_output: false
+    },
+    Object => {
+        shorthand: "obj",
+        extension: "o",
+        description: "Generates a native object file",
+        default_filename: "CRATE_NAME.o",
+        is_text: false,
+        compatible_with_cgus_and_single_output: false
+    },
+    #[doc = "This is the summary or index data part of the ThinLTO bitcode."]
+    ThinLinkBitcode => {
+        shorthand: "thin-link-bitcode",
+        extension: "indexing.o",
+        description: "Generates the ThinLTO summary as bitcode",
+        default_filename: "CRATE_NAME.indexing.o",
+        is_text: false,
+        compatible_with_cgus_and_single_output: false
+    },
+}
+
+/// The type of diagnostics output to generate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ErrorOutputType {
+    /// Output meant for the consumption of humans.
+    #[default]
+    HumanReadable {
+        kind: HumanReadableErrorType = HumanReadableErrorType { short: false, unicode: false },
+        color_config: ColorConfig = ColorConfig::Auto,
+    },
+    /// Output that's consumed by other tools such as `rustfix` or the `RLS`.
+    Json {
+        /// Render the JSON in a human readable way (with indents and newlines).
+        pretty: bool,
+        /// The JSON output includes a `rendered` field that includes the rendered
+        /// human output.
+        json_rendered: HumanReadableErrorType,
+        color_config: ColorConfig,
+    },
+}
+
+#[derive(Clone, Hash, Debug)]
+pub enum ResolveDocLinks {
+    /// Do not resolve doc links.
+    None,
+    /// Resolve doc links on exported items only for crate types that have metadata.
+    ExportedMetadata,
+    /// Resolve doc links on exported items.
+    Exported,
+    /// Resolve doc links on all items.
+    All,
+}
+
+/// Use tree-based collections to cheaply get a deterministic `Hash` implementation.
+/// *Do not* switch `BTreeMap` out for an unsorted container type! That would break
+/// dependency tracking for command-line arguments. Also only hash keys, since tracking
+/// should only depend on the output types, not the paths they're written to.
+#[derive(Clone, Debug, Hash, StableHash, Encodable, Decodable)]
+pub struct OutputTypes(BTreeMap<OutputType, Option<OutFileName>>);
+
+impl OutputTypes {
+    pub fn new(entries: &[(OutputType, Option<OutFileName>)]) -> OutputTypes {
+        OutputTypes(BTreeMap::from_iter(entries.iter().map(|&(k, ref v)| (k, v.clone()))))
+    }
+
+    pub(crate) fn get(&self, key: &OutputType) -> Option<&Option<OutFileName>> {
+        self.0.get(key)
+    }
+
+    pub fn contains_key(&self, key: &OutputType) -> bool {
+        self.0.contains_key(key)
+    }
+
+    /// Returns `true` if user specified a name and not just produced type
+    pub fn contains_explicit_name(&self, key: &OutputType) -> bool {
+        matches!(self.0.get(key), Some(Some(..)))
+    }
+
+    pub fn iter(&self) -> BTreeMapIter<'_, OutputType, Option<OutFileName>> {
+        self.0.iter()
+    }
+
+    pub fn keys(&self) -> BTreeMapKeysIter<'_, OutputType, Option<OutFileName>> {
+        self.0.keys()
+    }
+
+    pub fn values(&self) -> BTreeMapValuesIter<'_, OutputType, Option<OutFileName>> {
+        self.0.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` if any of the output types require codegen or linking.
+    pub fn should_codegen(&self) -> bool {
+        self.0.keys().any(|k| match *k {
+            OutputType::Bitcode
+            | OutputType::ThinLinkBitcode
+            | OutputType::Assembly
+            | OutputType::LlvmAssembly
+            | OutputType::Mir
+            | OutputType::Object
+            | OutputType::Exe => true,
+            OutputType::Metadata | OutputType::DepInfo => false,
+        })
+    }
+
+    /// Returns `true` if any of the output types require linking.
+    pub fn should_link(&self) -> bool {
+        self.0.keys().any(|k| match *k {
+            OutputType::Bitcode
+            | OutputType::ThinLinkBitcode
+            | OutputType::Assembly
+            | OutputType::LlvmAssembly
+            | OutputType::Mir
+            | OutputType::Metadata
+            | OutputType::Object
+            | OutputType::DepInfo => false,
+            OutputType::Exe => true,
+        })
+    }
+}
+
 /// Use tree-based collections to cheaply get a deterministic `Hash` implementation.
 /// *Do not* switch `BTreeMap` or `BTreeSet` out for an unsorted container type! That
 /// would break dependency tracking for command-line arguments.
@@ -787,16 +1034,24 @@ impl ExternEntry {
     }
 }
 
-/// Where the new trait solver should be enabled only in coherence or everywhere.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum NextSolverConfig {
-    Coherence,
-    Globally,
+pub struct NextSolverConfig {
+    /// Whether the new trait solver should be enabled in coherence.
+    pub coherence: bool = true,
+    /// Whether the new trait solver should be enabled everywhere.
+    /// This is only `true` if `coherence` is also enabled.
+    pub globally: bool = false,
 }
 
+// FIXME(#160895): Using -Znext-solver as default on nightly
+// See https://github.com/rust-lang/compiler-team/issues/1014
 impl Default for NextSolverConfig {
     fn default() -> Self {
-        Self::Globally
+        if option_env!("CFG_DEFAULT_NEXT_SOLVER_GLOBALLY").is_some() {
+            Self { coherence: true, globally: true }
+        } else {
+            Self { coherence: true, globally: false }
+        }
     }
 }
 
@@ -804,15 +1059,6 @@ impl Default for NextSolverConfig {
 pub enum Input {
     /// Load source code from a file.
     File(PathBuf),
-    /// Load source code from a doctest string.
-    DocTestStr {
-        /// The file associated with this input.
-        file: PathBuf,
-        // Line associated with this input
-        line: isize,
-        /// An anonymous string containing the source code.
-        input: String,
-    },
     /// Load source code from a string.
     Str {
         /// A string that is shown in place of a filename.
@@ -843,14 +1089,6 @@ impl Input {
                     .path_mapping()
                     .to_real_filename(session.psess.source_map().working_dir(), ifile.as_path()),
             ),
-            Input::DocTestStr { ref file, line, .. } => FileName::DocTest(
-                session
-                    .psess
-                    .source_map()
-                    .path_mapping()
-                    .to_real_filename(session.psess.source_map().working_dir(), file.as_path()),
-                line,
-            ),
             Input::Str { ref name, .. } => name.clone(),
         }
     }
@@ -858,16 +1096,15 @@ impl Input {
     pub fn opt_path(&self) -> Option<&Path> {
         match self {
             Input::File(file) => Some(file),
-            Input::DocTestStr { file, .. } => Some(file),
             Input::Str { name, .. } => match name {
                 FileName::Real(real) => real.local_path(),
                 FileName::CfgSpec(_) => None,
                 FileName::Anon(_) => None,
                 FileName::MacroExpansion(_) => None,
                 FileName::ProcMacroSourceCode(_) => None,
-                FileName::CliCrateAttr(..) => None,
+                FileName::CliCrateAttr(_) => None,
                 FileName::Custom(_) => None,
-                FileName::DocTest(path, _) => path.local_path(),
+                FileName::DocTest(path, _) => Some(path),
                 FileName::InlineAsm(_) => None,
             },
         }
@@ -1141,6 +1378,7 @@ impl OutputFilenames {
 pub fn parse_remap_path_scope(
     early_dcx: &EarlyDiagCtxt,
     matches: &getopts::Matches,
+    unstable_opts: &UnstableOptions,
 ) -> RemapPathScopeComponents {
     if let Some(v) = matches.opt_str("remap-path-scope") {
         let mut slot = RemapPathScopeComponents::empty();
@@ -1148,7 +1386,13 @@ pub fn parse_remap_path_scope(
             slot |= match s {
                 "macro" => RemapPathScopeComponents::MACRO,
                 "diagnostics" => RemapPathScopeComponents::DIAGNOSTICS,
-                "documentation" => RemapPathScopeComponents::DOCUMENTATION,
+                "documentation" => {
+                    if !unstable_opts.unstable_options {
+                        early_dcx.early_fatal("remapping `documentation` path scope requested but `-Zunstable-options` not specified");
+                    }
+
+                    RemapPathScopeComponents::DOCUMENTATION
+                },
                 "debuginfo" => RemapPathScopeComponents::DEBUGINFO,
                 "coverage" => RemapPathScopeComponents::COVERAGE,
                 "object" => RemapPathScopeComponents::OBJECT,
@@ -1271,12 +1515,7 @@ impl Default for Options {
             verbose: false,
             target_modifiers: BTreeMap::default(),
             mitigation_coverage_map: Default::default(),
-            jobs: Jobs {
-                frontend: JobsMode::Sequential,
-                backend: JobsMode::Sequential,
-                linker: LinkerJobs::Default,
-            },
-            recommended_stack_size: DEFAULT_STACK_SIZE,
+            jobs: Jobs { frontend: None, backend: None, linker: LinkerJobs::Default },
         }
     }
 }
@@ -1307,9 +1546,10 @@ impl Options {
     pub fn share_generics(&self) -> bool {
         match self.unstable_opts.share_generics {
             Some(setting) => setting,
-            // Sharing instantiations means fewer copies, at the cost of leaving them opaque to
-            // speed optimizations. That is a good trade unless speed is what is asked for.
-            None => self.optimize.objective() != OptimizationObjective::Speed,
+            None => match self.optimize {
+                OptLevel::No | OptLevel::Less | OptLevel::Size | OptLevel::SizeMin => true,
+                OptLevel::More | OptLevel::Aggressive => false,
+            },
         }
     }
 
@@ -1448,51 +1688,29 @@ impl PointerAuthOption {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum JobsMode {
-    /// Everything runs on a single thread, and all the parallelization overhead
-    /// (locking, jobserver, prefetching, or anything else) is avoided when possible.
-    Sequential,
-    /// Multiple threads may be used and all the parallelization overhead is enabled.
-    /// Note that the actual parallelism can still be limited to 1 thread, which is useful for
-    /// perf testing the parallelization overhead (`--jobs*=sync` enables this mode).
-    Parallel(NonZero<usize>),
-}
-
-impl JobsMode {
-    pub fn limit(self) -> NonZero<usize> {
-        match self {
-            JobsMode::Sequential => NonZero::new(1).unwrap(),
-            JobsMode::Parallel(n) => n,
-        }
-    }
-
-    pub fn is_parallel(self) -> bool {
-        matches!(self, JobsMode::Parallel(..))
-    }
-}
-
 #[derive(Clone, Copy)]
 pub enum LinkerJobs {
     /// Do not pass anything to the linker, use it's default behavior.
     Default,
     /// Pass some specific number of jobs to use to the linker.
-    Explicit(JobsMode),
+    Explicit(NonZero<usize>),
 }
 
 impl LinkerJobs {
-    pub fn mode(self) -> JobsMode {
+    pub fn limit(self) -> Option<NonZero<usize>> {
         match self {
-            LinkerJobs::Default => JobsMode::Sequential,
-            LinkerJobs::Explicit(n) => n,
+            LinkerJobs::Default => None,
+            LinkerJobs::Explicit(n) => Some(n),
         }
     }
 }
 
+/// `None` for frontend and backend means everything is single-threaded
+/// and synchronization can be disabled.
 #[derive(Clone, Copy)]
 pub struct Jobs {
-    pub frontend: JobsMode,
-    pub backend: JobsMode,
+    pub frontend: Option<NonZero<usize>>,
+    pub backend: Option<NonZero<usize>>,
     pub linker: LinkerJobs,
 }
 
@@ -1510,9 +1728,9 @@ fn parse_jobs_all(
     let jobs = matches
         .opt_str("jobs")
         .map(|s| parse_jobs_one(early_dcx, "--jobs", &s, unstable, &mut available));
-    let check_upper_limit = |value: JobsMode, opt_name| {
+    let check_upper_limit = |value: Option<_>, opt_name| {
         if let Some(jobs) = jobs
-            && value.limit() > jobs.limit()
+            && value.or(NonZero::new(1)) > jobs.or(NonZero::new(1))
         {
             early_dcx.early_fatal(format!("`{opt_name}` cannot be larger than `--jobs`"));
         }
@@ -1536,34 +1754,9 @@ fn parse_jobs_all(
                 check_upper_limit(frontend, opt_name);
                 frontend
             }
-            None => {
-                // Build-time override to opt into a different default for the frontend thread count
-                if let Some(default_frontend_jobs) = option_env!("CFG_DEFAULT_FRONTEND_JOBS") {
-                    let mut frontend_jobs = parse_jobs_one(
-                        early_dcx,
-                        "CFG_DEFAULT_FRONTEND_JOBS",
-                        default_frontend_jobs,
-                        true,
-                        &mut available,
-                    );
-
-                    // CFG_DEFAULT_FRONTEND_JOBS is a build-time config, so we cannot use
-                    // `check_upper_limit` here. Instead, we cap the frontend jobs to the value of
-                    // --jobs, if it was passed and was smaller than the default frontend jobs
-                    // count.
-                    if let Some(jobs) = jobs
-                        && frontend_jobs.limit() > jobs.limit()
-                    {
-                        frontend_jobs = jobs;
-                    }
-                    frontend_jobs
-                } else {
-                    JobsMode::Sequential // default to 1 thread irrespectively of `jobs` for now
-                }
-            }
+            None => None, // default to 1 thread irrespectively of `jobs` for now
         },
     };
-
     let backend = match matches.opt_str("jobs-backend") {
         Some(jobs_backend) => {
             let opt_name = "--jobs-backend";
@@ -1584,10 +1777,10 @@ fn parse_jobs_all(
             let linker =
                 parse_jobs_one(early_dcx, opt_name, &jobs_linker, unstable, &mut available);
             check_upper_limit(linker, opt_name);
-            LinkerJobs::Explicit(linker)
+            LinkerJobs::Explicit(linker.or(NonZero::new(1)).unwrap())
         }
         None => match jobs {
-            Some(n) => LinkerJobs::Explicit(n),
+            Some(n) => LinkerJobs::Explicit(n.or(NonZero::new(1)).unwrap()),
             None => LinkerJobs::Default, // back compat with lld
         },
     };
@@ -1602,13 +1795,13 @@ fn parse_jobs_one(
     s: &str,
     unstable: bool,
     available: &mut Option<u8>,
-) -> JobsMode {
+) -> Option<NonZero<usize>> {
     if s == "sync" {
         // Enable synchronization overhead for benchmarking despite only using one thread.
         if !unstable {
             early_dcx.early_fatal(format!("`{opt_name}=sync` requires `-Z unstable-options`"));
         }
-        return JobsMode::Parallel(NonZero::new(1).unwrap());
+        return NonZero::new(1);
     }
     // The number of jobs is capped by 255 (`u8::MAX`) to avoid arbitrary large numbers like 999999
     // causing compiler panics (#117638). The limit can be potentially increased, because e.g.
@@ -1623,11 +1816,7 @@ fn parse_jobs_one(
             .early_fatal(format!("`{opt_name}`: expected a number from 0 to 255 or `sync`")),
     };
     // `Jobs` uses `usize` for more convenient use, even if the actual values are limited to `u8`.
-    match n {
-        0 => unreachable!(),
-        1 => JobsMode::Sequential,
-        _ => JobsMode::Parallel(NonZero::new(usize::from(n)).unwrap()),
-    }
+    (n > 1).then_some(NonZero::new(usize::from(n)).unwrap())
 }
 
 pub fn build_configuration(sess: &Session, mut user_cfg: Cfg) -> Cfg {
@@ -1942,7 +2131,7 @@ pub fn rustc_optgroups() -> Vec<RustcOptGroup> {
             "",
             "remap-path-scope",
             "Defines which scopes of paths should be remapped by `--remap-path-prefix`",
-            "<macro,diagnostics,documentation,debuginfo,coverage,object,all>",
+            "<macro,diagnostics,debuginfo,coverage,object,all>",
         ),
         opt(Unstable, Opt, "j", "jobs", "Limit on the number of used parallel jobs", "<N>"),
         opt(
@@ -2070,8 +2259,7 @@ impl JsonUnusedExterns {
 /// The first value returned is how to render JSON diagnostics, and the second
 /// is whether or not artifact notifications are enabled.
 pub fn parse_json(early_dcx: &EarlyDiagCtxt, matches: &getopts::Matches) -> JsonConfig {
-    let mut json_rendered =
-        HumanReadableErrorType { no_graphics: false, short: false, unicode: false };
+    let mut json_rendered = HumanReadableErrorType { short: false, unicode: false };
     let mut json_color = ColorConfig::Never;
     let mut json_artifact_notifications = false;
     let mut json_unused_externs = JsonUnusedExterns::No;
@@ -2088,16 +2276,10 @@ pub fn parse_json(early_dcx: &EarlyDiagCtxt, matches: &getopts::Matches) -> Json
         for sub_option in option.split(',') {
             match sub_option {
                 "diagnostic-short" => {
-                    json_rendered =
-                        HumanReadableErrorType { no_graphics: false, short: true, unicode: false };
-                }
-                "diagnostic-no-graphics" => {
-                    json_rendered =
-                        HumanReadableErrorType { no_graphics: true, short: false, unicode: false };
+                    json_rendered = HumanReadableErrorType { short: true, unicode: false };
                 }
                 "diagnostic-unicode" => {
-                    json_rendered =
-                        HumanReadableErrorType { no_graphics: false, short: false, unicode: true };
+                    json_rendered = HumanReadableErrorType { short: false, unicode: true };
                 }
                 "diagnostic-rendered-ansi" => json_color = ColorConfig::Always,
                 "artifacts" => json_artifact_notifications = true,
@@ -2128,7 +2310,7 @@ pub fn parse_error_format(
     json_color: ColorConfig,
     json_rendered: HumanReadableErrorType,
 ) -> ErrorOutputType {
-    let default_kind = HumanReadableErrorType { no_graphics: false, short: false, unicode: false };
+    let default_kind = HumanReadableErrorType { short: false, unicode: false };
     // We need the `opts_present` check because the driver will send us Matches
     // with only stable options if no unstable options are used. Since error-format
     // is unstable, it will not be present. We have to use `opts_present` not
@@ -2145,15 +2327,11 @@ pub fn parse_error_format(
                 ErrorOutputType::Json { pretty: true, json_rendered, color_config: json_color }
             }
             Some("short") => ErrorOutputType::HumanReadable {
-                kind: HumanReadableErrorType { no_graphics: false, short: true, unicode: false },
-                color_config,
-            },
-            Some("human-no-graphics") => ErrorOutputType::HumanReadable {
-                kind: HumanReadableErrorType { no_graphics: true, short: false, unicode: false },
+                kind: HumanReadableErrorType { short: true, unicode: false },
                 color_config,
             },
             Some("human-unicode") => ErrorOutputType::HumanReadable {
-                kind: HumanReadableErrorType { no_graphics: false, short: false, unicode: true },
+                kind: HumanReadableErrorType { short: false, unicode: true },
                 color_config,
             },
             Some(arg) => {
@@ -2162,8 +2340,8 @@ pub fn parse_error_format(
                     kind: default_kind,
                 });
                 early_dcx.early_fatal(format!(
-                    "argument for `--error-format` must be `human`, `human-no-graphics`, \
-                    `human-unicode`, `json`, `pretty-json` or `short` (instead was `{arg}`)"
+                    "argument for `--error-format` must be `human`, `human-unicode`, \
+                    `json`, `pretty-json` or `short` (instead was `{arg}`)"
                 ))
             }
         }
@@ -2187,35 +2365,22 @@ pub fn parse_error_format(
     error_format
 }
 
-pub fn parse_crate_edition(
-    early_dcx: &EarlyDiagCtxt,
-    matches: &getopts::Matches,
-    has_input: bool,
-) -> Edition {
-    let is_nightly = nightly_options::match_is_nightly_build(matches);
-    let edition_list = if is_nightly { EDITION_NAME_LIST } else { EDITION_NAME_LIST_STABLE };
+pub fn parse_crate_edition(early_dcx: &EarlyDiagCtxt, matches: &getopts::Matches) -> Edition {
     let edition = match matches.opt_str("edition") {
         Some(arg) => Edition::from_str(&arg).unwrap_or_else(|_| {
             early_dcx.early_fatal(format!(
-                "argument for `--edition` must be one of: {edition_list} (instead was `{arg}`)",
+                "argument for `--edition` must be one of: \
+                     {EDITION_NAME_LIST}. (instead was `{arg}`)"
             ))
         }),
-        None => {
-            if has_input {
-                eprintln!(
-                    "`--edition` is unspecified, defaulting to `{DEFAULT_EDITION}` while the \
-                     latest is `{LATEST_STABLE_EDITION}`; it must be one of: {edition_list}\n",
-                );
-            }
-            DEFAULT_EDITION
-        }
+        None => DEFAULT_EDITION,
     };
 
-    if !edition.is_stable() && !nightly_options::unstable_options_enabled(matches) {
+    if !edition.is_stable() && !nightly_options::is_unstable_enabled(matches) {
+        let is_nightly = nightly_options::match_is_nightly_build(matches);
         let msg = if !is_nightly {
             format!(
-                "the crate requires edition {edition}, but the latest edition supported by this \
-                 Rust version is {LATEST_STABLE_EDITION}"
+                "the crate requires edition {edition}, but the latest edition supported by this Rust version is {LATEST_STABLE_EDITION}"
             )
         } else {
             format!("edition {edition} is unstable and only available with -Z unstable-options")
@@ -2229,16 +2394,15 @@ pub fn parse_crate_edition(
 fn check_error_format_stability(
     early_dcx: &EarlyDiagCtxt,
     unstable_opts: &UnstableOptions,
-    unstable_flags_enabled: bool,
+    is_nightly_build: bool,
     format: ErrorOutputType,
 ) {
-    if unstable_opts.unstable_options || unstable_flags_enabled {
+    if unstable_opts.unstable_options || is_nightly_build {
         return;
     }
     let format = match format {
         ErrorOutputType::Json { pretty: true, .. } => "pretty-json",
         ErrorOutputType::HumanReadable { kind, .. } => match kind {
-            HumanReadableErrorType { no_graphics: true, .. } => "human-no-graphics",
             HumanReadableErrorType { unicode: true, .. } => "human-unicode",
             _ => return,
         },
@@ -2513,14 +2677,10 @@ fn parse_remap_path_prefix(
 
 // JUSTIFICATION: before wrapper fn is available
 #[allow(rustc::bad_opt_access)]
-pub fn build_session_options(
-    early_dcx: &mut EarlyDiagCtxt,
-    matches: &getopts::Matches,
-    has_input: bool,
-) -> Options {
+pub fn build_session_options(early_dcx: &mut EarlyDiagCtxt, matches: &getopts::Matches) -> Options {
     let color = parse_color(early_dcx, matches);
 
-    let edition = parse_crate_edition(early_dcx, matches, has_input);
+    let edition = parse_crate_edition(early_dcx, matches);
 
     let crate_name = matches.opt_str("crate-name");
     let unstable_features = UnstableFeatures::from_environment(crate_name.as_deref());
@@ -2551,22 +2711,17 @@ pub fn build_session_options(
 
     // `-Zassumptions-on-binders` requires the next trait solver globally. Normalize after
     // parsing so the effective config is independent of flag order and so consumers that
-    // read `next_solver` directly (e.g. feature-gate checks) see the right value.
+    // read `next_solver.globally` directly (e.g. feature-gate checks) see the right value.
     if unstable_opts.assumptions_on_binders {
-        // Only warn when the last `-Znext-solver` given has a value that doesn't enable
-        // the solver globally, so a later `-Znext-solver=globally` overrides an earlier one.
-        let no_next_solver = matches
-            .opt_strs("Z")
-            .iter()
-            .rfind(|arg| arg.starts_with("next-solver"))
-            .is_some_and(|arg| *arg == "next-solver=no" || *arg == "next-solver=coherence");
-        if no_next_solver {
+        // `NextSolverConfig::default()` has `coherence: true`; the only way `coherence` is
+        // false here is an explicit `-Znext-solver=no`.
+        if !unstable_opts.next_solver.coherence {
             early_dcx.early_warn(
                 "-Zassumptions-on-binders unconditionally enables the next trait solver; \
                  `-Znext-solver=no` is ignored",
             );
         }
-        unstable_opts.next_solver = NextSolverConfig::Globally;
+        unstable_opts.next_solver = NextSolverConfig { coherence: true, globally: true };
     }
 
     if unstable_opts.staticlib_hide_internal_symbols && !crate_types.contains(&CrateType::StaticLib)
@@ -2593,7 +2748,7 @@ pub fn build_session_options(
     check_error_format_stability(
         early_dcx,
         &unstable_opts,
-        unstable_features.allow_unstable_compiler_flag("error-format"),
+        unstable_features.is_nightly_build(),
         error_format,
     );
 
@@ -2689,17 +2844,18 @@ pub fn build_session_options(
         }
     }
 
-    let unstable_options_enabled = nightly_options::unstable_options_enabled(matches);
+    let unstable_options_enabled = nightly_options::is_unstable_enabled(matches);
     if !unstable_options_enabled && cg.force_frame_pointers == FramePointer::NonLeaf {
         early_dcx.early_fatal(
             "`-Cforce-frame-pointers=non-leaf` or `always` also requires `-Zunstable-options` \
-             and a nightly compiler",
+                and a nightly compiler",
         )
     }
 
-    if !unstable_options_enabled && !unstable_opts.offload.is_empty() {
+    if !nightly_options::is_unstable_enabled(matches) && !unstable_opts.offload.is_empty() {
         early_dcx.early_fatal(
-            "`-Zoffload=Enable` also requires `-Zunstable-options` and a nightly compiler",
+            "`-Zoffload=Enable` also requires `-Zunstable-options` \
+                and a nightly compiler",
         )
     }
 
@@ -2715,8 +2871,8 @@ pub fn build_session_options(
         if let Some(flavor) = cg.linker_flavor {
             if flavor.is_unstable() {
                 early_dcx.early_fatal(format!(
-                    "the linker flavor `{}` is unstable, the `-Z unstable-options` flag must also \
-                     be passed to use the unstable values",
+                    "the linker flavor `{}` is unstable, the `-Z unstable-options` \
+                        flag must also be passed to use the unstable values",
                     flavor.desc()
                 ));
             }
@@ -2775,7 +2931,7 @@ pub fn build_session_options(
     }
 
     // Parse any `-l` flags, which link to native libraries.
-    let libs = parse_native_libs(early_dcx, &unstable_opts, &unstable_features, matches);
+    let libs = parse_native_libs(early_dcx, &unstable_opts, unstable_features, matches);
 
     let test = matches.opt_present("test");
 
@@ -2788,14 +2944,10 @@ pub fn build_session_options(
             .early_warn("using -Z remark-dir without enabling remarks using e.g. -C remark=all");
     }
 
-    if cg.embed_metadata.is_some() && unstable_opts.embed_metadata.is_some() {
-        early_dcx.early_fatal("can't use both -Z embed-metadata and -C embed-metadata");
-    }
-
     let externs = parse_externs(early_dcx, matches, &unstable_opts);
 
     let remap_path_prefix = parse_remap_path_prefix(early_dcx, matches);
-    let remap_path_scope = parse_remap_path_scope(early_dcx, matches);
+    let remap_path_scope = parse_remap_path_scope(early_dcx, matches, &unstable_opts);
 
     let pretty = parse_pretty(early_dcx, &unstable_opts);
 
@@ -2922,7 +3074,6 @@ pub fn build_session_options(
         target_modifiers: collected_options.target_modifiers,
         mitigation_coverage_map: collected_options.mitigations,
         jobs,
-        recommended_stack_size: DEFAULT_STACK_SIZE,
     }
 }
 
@@ -3004,17 +3155,17 @@ pub mod nightly_options {
     use super::{OptionStability, RustcOptGroup};
     use crate::EarlyDiagCtxt;
 
-    /// Are we allowed to use -Z compiler flags *and* -Zunstable-options was passed?
-    pub fn unstable_options_enabled(matches: &getopts::Matches) -> bool {
-        let unstable_features =
-            UnstableFeatures::from_environment(matches.opt_str("crate-name").as_deref());
-        unstable_features.allow_unstable_compiler_flag("unstable-options")
+    pub fn is_unstable_enabled(matches: &getopts::Matches) -> bool {
+        match_is_nightly_build(matches)
             && matches.opt_strs("Z").iter().any(|x| *x == "unstable-options")
     }
 
     pub fn match_is_nightly_build(matches: &getopts::Matches) -> bool {
-        let krate = matches.opt_str("crate-name");
-        UnstableFeatures::from_environment(krate.as_deref()).is_nightly_build()
+        is_nightly_build(matches.opt_str("crate-name").as_deref())
+    }
+
+    fn is_nightly_build(krate: Option<&str>) -> bool {
+        UnstableFeatures::from_environment(krate).is_nightly_build()
     }
 
     pub fn check_nightly_options(
@@ -3023,8 +3174,7 @@ pub mod nightly_options {
         flags: &[RustcOptGroup],
     ) {
         let has_z_unstable_option = matches.opt_strs("Z").iter().any(|x| *x == "unstable-options");
-        let unstable_features =
-            UnstableFeatures::from_environment(matches.opt_str("crate-name").as_deref());
+        let really_allows_unstable_options = match_is_nightly_build(matches);
         let mut nightly_options_on_stable = 0;
 
         for opt in flags.iter() {
@@ -3041,38 +3191,7 @@ pub mod nightly_options {
                     opt.name
                 ));
             }
-
-            // Check if the matched values are enabled
-            // If we're dealing with -Z, then check all the matched values (i.e. -Zfoo, -Zbar, etc.)
-            // If we're dealing with other flags, check their name directly
-            if opt.name == "Z" {
-                // For `-Zui-testing -Zfoo=bar -Zfoo=baz`, this returns
-                // ["ui-testing", "foo=bar", "foo=baz"].
-                // Check that all of them are allowed
-                let values = matches.opt_strs(opt.name);
-                let disallowed_flags = values
-                    .iter()
-                    .map(|flag| flag.split_once("=").map(|(k, _)| k).unwrap_or(flag))
-                    .filter(|flag| !unstable_features.allow_unstable_compiler_flag(flag))
-                    .collect::<Vec<_>>();
-                if disallowed_flags.is_empty() {
-                    continue;
-                }
-
-                // Check if we're using the "allow specified unstable flags only" mode.
-                // In this case, if the user allowed only foo and bar, but then -Zbaz was also
-                // passed, rustc would only print that `-Z` is not allowed, which doesn't tell the
-                // user the actual -Z flag value that was disallowed. So we try to provide better
-                // diagnostics here (solely for the use-case of debugging compiletest itself).
-                if matches!(
-                    unstable_features,
-                    UnstableFeatures::AllowSelectedUnstableCompilerFlagsOnly { .. }
-                ) {
-                    for flag in disallowed_flags {
-                        let _ = early_dcx.early_err(format!("the -Z{flag} option was not allowed through `-allow-unstable-compiler-flags`"));
-                    }
-                }
-            } else if unstable_features.allow_unstable_compiler_flag(opt.name) {
+            if really_allows_unstable_options {
                 continue;
             }
 
@@ -3175,14 +3294,6 @@ impl PpMode {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq, Debug)]
-pub enum LlvmTpde {
-    /// Attempt to compile with TPDE-LLVM, but fall back to LLVM if unsupported LLVM IR is encountered
-    Try,
-    /// Attempt to compile with TPDE-LLVM, and bail if unsupported LLVM IR is encountered
-    Only,
-}
-
-#[derive(Clone, Hash, PartialEq, Eq, Debug)]
 pub enum WasiExecModel {
     Command,
     Reactor,
@@ -3212,10 +3323,10 @@ pub(crate) mod dep_tracking {
     use std::num::NonZero;
     use std::path::PathBuf;
 
-    use rustc_abi::{Align, PackCoroutineLayout};
+    use rustc_abi::Align;
     use rustc_ast::attr::version::RustcVersion;
     use rustc_data_structures::fx::FxIndexMap;
-    use rustc_data_structures::stable_hash::{DummyStableHashCtxt, StableHash, StableHasher};
+    use rustc_data_structures::stable_hash::StableHasher;
     use rustc_errors::LanguageIdentifier;
     use rustc_feature::UnstableFeatures;
     use rustc_hashes::Hash64;
@@ -3232,7 +3343,7 @@ pub(crate) mod dep_tracking {
         AnnotateMoves, AutoDiff, BranchProtection, CFGuard, CFProtection, CodegenRetagOptions,
         CoverageOptions, CrateType, DebugInfo, DebugInfoCompression, ErrorOutputType, FmtDebug,
         FunctionReturn, InliningThreshold, InstrumentCoverage, InstrumentMcount,
-        InstrumentMcountOpts, InstrumentXRay, LinkerPluginLto, LlvmTpde, LocationDetail, LtoCli,
+        InstrumentMcountOpts, InstrumentXRay, LinkerPluginLto, LocationDetail, LtoCli,
         MirStripDebugInfo, NextSolverConfig, Offload, OptLevel, OutFileName, OutputType,
         OutputTypes, PatchableFunctionEntry, PointerAuthOption, Polonius, ResolveDocLinks,
         SourceFileHashAlgorithm, SplitDwarfKind, SwitchWithOptPath, SymbolManglingVersion,
@@ -3278,75 +3389,73 @@ pub(crate) mod dep_tracking {
     }
 
     impl_dep_tracking_hash_via_hash!(
-        // tidy-alphabetical-start
         (),
-        Align,
         AnnotateMoves,
         AutoDiff,
-        BranchProtection,
-        CFGuard,
-        CFProtection,
-        CodeModel,
-        CodegenRetagOptions,
-        CollapseMacroDebuginfo,
-        CoverageOptions,
-        CrateType,
-        DebugInfo,
-        DebugInfoCompression,
-        Edition,
-        FmtDebug,
-        FramePointer,
-        FunctionReturn,
+        Offload,
+        bool,
+        usize,
+        NonZero<usize>,
+        u64,
         Hash64,
-        InliningThreshold,
+        String,
+        PathBuf,
+        lint::Level,
+        WasiExecModel,
+        u32,
+        FramePointer,
+        RelocModel,
+        CodeModel,
+        TlsModel,
         InstrumentCoverage,
+        CoverageOptions,
         InstrumentMcount,
         InstrumentMcountOpts,
         InstrumentXRay,
-        LanguageIdentifier,
-        LinkerPluginLto,
-        LlvmTpde,
-        LocationDetail,
-        LtoCli,
+        CrateType,
         MergeFunctions,
-        MirStripDebugInfo,
-        NativeLib,
-        NextSolverConfig,
-        NonZero<usize>,
-        Offload,
         OnBrokenPipe,
-        OptLevel,
-        OutFileName,
-        OutputType,
-        PackCoroutineLayout,
         PanicStrategy,
-        PatchableFunctionEntry,
-        PointerAuthOption,
-        Polonius,
-        RelocModel,
         RelroLevel,
-        RemapPathScopeComponents,
-        ResolveDocLinks,
-        RustcVersion,
+        OptLevel,
+        LtoCli,
+        DebugInfo,
+        DebugInfoCompression,
+        MirStripDebugInfo,
+        CollapseMacroDebuginfo,
+        UnstableFeatures,
+        NativeLib,
         SanitizerSet,
-        SourceFileHashAlgorithm,
+        CFGuard,
+        CFProtection,
+        TargetTuple,
+        Edition,
+        LinkerPluginLto,
+        ResolveDocLinks,
         SplitDebuginfo,
         SplitDwarfKind,
         StackProtector,
-        String,
         SwitchWithOptPath,
         SymbolManglingVersion,
         SymbolVisibility,
-        TargetTuple,
-        TlsModel,
-        UnstableFeatures,
-        WasiExecModel,
-        bool,
-        lint::Level,
-        u32,
-        u64,
-        usize,
-        // tidy-alphabetical-end
+        RemapPathScopeComponents,
+        SourceFileHashAlgorithm,
+        OutFileName,
+        OutputType,
+        RealFileName,
+        LocationDetail,
+        FmtDebug,
+        BranchProtection,
+        LanguageIdentifier,
+        NextSolverConfig,
+        PatchableFunctionEntry,
+        Polonius,
+        InliningThreshold,
+        FunctionReturn,
+        Align,
+        CodegenRetagOptions,
+        RustcVersion,
+        PointerAuthOption,
     );
 
     impl<T1, T2> DepTrackingHash for (T1, T2)
@@ -3432,28 +3541,6 @@ pub(crate) mod dep_tracking {
                     DepTrackingHash::hash(val, hasher, error_format, for_crate_hash);
                 }
             }
-        }
-    }
-
-    impl DepTrackingHash for PathBuf {
-        fn hash(
-            &self,
-            hasher: &mut StableHasher,
-            _error_format: ErrorOutputType,
-            _for_crate_hash: bool,
-        ) {
-            self.stable_hash(&mut DummyStableHashCtxt, hasher);
-        }
-    }
-
-    impl DepTrackingHash for RealFileName {
-        fn hash(
-            &self,
-            hasher: &mut StableHasher,
-            _error_format: ErrorOutputType,
-            _for_crate_hash: bool,
-        ) {
-            self.stable_hash(&mut DummyStableHashCtxt, hasher);
         }
     }
 

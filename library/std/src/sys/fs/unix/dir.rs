@@ -4,16 +4,16 @@ cfg_select! {
     not(any(
         all(target_os = "linux", not(target_env = "musl")),
         target_os = "l4re",
+        target_os = "android",
         target_os = "hurd",
     )) => {
-        use libc::{fstatat as fstatat64, openat as openat64};
+        use libc::{open as open64, openat as openat64};
     }
     _ => {
-        use libc::{fstatat64, openat64};
+        use libc::{open64, openat64};
     }
 }
 
-use super::{open64, stat64};
 use crate::ffi::CStr;
 use crate::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 #[cfg(target_family = "unix")]
@@ -26,16 +26,17 @@ use crate::sys::fs::OpenOptions;
 use crate::sys::fs::unix::{File, FileAttr, debug_path_fd};
 use crate::sys::helpers::run_path_with_cstr;
 use crate::sys::{AsInner, FromInner, IntoInner, cvt, cvt_r};
-use crate::{fmt, fs, io, mem};
+use crate::{fmt, fs, io};
 
-const TRAVERSE_DIRECTORY: i32 = cfg_select! {
-    any(target_os = "freebsd", target_os = "aix") => libc::O_EXEC,
-    any(target_os = "linux", target_os = "android", target_os = "l4re") => libc::O_PATH,
-    target_os = "illumos" => libc::O_SEARCH,
-    _ => libc::O_RDONLY,
-};
+const TRAVERSE_DIRECTORY: i32 =
+    cfg_select! {
+        any(target_os = "freebsd", target_os = "aix") => libc::O_EXEC,
+        any(target_os = "linux", target_os = "android", target_os = "l4re") => libc::O_PATH,
+        target_os = "illumos" => libc::O_SEARCH,
+        _ => libc::O_RDONLY,
+    };
 
-pub struct Dir(pub(super) OwnedFd);
+pub struct Dir(OwnedFd);
 
 impl Dir {
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<Self> {
@@ -56,10 +57,10 @@ impl Dir {
             .map(File)
     }
 
-    pub fn self_metadata(&self) -> io::Result<FileAttr> {
+    pub fn metadata(&self) -> io::Result<FileAttr> {
         // Reuse the implementation for files, which should work for all FDs.
         let fd = self.0.as_raw_fd();
-        let f = mem::ManuallyDrop::new(File(
+        let f = core::mem::ManuallyDrop::new(File(
             // SAFETY: we borrowed `self` so the FD will not be closed while this function runs.
             unsafe { FileDesc::from_raw_fd(fd) },
         ));
@@ -67,7 +68,7 @@ impl Dir {
     }
 
     pub fn remove_file(&self, path: &Path) -> io::Result<()> {
-        run_path_with_cstr(path, &|path| self.remove_c(path, /* remove_dir */ false))
+        run_path_with_cstr(path, &|path| self.remove_c(path, false))
     }
 
     pub fn rename(&self, from: &Path, to_dir: &Self, to: &Path) -> io::Result<()> {
@@ -85,21 +86,15 @@ impl Dir {
     }
 
     pub fn remove_dir(&self, path: &Path) -> io::Result<()> {
-        run_path_with_cstr(path, &|path| self.remove_c(path, /* remove_dir */ true))
-    }
-
-    pub fn metadata(&self, path: &Path) -> io::Result<FileAttr> {
-        run_path_with_cstr(path, &|path| {
-            self.metadata_c(path, /* symlink_nofollow */ false)
-        })
-    }
-
-    pub fn symlink_metadata(&self, path: &Path) -> io::Result<FileAttr> {
-        run_path_with_cstr(path, &|path| self.metadata_c(path, /* symlink_nofollow */ true))
+        run_path_with_cstr(path, &|path| self.remove_c(path, true))
     }
 
     fn open_with_c(path: &CStr, opts: &OpenOptions) -> io::Result<Self> {
-        let flags = libc::O_CLOEXEC | libc::O_DIRECTORY | opts.get_open_flags()?;
+        let flags = libc::O_CLOEXEC
+            | libc::O_DIRECTORY
+            | opts.get_access_mode()?
+            | opts.get_creation_mode()?
+            | (opts.custom_flags as c_int & !libc::O_ACCMODE);
         let fd = cvt_r(|| unsafe { open64(path.as_ptr(), flags, opts.mode as c_int) })?;
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
@@ -116,7 +111,11 @@ impl Dir {
         opts: &OpenOptions,
         extra_flags: c_int,
     ) -> io::Result<OwnedFd> {
-        let flags = libc::O_CLOEXEC | opts.get_open_flags()? | extra_flags;
+        let flags = libc::O_CLOEXEC
+            | opts.get_access_mode()?
+            | opts.get_creation_mode()?
+            | (opts.custom_flags as c_int & !libc::O_ACCMODE)
+            | extra_flags;
         let fd = cvt_r(|| unsafe {
             openat64(self.0.as_raw_fd(), path.as_ptr(), flags, opts.mode as c_int)
         })?;
@@ -143,26 +142,6 @@ impl Dir {
 
     fn create_dir_c(&self, path: &CStr) -> io::Result<()> {
         cvt(unsafe { mkdirat(self.0.as_raw_fd(), path.as_ptr(), 0o777) }).map(|_| ())
-    }
-
-    pub(super) fn metadata_c(&self, path: &CStr, symlink_nofollow: bool) -> io::Result<FileAttr> {
-        let fd = self.0.as_raw_fd();
-        let flag = if symlink_nofollow { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
-
-        cfg_has_statx! {
-            if let Some(ret) = unsafe { super::try_statx(
-                fd,
-                path.as_ptr(),
-                flag | libc::AT_STATX_SYNC_AS_STAT,
-                libc::STATX_BASIC_STATS | libc::STATX_BTIME,
-            ) } {
-                return ret;
-            }
-        }
-
-        let mut stat: stat64 = unsafe { mem::zeroed() };
-        cvt(unsafe { fstatat64(fd, path.as_ptr(), &mut stat, flag) })?;
-        Ok(FileAttr::from_stat64(stat))
     }
 }
 

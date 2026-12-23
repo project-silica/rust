@@ -62,8 +62,7 @@ impl<'tcx> Iterator for Prefixes<'tcx> {
                         | ProjectionElem::Subslice { .. }
                         | ProjectionElem::OpaqueCast { .. }
                         | ProjectionElem::ConstantIndex { .. }
-                        | ProjectionElem::Index(_)
-                        | ProjectionElem::Wrap(_) => {
+                        | ProjectionElem::Index(_) => {
                             cursor = cursor_base;
                         }
                         ProjectionElem::PhantomDeref => {

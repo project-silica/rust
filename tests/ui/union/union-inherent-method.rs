@@ -1,4 +1,5 @@
 //@ run-pass
+//@ reference: items.impl.inherent.associated-items.allowed-items
 
 union U {
     a: u8,
@@ -12,6 +13,3 @@ fn main() {
     let u = U { a: 10 };
     assert_eq!(u.method(), 10);
 }
-
-//@ reference: items.impl.inherent.allowed-items
-//@ reference: items.union.ref.use

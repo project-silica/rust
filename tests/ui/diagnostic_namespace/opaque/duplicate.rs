@@ -3,7 +3,7 @@
 #![deny(unused_attributes)]
 #[diagnostic::opaque]
 #[diagnostic::opaque]
-//~^ERROR duplicate `diagnostic::opaque` attributes
+//~^ERROR unused attribute
 macro_rules! m {
-    () => {};
+    () => {}
 }

@@ -29,12 +29,13 @@ stdenv.mkDerivation (self: {
   dontUnpack = true;
 
   nativeBuildInputs = [
+    rustc
     makeBinaryWrapper
   ];
 
   env.PYTHON = python3.interpreter;
   buildPhase = ''
-    ${rustc}/bin/rustc -Copt-level=3 --crate-name x $src --out-dir $unwrapped/bin
+    rustc -Copt-level=3 --crate-name x $src --out-dir $unwrapped/bin
   '';
 
   installPhase =

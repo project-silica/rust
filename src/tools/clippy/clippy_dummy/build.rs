@@ -1,15 +1,14 @@
-use std::process::ExitCode;
 use term::color::{GREEN, RED, WHITE};
 use term::{Attr, Error, Result};
 
-fn main() -> ExitCode {
+fn main() {
     if foo().is_err() {
         eprintln!(
             "error: Clippy is no longer available via crates.io\n\n\
              help: please run `rustup component add clippy` instead"
         );
     }
-    ExitCode::FAILURE
+    std::process::exit(1);
 }
 
 fn foo() -> Result<()> {

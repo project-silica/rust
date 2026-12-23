@@ -1,3 +1,3 @@
 fn foo() {
-    k#asm("", fn = const 0);
+    builtin # asm("", fn = const 0);
 }

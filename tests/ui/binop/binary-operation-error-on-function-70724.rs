@@ -5,7 +5,7 @@ fn a() -> i32 {
 
 pub fn main() {
     assert_eq!(a, 0);
-    //~^ ERROR cannot compare
+    //~^ ERROR binary operation `==` cannot
     //~| ERROR mismatched types
     //~| ERROR doesn't implement
 }

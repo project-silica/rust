@@ -15,12 +15,13 @@ fn main() {
     /// line3
     foo!();
 
+    // Even invalid doc attributes should emit the warning.
     #[doc = {
         let a = 1;
         let b = 1;
         let sum = a + b;
         assert_eq!(sum, 2);
     }]
-    //~^^^^^^ ERROR attribute value must be a literal
+    //~^^^^^^ ERROR: unused doc comment
     foo!();
 }

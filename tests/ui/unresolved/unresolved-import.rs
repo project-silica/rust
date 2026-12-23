@@ -1,13 +1,9 @@
 //@ edition:2015
-//@ run-rustfix
-
-#![allow(unused_imports, dead_code)]
-
-use foo::beans;
+use foo::bar;
 //~^ ERROR unresolved import `foo` [E0432]
-//~| NOTE could not find `foo` in the crate root
-//~| HELP a module with a similar name exists
-//~| SUGGESTION food
+//~| NOTE use of unresolved module or unlinked crate `foo`
+//~| HELP you might be missing a crate named `foo`
+//~| SUGGESTION extern crate foo;
 
 use bar::Baz as x;
 //~^ ERROR unresolved import `bar::Baz` [E0432]

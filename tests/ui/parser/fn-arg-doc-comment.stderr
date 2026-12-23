@@ -4,21 +4,17 @@ error: attributes cannot be applied to types
 LL | fn bar(id: #[allow(dead_code)] i32) {}
    |            ^^^^^^^^^^^^^^^^^^^ attributes are not allowed here
 
-error: unused doc comment
+error: documentation comments cannot be applied to function parameters
   --> $DIR/fn-arg-doc-comment.rs:2:5
    |
 LL |     /// Comment
-   |     ^^^^^^^^^^^ rustdoc does not generate documentation for function params
-   |
-   = help: use `//` for a plain comment
+   |     ^^^^^^^^^^^ doc comments are not allowed here
 
-error: unused doc comment
+error: documentation comments cannot be applied to function parameters
   --> $DIR/fn-arg-doc-comment.rs:6:5
    |
 LL |     /// Other
-   |     ^^^^^^^^^ rustdoc does not generate documentation for function params
-   |
-   = help: use `//` for a plain comment
+   |     ^^^^^^^^^ doc comments are not allowed here
 
 error[E0308]: arguments to this function are incorrect
   --> $DIR/fn-arg-doc-comment.rs:19:5

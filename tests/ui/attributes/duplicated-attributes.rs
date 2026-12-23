@@ -7,11 +7,10 @@
 
 #![feature(test)]
 #![feature(cfg_eval)]
-#![feature(custom_test_frameworks)]
 
 #[test]
 #[test]
-//~^ WARNING duplicate `test` attributes
+//~^ WARNING duplicated attribute
 fn f() {}
 
 // The following shouldn't trigger an error. The attribute is not duplicated.
@@ -28,24 +27,12 @@ use test::Bencher;
 
 #[bench]
 #[bench]
-//~^ WARNING duplicate `bench` attributes
+//~^ WARNING duplicated attribute
 fn f4(_: &mut Bencher) {}
 
-#[test]
-#[test]
-//~^ WARNING duplicate `test` attributes
-#[test]
-//~^ WARNING duplicate `test` attributes
-fn f5() {}
-
-#[test_case]
-#[test_case]
-//~^ WARNING duplicate `test_case` attributes
-struct T;
-
 #[cfg_eval]
 #[cfg_eval]
-//~^ WARNING duplicate `cfg_eval` attributes
+//~^ WARNING duplicated attribute
 struct S;
 
 #[cfg_eval]

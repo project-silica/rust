@@ -20,8 +20,7 @@ use proc_macro_api::{
         },
         reject_subrequests,
     },
-    flat::SpanDataIndexMap,
-    legacy_protocol::msg::{PanicMessage, ServerConfig, SpanMode},
+    legacy_protocol::msg::{PanicMessage, ServerConfig, SpanDataIndexMap, SpanMode},
     version::CURRENT_API_VERSION,
 };
 

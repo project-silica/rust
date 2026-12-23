@@ -11,7 +11,6 @@ use crate::os::windows::io::{AsHandle, BorrowedHandle};
 use crate::os::windows::prelude::*;
 use crate::path::{Path, PathBuf};
 use crate::sync::Arc;
-pub use crate::sys::fs::common::{ExtraHomeDirs, ExtraMediaDirs};
 use crate::sys::handle::Handle;
 use crate::sys::pal::api::{self, WinError, set_file_information_by_handle};
 use crate::sys::pal::{IoResult, fill_utf16_buf, to_u16s, truncate_utf16_at_nul};
@@ -80,7 +79,6 @@ pub struct OpenOptions {
     truncate: bool,
     create: bool,
     create_new: bool,
-    pub(super) nofollow: bool,
     // system-specific
     custom_flags: u32,
     access_mode: Option<u32>,
@@ -113,15 +111,6 @@ impl fmt::Debug for c::FILETIME {
 
 #[derive(Debug)]
 pub struct DirBuilder;
-
-impl ReadDir {
-    pub fn dir(&self) -> io::Result<Dir> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        // FIXME: use race-free handle-based approach instead.
-        Dir::open(&self.root, &options)
-    }
-}
 
 impl fmt::Debug for ReadDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -215,7 +204,6 @@ impl OpenOptions {
             truncate: false,
             create: false,
             create_new: false,
-            nofollow: false,
             // system-specific
             custom_flags: 0,
             access_mode: None,
@@ -245,9 +233,6 @@ impl OpenOptions {
     }
     pub fn create_new(&mut self, create_new: bool) {
         self.create_new = create_new;
-    }
-    pub fn nofollow(&mut self, nofollow: bool) {
-        self.nofollow = nofollow;
     }
 
     pub fn custom_flags(&mut self, flags: u32) {
@@ -284,12 +269,12 @@ impl OpenOptions {
 
         match (self.read, self.write, self.append) {
             (_, false, false) if self.truncate || self.create || self.create_new => {
-                Err(io::const_error!(
+                Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "creating or truncating a file requires write or append access",
                 ))
             }
-            (_, _, true) if self.truncate && !self.create_new => Err(io::const_error!(
+            (_, _, true) if self.truncate && !self.create_new => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "append and truncate cannot both be enabled",
             )),
@@ -298,7 +283,7 @@ impl OpenOptions {
             (true, true, false) => Ok(c::GENERIC_READ | c::GENERIC_WRITE),
             (false, _, true) => Ok(c::FILE_GENERIC_WRITE & !c::FILE_WRITE_DATA),
             (true, _, true) => Ok(c::GENERIC_READ | (c::FILE_GENERIC_WRITE & !c::FILE_WRITE_DATA)),
-            (false, false, false) => Err(io::const_error!(
+            (false, false, false) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "must specify at least one of read, write, or append access",
             )),
@@ -329,9 +314,7 @@ impl OpenOptions {
         self.custom_flags
             | self.attributes
             | self.security_qos_flags
-            // By default, on Windows, CREATE_NEW would follow a symlink and create what it points
-            // to. Prevent that from happening.
-            | if self.nofollow || self.create_new { c::FILE_FLAG_OPEN_REPARSE_POINT } else { 0 }
+            | if self.create_new { c::FILE_FLAG_OPEN_REPARSE_POINT } else { 0 }
     }
 }
 
@@ -362,49 +345,40 @@ impl File {
             )
         };
         let handle = unsafe { HandleOrInvalid::from_raw_handle(handle) };
-        let Ok(handle) = OwnedHandle::try_from(handle) else {
-            return Err(Error::last_os_error());
-        };
-        if opts.freeze_last_access_time || opts.freeze_last_write_time {
-            let file_time = c::FILETIME { dwLowDateTime: 0xFFFFFFFF, dwHighDateTime: 0xFFFFFFFF };
-            cvt(unsafe {
-                c::SetFileTime(
-                    handle.as_raw_handle(),
-                    core::ptr::null(),
-                    if opts.freeze_last_access_time { &file_time } else { core::ptr::null() },
-                    if opts.freeze_last_write_time { &file_time } else { core::ptr::null() },
-                )
-            })?;
-        }
-        // Manual truncation. See #115745.
-        if opts.truncate
-            && creation == c::OPEN_ALWAYS
-            && api::get_last_error() == WinError::ALREADY_EXISTS
-        {
-            // This first tries `FileAllocationInfo` but falls back to
-            // `FileEndOfFileInfo` in order to support WINE.
-            // If WINE gains support for FileAllocationInfo, we should
-            // remove the fallback.
-            let alloc = c::FILE_ALLOCATION_INFO { AllocationSize: 0 };
-            set_file_information_by_handle(handle.as_raw_handle(), &alloc)
-                .or_else(|_| {
-                    let eof = c::FILE_END_OF_FILE_INFO { EndOfFile: 0 };
-                    set_file_information_by_handle(handle.as_raw_handle(), &eof)
-                })
-                .io_result()?;
-        }
-        let file = File { handle: Handle::from_inner(handle) };
-        if opts.nofollow {
-            // The flag we set just means we open the reparse point, but `nofollow` says
-            // we have to fail if it was a symlink.
-            if file.file_attr()?.file_type().is_symlink() {
-                return Err(io::const_error!(
-                    io::ErrorKind::FilesystemLoop,
-                    "opening a symlink in nofollow mode"
-                ));
+        if let Ok(handle) = OwnedHandle::try_from(handle) {
+            if opts.freeze_last_access_time || opts.freeze_last_write_time {
+                let file_time =
+                    c::FILETIME { dwLowDateTime: 0xFFFFFFFF, dwHighDateTime: 0xFFFFFFFF };
+                cvt(unsafe {
+                    c::SetFileTime(
+                        handle.as_raw_handle(),
+                        core::ptr::null(),
+                        if opts.freeze_last_access_time { &file_time } else { core::ptr::null() },
+                        if opts.freeze_last_write_time { &file_time } else { core::ptr::null() },
+                    )
+                })?;
             }
+            // Manual truncation. See #115745.
+            if opts.truncate
+                && creation == c::OPEN_ALWAYS
+                && api::get_last_error() == WinError::ALREADY_EXISTS
+            {
+                // This first tries `FileAllocationInfo` but falls back to
+                // `FileEndOfFileInfo` in order to support WINE.
+                // If WINE gains support for FileAllocationInfo, we should
+                // remove the fallback.
+                let alloc = c::FILE_ALLOCATION_INFO { AllocationSize: 0 };
+                set_file_information_by_handle(handle.as_raw_handle(), &alloc)
+                    .or_else(|_| {
+                        let eof = c::FILE_END_OF_FILE_INFO { EndOfFile: 0 };
+                        set_file_information_by_handle(handle.as_raw_handle(), &eof)
+                    })
+                    .io_result()?;
+            }
+            Ok(File { handle: Handle::from_inner(handle) })
+        } else {
+            Err(Error::last_os_error())
         }
-        Ok(file)
     }
 
     pub fn fsync(&self) -> io::Result<()> {
@@ -733,7 +707,7 @@ impl File {
     fn readlink(&self) -> io::Result<PathBuf> {
         let mut space =
             Align8([MaybeUninit::<u8>::uninit(); c::MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize]);
-        let (bytes, buf) = self.reparse_point(&mut space)?;
+        let (_bytes, buf) = self.reparse_point(&mut space)?;
         unsafe {
             let (path_buffer, subst_off, subst_len, relative) = match (*buf).ReparseTag {
                 c::IO_REPARSE_TAG_SYMLINK => {
@@ -763,17 +737,6 @@ impl File {
                     ));
                 }
             };
-            // Check that the reparse point offsets and length stay within the data that
-            // was actually returned, before the slice is built from them. This keeps
-            // malformed filesystem data from causing an out-of-bounds access.
-            let path_offset = path_buffer.addr() - buf.addr();
-            let end = path_offset + (subst_off as usize * 2) + (subst_len as usize * 2);
-            if end > bytes as usize {
-                return Err(io::const_error!(
-                    io::ErrorKind::Uncategorized,
-                    "Invalid reparse point data",
-                ));
-            }
             let subst_ptr = path_buffer.add(subst_off.into());
             let subst = slice::from_raw_parts_mut(subst_ptr, subst_len as usize);
             // Absolute paths start with an NT internal namespace prefix `\??\`
@@ -898,7 +861,6 @@ impl File {
     /// `restart` is set to `true`.
     ///
     /// The returned bool indicates if there are more entries or not.
-    /// You must only iterate the buffer if this returned `true`!
     /// It is an error if `self` is not a directory.
     ///
     /// # Symlinks and other reparse points
@@ -920,8 +882,6 @@ impl File {
                 buffer.capacity() as _,
             );
             if result == 0 {
-                // Apparently ERROR_NO_MORE_FILES also means that the buffer is empty / was left
-                // unchanged. FIXME: find docs that say this.
                 let err = api::get_last_error();
                 if err.code == c::ERROR_NO_MORE_FILES { Ok(false) } else { Err(err) }
             } else {
@@ -991,8 +951,8 @@ impl<'a> Iterator for DirBuffIter<'a> {
             // While this is guaranteed to be aligned in documentation for
             // https://docs.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_both_dir_info
             // it does not seem that reality is so kind, and assuming this
-            // caused crashes in some cases (https://github.com/rust-lang/rust/issues/104530).
-            // Presumably, this can be blamed on buggy filesystem drivers, but who knows.
+            // caused crashes in some cases (https://github.com/rust-lang/rust/issues/104530)
+            // presumably, this can be blamed on buggy filesystem drivers, but who knows.
             let next_entry = (&raw const (*info).NextEntryOffset).read_unaligned() as usize;
             let length = (&raw const (*info).FileNameLength).read_unaligned() as usize;
             let attrs = (&raw const (*info).FileAttributes).read_unaligned();
@@ -1342,8 +1302,8 @@ pub fn unlink(path: &WCStr) -> io::Result<()> {
     }
 }
 
-fn rename_inner(old: &WCStr, new: &WCStr, move_flags: u32, rename_flags: u32) -> io::Result<()> {
-    if unsafe { c::MoveFileExW(old.as_ptr(), new.as_ptr(), move_flags) } == 0 {
+pub fn rename(old: &WCStr, new: &WCStr) -> io::Result<()> {
+    if unsafe { c::MoveFileExW(old.as_ptr(), new.as_ptr(), c::MOVEFILE_REPLACE_EXISTING) } == 0 {
         let err = api::get_last_error();
         // if `MoveFileExW` fails with ERROR_ACCESS_DENIED then try to move
         // the file while ignoring the readonly attribute.
@@ -1375,8 +1335,10 @@ fn rename_inner(old: &WCStr, new: &WCStr, move_flags: u32, rename_flags: u32) ->
                     return Err(io::ErrorKind::OutOfMemory.into());
                 }
 
-                (&raw mut (*file_rename_info).Anonymous)
-                    .write(c::FILE_RENAME_INFO_0 { Flags: rename_flags });
+                (&raw mut (*file_rename_info).Anonymous).write(c::FILE_RENAME_INFO_0 {
+                    Flags: c::FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+                        | c::FILE_RENAME_FLAG_POSIX_SEMANTICS,
+                });
 
                 (&raw mut (*file_rename_info).RootDirectory).write(ptr::null_mut());
                 // Don't include the NULL in the size
@@ -1409,21 +1371,6 @@ fn rename_inner(old: &WCStr, new: &WCStr, move_flags: u32, rename_flags: u32) ->
         }
     }
     Ok(())
-}
-
-pub fn rename(old: &WCStr, new: &WCStr) -> io::Result<()> {
-    rename_inner(
-        old,
-        new,
-        c::MOVEFILE_REPLACE_EXISTING,
-        c::FILE_RENAME_FLAG_REPLACE_IF_EXISTS | c::FILE_RENAME_FLAG_POSIX_SEMANTICS,
-    )
-}
-
-pub fn rename_noreplace(old: &WCStr, new: &WCStr) -> io::Result<()> {
-    // Without `MOVEFILE_REPLACE_EXISTING`, `MoveFileExW` fails if the destination
-    // exists.
-    rename_inner(old, new, 0, c::FILE_RENAME_FLAG_POSIX_SEMANTICS)
 }
 
 pub fn rmdir(p: &WCStr) -> io::Result<()> {
@@ -1507,9 +1454,7 @@ pub fn link(_original: &WCStr, _link: &WCStr) -> io::Result<()> {
 pub fn stat(path: &WCStr) -> io::Result<FileAttr> {
     match metadata(path, ReparsePoint::Follow) {
         Err(err) if err.raw_os_error() == Some(c::ERROR_CANT_ACCESS_FILE as i32) => {
-            // Fallback to opening reparse points when following fails. Needed for UNIX domain
-            // sockets. See <https://github.com/rust-lang/rust/issues/109106>.
-            if let Ok(attrs) = metadata(path, ReparsePoint::Open) {
+            if let Ok(attrs) = lstat(path) {
                 if !attrs.file_type().is_symlink() {
                     return Ok(attrs);
                 }

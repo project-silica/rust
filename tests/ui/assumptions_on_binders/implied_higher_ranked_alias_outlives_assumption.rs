@@ -1,4 +1,4 @@
-//@ compile-flags: -Zassumptions-on-binders -Znext-solver=globally
+//@ compile-flags: -Zassumptions-on-binders
 //@ check-pass
 
 #![feature(generic_const_items)]

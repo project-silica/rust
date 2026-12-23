@@ -13,7 +13,6 @@
 //!    --resource-suffix flag and are emitted when --emit-type is empty (default)
 //!    or contains "html-non-static-files".
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -29,6 +28,7 @@ use indexmap::IndexMap;
 use rustc_ast::join_path_syms;
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap, FxIndexSet};
 use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::fast_reject::DeepRejectCtxt;
 use rustc_session::Session;
 use rustc_span::Symbol;
 use rustc_span::def_id::DefId;
@@ -37,7 +37,6 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
 
 use super::{Context, RenderMode, collect_paths_for_type, ensure_trailing_slash};
-use crate::clean::types::impl_may_apply_to_type_alias;
 use crate::clean::{Crate, Item, ItemId, ItemKind};
 use crate::config::{EmitType, PathToParts, RenderOptions, ShouldMerge};
 use crate::docfs::PathError;
@@ -66,29 +65,29 @@ pub(crate) fn write_shared(
     tcx: TyCtxt<'_>,
 ) -> Result<(), Error> {
     // NOTE(EtomicBomb): I don't think we need sync here because no read-after-write?
-    cx.fs.set_sync_only(true);
+    cx.shared.fs.set_sync_only(true);
     let lock_file = cx.dst.join(".lock");
     // Write shared runs within a flock; disable thread dispatching of IO temporarily.
     let _lock = try_err!(flock::Lock::new(&lock_file), &lock_file);
 
-    let search_index =
-        build_index(krate, &mut cx.cache, tcx, &cx.dst, &cx.resource_suffix, &opt.should_merge)?;
+    let search_index = build_index(
+        krate,
+        &mut cx.shared.cache,
+        tcx,
+        &cx.dst,
+        &cx.shared.resource_suffix,
+        &opt.should_merge,
+    )?;
 
-    let crate_name = krate.name(cx.tcx);
-    let crate_name = crate_name.as_str(); // e.g. rand
+    let crate_name = krate.name(cx.tcx());
+    let crate_name = crate_name.as_str(); // rand
     let crate_name_json = OrderedJson::serialize(crate_name).unwrap(); // "rand"
-    let all_crates_entry_json = OrderedJson::serialize(AllCratesEntry {
-        heading: Cow::Borrowed(&opt.crate_list_heading),
-        crate_name: Cow::Borrowed(crate_name),
-    })
-    .unwrap(); // e.g. {"c":"rand","h":"Some User-Specified Heading"}
-
-    let external_crates = hack_get_external_crate_names(&cx.dst, &cx.resource_suffix)?;
+    let external_crates = hack_get_external_crate_names(&cx.dst, &cx.shared.resource_suffix)?;
     let info = CrateInfo {
         version: CrateInfoVersion::V2,
         src_files_js: SourcesPart::get(cx, &crate_name_json)?,
         search_index,
-        all_crates: AllCratesPart::get(all_crates_entry_json, &cx.resource_suffix)?,
+        all_crates: AllCratesPart::get(crate_name_json.clone(), &cx.shared.resource_suffix)?,
         crates_index: CratesIndexPart::get(crate_name, &external_crates)?,
         trait_impl: TraitAliasPart::get(cx, &crate_name_json)?,
         type_impl: TypeAliasPart::get(cx, krate, &crate_name_json)?,
@@ -112,16 +111,16 @@ pub(crate) fn write_shared(
             &crates,
             &cx.dst,
             opt,
-            &cx.style_files,
-            cx.layout.css_file_extension.as_deref(),
-            &cx.resource_suffix,
+            &cx.shared.style_files,
+            cx.shared.layout.css_file_extension.as_deref(),
+            &cx.shared.resource_suffix,
             cx.info.include_sources,
-            &cx.layout,
+            &cx.shared.layout,
             cx.sess(),
         )?;
     }
 
-    cx.fs.set_sync_only(false);
+    cx.shared.fs.set_sync_only(false);
     Ok(())
 }
 
@@ -490,19 +489,6 @@ impl AllCratesPart {
     }
 }
 
-/// Type of a serialized entry in the [`AllCratesPart`] JSON.
-#[derive(Serialize, Deserialize, Clone, Default, Debug)]
-struct AllCratesEntry<'a> {
-    #[serde(rename = "c")]
-    crate_name: Cow<'a, str>,
-
-    /// If non-absent and non-empty, is the name of a section heading in the crate sidebar.
-    #[serde(rename = "h")]
-    #[serde(default)]
-    #[serde(skip_serializing_if = "str::is_empty")]
-    heading: Cow<'a, str>,
-}
-
 /// Reads `crates.js`, which seems like the best
 /// place to obtain the list of externally documented crates if the index
 /// page was disabled when documenting the deps.
@@ -523,11 +509,9 @@ fn hack_get_external_crate_names(
     if let Some(start) = content.find('[')
         && let Some(end) = content[start..].find(']')
     {
-        let content: Vec<AllCratesEntry<'static>> =
+        let content: Vec<String> =
             try_err!(serde_json::from_str(&content[start..=start + end]), &path);
-        let crate_names: Vec<String> =
-            content.into_iter().map(|entry| entry.crate_name.into_owned()).collect();
-        Ok(crate_names)
+        Ok(content)
     } else {
         Err(Error::new("could not find crates list in crates.js", path))
     }
@@ -607,16 +591,12 @@ impl SourcesPart {
 
     fn get(cx: &Context<'_>, crate_name: &OrderedJson) -> Result<PartsAndLocations<Self>, Error> {
         let hierarchy = Rc::new(Hierarchy::default());
-        cx.local_sources
+        cx.shared
+            .local_sources
             .iter()
-            .filter_map(|(local, href)| {
-                // Only include files under the local source root, but use their
-                // remapped paths so the sidebar links to the emitted source pages.
-                local.strip_prefix(&cx.local_src_root).ok()?;
-                href.strip_suffix(".html").map(Path::new)
-            })
+            .filter_map(|p| p.0.strip_prefix(&cx.shared.src_root).ok())
             .for_each(|source| hierarchy.add_path(source));
-        let path = suffix_path("src-files.js", &cx.resource_suffix);
+        let path = suffix_path("src-files.js", &cx.shared.resource_suffix);
         let hierarchy = hierarchy.to_json_string();
         let part = OrderedJson::array_unsorted([crate_name, &hierarchy]);
         let part = EscapedJson::from(part);
@@ -752,7 +732,7 @@ impl TypeAliasPart {
                             let provided_methods;
                             let assoc_link = if let Some(target_trait_did) = target_trait_did {
                                 provided_methods =
-                                    impl_.inner_impl().provided_trait_methods(cx.tcx);
+                                    impl_.inner_impl().provided_trait_methods(cx.tcx());
                                 AssocItemLink::GotoSource(
                                     ItemId::DefId(target_trait_did),
                                     &provided_methods,
@@ -841,7 +821,7 @@ impl TraitAliasPart {
         cx: &Context<'_>,
         crate_name_json: &OrderedJson,
     ) -> Result<PartsAndLocations<Self>, Error> {
-        let cache = &cx.cache;
+        let cache = &cx.shared.cache;
         let mut path_parts = PartsAndLocations::default();
         // Update the list of all implementors for traits
         // <https://github.com/search?q=repo%3Arust-lang%2Frust+[RUSTDOCIMPL]+trait.impl&type=code>
@@ -915,8 +895,14 @@ impl TraitAliasPart {
             // for any value of `B`, because `!` is less than any identifier-starting char.
             implementors.sort_unstable_by(|a, b| compare_names(&a.cmp_text, &b.cmp_text));
 
-            path_parts
-                .push(path, OrderedJson::serialize((crate_name_json, &implementors)).unwrap());
+            let part = OrderedJson::array_unsorted(
+                implementors
+                    .iter()
+                    .map(OrderedJson::serialize)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            );
+            path_parts.push(path, OrderedJson::array_unsorted([crate_name_json, &part]));
         }
         Ok(path_parts)
     }
@@ -999,8 +985,8 @@ struct AliasedTypeImpl<'cache, 'item> {
 impl<'item> DocVisitor<'item> for TypeImplCollector<'_, '_, 'item> {
     fn visit_item(&mut self, it: &'item Item) {
         self.visit_item_recur(it);
-        let cache = &self.cx.cache;
-        let ItemKind::TypeAlias(ref t) = it.kind else { return };
+        let cache = &self.cx.shared.cache;
+        let ItemKind::TypeAliasItem(ref t) = it.kind else { return };
         let Some(self_did) = it.item_id.as_def_id() else { return };
         if !self.visited_aliases.insert(self_did) {
             return;
@@ -1029,6 +1015,7 @@ impl<'item> DocVisitor<'item> for TypeImplCollector<'_, '_, 'item> {
         let Some(self_fqp) = cache.exact_paths.get(&self_did).or_else(get_local) else {
             return;
         };
+        let aliased_ty = self.cx.tcx().type_of(self_did).skip_binder();
         // Exclude impls that are directly on this type. They're already in the HTML.
         // Some inlining scenarios can cause there to be two versions of the same
         // impl: one on the type alias and one on the underlying target type.
@@ -1037,8 +1024,15 @@ impl<'item> DocVisitor<'item> for TypeImplCollector<'_, '_, 'item> {
         for (impl_item_id, aliased_type_impl) in &mut aliased_type.impl_ {
             // Only include this impl if it actually unifies with this alias.
             // Synthetic impls are not included; those are also included in the HTML.
+            //
+            // FIXME(checked_type_alias): Once the feature is complete or stable, rewrite this
+            // to use type unification.
+            // Be aware of `tests/rustdoc-html/type-alias/deeply-nested-112515.rs` which might
+            // regress.
             let Some(impl_did) = impl_item_id.as_def_id() else { continue };
-            if !impl_may_apply_to_type_alias(self.cx.tcx, self_did, impl_did) {
+            let for_ty = self.cx.tcx().type_of(impl_did).skip_binder();
+            let reject_cx = DeepRejectCtxt::relate_infer_infer(self.cx.tcx());
+            if !reject_cx.types_may_unify(aliased_ty, for_ty) {
                 continue;
             }
             // Avoid duplicates

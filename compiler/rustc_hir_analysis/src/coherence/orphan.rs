@@ -97,6 +97,12 @@ pub(crate) fn orphan_check_impl(
     );
 
     if tcx.trait_is_auto(trait_def_id) {
+        // Expand free alias types (e.g. lazy type aliases) so that the checks below operate
+        // on the type the alias resolves to rather than the alias itself. Otherwise an impl
+        // whose self type is an alias expanding to an otherwise valid nominal type would be
+        // wrongly rejected, e.g. `unsafe impl Sync for Alias {}` where `type Alias = Local;`.
+        // Expansion also reveals genuinely problematic self types (trait objects, opaque
+        // types, type parameters), so those keep being rejected. See issue #157756.
         let self_ty = tcx.expand_free_alias_tys(trait_ref.self_ty());
 
         // If the impl is in the same crate as the auto-trait, almost anything
@@ -250,9 +256,6 @@ pub(crate) fn orphan_check_impl(
             }
 
             ty::Error(..) => (LocalImpl::Allow, NonlocalImpl::Allow),
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         };
 
         if trait_def_id.is_local() {
@@ -318,7 +321,7 @@ fn orphan_check<'tcx>(
     // (1)  Instantiate all generic params with fresh inference vars.
     let infcx = tcx
         .infer_ctxt()
-        .with_next_trait_solver(true)
+        .with_next_trait_solver(tcx.next_trait_solver_in_coherence())
         .enable_next_solver_overflow_fcw(false)
         .build(TypingMode::Coherence);
     let cause = traits::ObligationCause::dummy();
@@ -368,9 +371,7 @@ fn orphan_check<'tcx>(
                 for (arg, id_arg) in
                     std::iter::zip(args, ty::GenericArgs::identity_for_item(tcx, impl_def_id))
                 {
-                    let _ = infcx.eq_raw(
-                        &cause,
-                        ty::ParamEnv::empty(),
+                    let _ = infcx.at(&cause, ty::ParamEnv::empty()).eq(
                         DefineOpaqueTypes::No,
                         arg,
                         id_arg,
@@ -418,7 +419,7 @@ fn emit_orphan_check_error<'tcx>(
                 let is_foreign =
                     !trait_ref.def_id.is_local() && matches!(is_target_ty, IsFirstInputType::No);
 
-                match ty.kind() {
+                match *ty.kind() {
                     ty::Slice(_) => {
                         if is_foreign {
                             diag.subdiagnostic(diagnostics::OnlyCurrentTraitsForeign { span });
@@ -511,7 +512,7 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for UncoveredTyParamCollector<'_, 'tcx> {
         if !ty.has_type_flags(ty::TypeFlags::HAS_TY_INFER) {
             return;
         }
-        let ty::Infer(ty::TyVar(vid)) = ty.kind() else {
+        let ty::Infer(ty::TyVar(vid)) = *ty.kind() else {
             return ty.super_visit_with(self);
         };
         let origin = self.infcx.type_var_origin(vid);

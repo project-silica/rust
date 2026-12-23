@@ -20,9 +20,10 @@ use rustc_hashes::Hash64;
 use rustc_hir::def_id::DefId;
 use rustc_hir::definitions::{DefPathData, DefPathDataName, DisambiguatedDefPathData};
 use rustc_hir::{CoroutineDesugaring, CoroutineKind, CoroutineSource, Mutability};
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::layout::{IntegerExt, TyAndLayout};
 use rustc_middle::ty::{
-    self, ExistentialProjection, GenericArgKind, GenericArgs, Ty, TyCtxt, Unnormalized,
+    self, ExistentialProjection, GenericArgKind, GenericArgsRef, Ty, TyCtxt, Unnormalized,
 };
 use rustc_span::bug;
 use smallvec::SmallVec;
@@ -59,7 +60,7 @@ fn push_debuginfo_type_name<'tcx>(
     // .natvis visualizers (and perhaps other existing native debuggers?)
     let cpp_like_debuginfo = cpp_like_debuginfo(tcx);
 
-    match t.kind() {
+    match *t.kind() {
         ty::Bool => output.push_str("bool"),
         ty::Char => output.push_str("char"),
         ty::Str => {
@@ -459,9 +460,6 @@ fn push_debuginfo_type_name<'tcx>(
                 t
             );
         }
-
-        // FIXME(scrabsha)
-        ty::View(..) => unimplemented!(),
     }
 
     /// MSVC names enums differently than other platforms so that the debugging visualization
@@ -650,7 +648,7 @@ fn push_unqualified_item_name(
     };
 }
 
-pub fn push_generic_args<'tcx>(tcx: TyCtxt<'tcx>, args: GenericArgs<'tcx>, output: &mut String) {
+pub fn push_generic_args<'tcx>(tcx: TyCtxt<'tcx>, args: GenericArgsRef<'tcx>, output: &mut String) {
     let _prof = tcx.prof.generic_activity("compute_debuginfo_type_name");
     let mut visited = FxHashSet::default();
     push_generic_args_internal(tcx, args, output, &mut visited);
@@ -658,7 +656,7 @@ pub fn push_generic_args<'tcx>(tcx: TyCtxt<'tcx>, args: GenericArgs<'tcx>, outpu
 
 fn push_generic_args_internal<'tcx>(
     tcx: TyCtxt<'tcx>,
-    args: GenericArgs<'tcx>,
+    args: GenericArgsRef<'tcx>,
     output: &mut String,
     visited: &mut FxHashSet<Ty<'tcx>>,
 ) -> bool {
@@ -710,7 +708,7 @@ fn push_debuginfo_const_name<'tcx>(tcx: TyCtxt<'tcx>, ct: ty::Const<'tcx>, outpu
                     let bits = cv
                         .try_to_bits(tcx, ty::TypingEnv::fully_monomorphized())
                         .expect("expected monomorphic const in codegen");
-                    let val = Integer::from_int_ty(&tcx, ity).size().sign_extend(bits) as i128;
+                    let val = Integer::from_int_ty(&tcx, *ity).size().sign_extend(bits) as i128;
                     write!(output, "{val}")
                 }
                 ty::Uint(_) => {
@@ -752,7 +750,7 @@ fn push_debuginfo_const_name<'tcx>(tcx: TyCtxt<'tcx>, ct: ty::Const<'tcx>, outpu
 fn push_closure_or_coroutine_name<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
-    args: GenericArgs<'tcx>,
+    args: GenericArgsRef<'tcx>,
     qualified: bool,
     output: &mut String,
     visited: &mut FxHashSet<Ty<'tcx>>,

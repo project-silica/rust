@@ -1,12 +1,10 @@
-//@ revisions: gate_off gate_on
-//@ dont-require-annotations: HELP
-
-#![cfg_attr(gate_on, feature(core_intrinsics))]
 fn main() {
-    //[gate_on]~^ HELP consider importing this function
+    // Should suggest only `std::mem::transmute`
     let _ = transmute::<usize>();
-    //~^ ERROR cannot find function `transmute` in this scope
+    //~^ ERROR cannot find
 
+    // Should suggest `std::intrinsics::fabs`,
+    // since there is no non-intrinsic to suggest.
     let _ = fabs(1.0);
-    //~^ ERROR cannot find function `fabs` in this scope
+    //~^ ERROR cannot find
 }

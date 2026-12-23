@@ -10,12 +10,13 @@ LL |     crate::m::mac_glob!();
    |     --------------------- in this macro invocation
    |
 note: consider marking `S` as `pub` in the imported module
-  --> $DIR/private-from-decl-macro.rs:10:5
+  --> $DIR/private-from-decl-macro.rs:18:13
    |
-LL | mod m {
+LL |         use crate::m::*;
+   |             ^^^^^^^^^^^
 ...
-LL |     const S: u8 = 0;
-   |     ^^^^^^^^^^^^^^^^
+LL |     crate::m::mac_glob!();
+   |     --------------------- in this macro invocation
 
 error[E0423]: cannot find value `S` in this scope
   --> $DIR/private-from-decl-macro.rs:28:17

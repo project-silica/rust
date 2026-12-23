@@ -1,6 +1,7 @@
 //! Check that pattern types can only have specific base types
 
 #![feature(pattern_types, const_trait_impl, pattern_type_range_trait)]
+#![feature(pattern_type_macro)]
 
 use std::pat::pattern_type;
 

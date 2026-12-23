@@ -9,7 +9,6 @@ fn caller() -> () {
     }
 
     bb1: {
-        _0 = const ();
         return;
     }
 }

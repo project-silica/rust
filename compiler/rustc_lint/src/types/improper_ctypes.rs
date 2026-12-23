@@ -1,19 +1,16 @@
-use std::cell::RefCell;
 use std::iter;
 use std::ops::ControlFlow;
 
 use bitflags::bitflags;
 use rustc_abi::VariantIdx;
-use rustc_attr_ir::LangItem;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_errors::{DiagMessage, msg};
-use rustc_hashes::Hash128;
 use rustc_hir::def::CtorKind;
 use rustc_hir::intravisit::Visitor;
 use rustc_hir::{self as hir, AmbigArg};
-use rustc_lint_defs::{declare_lint, impl_lint_pass};
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty::{
-    self, Adt, AdtDef, AdtKind, GenericArgs, Ty, TyCtxt, TypeSuperVisitable, TypeVisitable,
+    self, Adt, AdtDef, AdtKind, GenericArgsRef, Ty, TyCtxt, TypeSuperVisitable, TypeVisitable,
     TypeVisitableExt, Unnormalized,
 };
 use rustc_span::def_id::LocalDefId;
@@ -49,7 +46,7 @@ declare_lint! {
     /// to resolve it.
     IMPROPER_CTYPES,
     Warn,
-    "proper use of libc types in foreign modules",
+    "proper use of libc types in foreign modules"
 }
 
 declare_lint! {
@@ -76,7 +73,7 @@ declare_lint! {
     /// on how to resolve it.
     IMPROPER_CTYPES_DEFINITIONS,
     Warn,
-    "proper use of libc types in foreign item definitions",
+    "proper use of libc types in foreign item definitions"
 }
 
 declare_lint! {
@@ -131,51 +128,10 @@ declare_lint! {
     /// Thus, a warning is produced for the above struct.
     USES_POWER_ALIGNMENT,
     Warn,
-    "Structs do not follow the power alignment rule under repr(C)",
+    "Structs do not follow the power alignment rule under repr(C)"
 }
 
-/// Remembers types we already checked and found FFI-safe, so we don't check the
-/// same type again every time it shows up in another function.
-/// We only remember "safe" types, never "unsafe" ones. That way we never need to
-/// keep the actual type around, just a fingerprint of it.
-#[derive(Default)]
-pub(crate) struct ImproperCTypesLint {
-    /// A fingerprint of the type, not the type itself. Uses a big 128-bit
-    /// fingerprint (not a smaller 64-bit one) so two different types can't
-    /// accidentally get treated as the same one.
-    known_safe: RefCell<FxHashSet<(Hash128, u8)>>,
-}
-
-impl<'tcx> ImproperCTypesLint {
-    fn cache_key(cx: &LateContext<'tcx>, ty: Ty<'tcx>, flags: RootUseFlags) -> (Hash128, u8) {
-        (cx.tcx.type_id_hash(ty), flags.bits())
-    }
-
-    fn check_ffi_type(
-        &self,
-        cx: &LateContext<'tcx>,
-        ty: Ty<'tcx>,
-        state: VisitorState,
-        span: Span,
-        mode: CItemKind,
-        check: impl FnOnce() -> FfiResult<'tcx>,
-    ) {
-        let key = Self::cache_key(cx, ty, state.root_use_flags);
-        if self.known_safe.borrow().contains(&key) {
-            return;
-        }
-
-        let ffi_res = check();
-
-        if matches!(ffi_res, FfiResult::FfiSafe) {
-            self.known_safe.borrow_mut().insert(key);
-        }
-
-        self.process_ffi_result(cx, span, ffi_res, mode);
-    }
-}
-
-impl_lint_pass!(ImproperCTypesLint => [
+declare_lint_pass!(ImproperCTypesLint => [
     IMPROPER_CTYPES,
     IMPROPER_CTYPES_DEFINITIONS,
     USES_POWER_ALIGNMENT
@@ -574,7 +530,7 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
                     // (mid-retcon-commit-chain comment:)
                     // this is the original fallback behavior, which is wrong
                     if let ty::Adt(def, args) = ty.kind() {
-                        self.visit_struct_or_union(state, ty, def, args)
+                        self.visit_struct_or_union(state, ty, *def, args)
                     } else if cfg!(debug_assertions) {
                         bug!("ImproperCTypes: this retcon commit was badly written")
                     } else {
@@ -618,7 +574,7 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
         ty: Ty<'tcx>,
         def: AdtDef<'tcx>,
         variant: &ty::VariantDef,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
     ) -> FfiResult<'tcx> {
         use FfiResult::*;
 
@@ -673,12 +629,12 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
         state: VisitorState,
         ty: Ty<'tcx>,
         def: AdtDef<'tcx>,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
     ) -> FfiResult<'tcx> {
         debug_assert!(matches!(def.adt_kind(), AdtKind::Struct | AdtKind::Union));
         use FfiResult::*;
 
-        if !def.repr().c() && !def.repr().transparent() && !def.repr().simd() {
+        if !def.repr().c() && !def.repr().transparent() {
             return FfiUnsafe {
                 ty,
                 reason: if def.is_struct() {
@@ -735,7 +691,7 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
         state: VisitorState,
         ty: Ty<'tcx>,
         def: AdtDef<'tcx>,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
     ) -> FfiResult<'tcx> {
         debug_assert!(matches!(def.adt_kind(), AdtKind::Enum));
         use FfiResult::*;
@@ -793,7 +749,7 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
             return FfiSafe;
         }
 
-        match ty.kind() {
+        match *ty.kind() {
             ty::Adt(def, args) => {
                 if let Some(inner_ty) = ty.boxed_ty() {
                     return self.visit_indirection(state, ty, inner_ty, IndirectionKind::Box);
@@ -803,11 +759,6 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
                 }
                 match def.adt_kind() {
                     AdtKind::Struct | AdtKind::Union => {
-                        if tcx.is_lang_item(def.did(), LangItem::PpcF128)
-                            || tcx.is_lang_item(def.did(), LangItem::X87F80)
-                        {
-                            return FfiResult::FfiSafe;
-                        }
                         if let Some(sym::cstring_type | sym::cstr_type) =
                             tcx.get_diagnostic_name(def.did())
                             && !self.base_ty.is_mutable_ptr()
@@ -976,8 +927,6 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
                 help: None,
             },
 
-            ty::Error(_) => FfiSafe,
-
             ty::Param(..)
             | ty::Alias(
                 _,
@@ -988,11 +937,9 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
             )
             | ty::Infer(..)
             | ty::Bound(..)
+            | ty::Error(_)
             | ty::Placeholder(..)
             | ty::FnDef(..) => bug!("unexpected type in foreign function: {:?}", ty),
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1155,11 +1102,9 @@ impl<'tcx> ImproperCTypesLint {
 
     fn check_foreign_static(&mut self, cx: &LateContext<'tcx>, id: hir::OwnerId, span: Span) {
         let ty = cx.tcx.type_of(id).instantiate_identity();
-        let state = VisitorState::static_entry_point();
-        self.check_ffi_type(cx, ty.skip_norm_wip(), state, span, CItemKind::Declaration, || {
-            let mut visitor = ImproperCTypesVisitor::new(cx, ty, CItemKind::Declaration);
-            visitor.check_type(state, ty)
-        });
+        let mut visitor = ImproperCTypesVisitor::new(cx, ty, CItemKind::Declaration);
+        let ffi_res = visitor.check_type(VisitorState::static_entry_point(), ty);
+        self.process_ffi_result(cx, span, ffi_res, CItemKind::Declaration);
     }
 
     /// Check if a function's argument types and result type are "ffi-safe".
@@ -1174,21 +1119,19 @@ impl<'tcx> ImproperCTypesLint {
         let sig = cx.tcx.instantiate_bound_regions_with_erased(sig);
 
         for (input_ty, input_hir) in iter::zip(sig.inputs(), decl.inputs) {
+            let input_ty = Unnormalized::new_wip(*input_ty);
             let state = VisitorState::fn_entry_point(fn_mode, FnPos::Arg);
-            self.check_ffi_type(cx, *input_ty, state, input_hir.span, fn_mode, || {
-                let input_ty = Unnormalized::new_wip(*input_ty);
-                let mut visitor = ImproperCTypesVisitor::new(cx, input_ty, fn_mode);
-                visitor.check_type(state, input_ty)
-            });
+            let mut visitor = ImproperCTypesVisitor::new(cx, input_ty, fn_mode);
+            let ffi_res = visitor.check_type(state, input_ty);
+            self.process_ffi_result(cx, input_hir.span, ffi_res, fn_mode);
         }
 
         if let hir::FnRetTy::Return(ret_hir) = decl.output {
+            let output_ty = Unnormalized::new_wip(sig.output());
             let state = VisitorState::fn_entry_point(fn_mode, FnPos::Ret);
-            self.check_ffi_type(cx, sig.output(), state, ret_hir.span, fn_mode, || {
-                let output_ty = Unnormalized::new_wip(sig.output());
-                let mut visitor = ImproperCTypesVisitor::new(cx, output_ty, fn_mode);
-                visitor.check_type(state, output_ty)
-            });
+            let mut visitor = ImproperCTypesVisitor::new(cx, output_ty, fn_mode);
+            let ffi_res = visitor.check_type(state, output_ty);
+            self.process_ffi_result(cx, ret_hir.span, ffi_res, fn_mode);
         }
     }
 

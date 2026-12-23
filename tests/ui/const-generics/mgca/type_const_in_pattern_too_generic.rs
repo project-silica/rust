@@ -8,7 +8,7 @@ trait Trait {
 
 fn test<T: Trait>() {
     if let <T as Trait>::ASSOC = 1 {}
-    //~^ ERROR constant pattern cannot depend on generic parameters
+    //~^ ERROR could not evaluate constant pattern
 }
 
 fn main() {}

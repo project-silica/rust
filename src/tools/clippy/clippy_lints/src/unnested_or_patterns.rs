@@ -31,11 +31,15 @@ declare_clippy_lint! {
     ///
     /// ### Example
     /// ```no_run
-    /// if let Some(0) | Some(2) = Some(0) {}
+    /// fn main() {
+    ///     if let Some(0) | Some(2) = Some(0) {}
+    /// }
     /// ```
     /// Use instead:
     /// ```no_run
-    /// if let Some(0 | 2) = Some(0) {}
+    /// fn main() {
+    ///     if let Some(0 | 2) = Some(0) {}
+    /// }
     /// ```
     #[clippy::version = "1.46.0"]
     pub UNNESTED_OR_PATTERNS,
@@ -63,8 +67,8 @@ impl EarlyLintPass for UnnestedOrPatterns {
     }
 
     fn check_expr(&mut self, cx: &EarlyContext<'_>, e: &ast::Expr) {
-        if let ast::ExprKind::Let(pat, _, _, _) = &e.kind
-            && self.msrv.meets(msrvs::OR_PATTERNS)
+        if self.msrv.meets(msrvs::OR_PATTERNS)
+            && let ast::ExprKind::Let(pat, _, _, _) = &e.kind
         {
             lint_unnested_or_patterns(cx, pat);
         }

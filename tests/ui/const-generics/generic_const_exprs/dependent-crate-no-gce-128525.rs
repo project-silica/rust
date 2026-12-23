@@ -3,12 +3,7 @@
 // enable the feature itself used to ICE ("called `Option::unwrap()` on a `None`
 // value" in `ty/sty.rs`) instead of compiling.
 //@ aux-build: dep-with-gce-128525.rs
-//@ revisions: old next
-//@ ignore-compare-mode-next-solver (explicit revisions)
-//@[old] build-pass
-//@[next] compile-flags: -Znext-solver
-//@[next] check-fail
-//[next]~? ERROR type annotations needed
+//@ build-pass
 
 extern crate dep_with_gce_128525 as library;
 

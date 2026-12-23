@@ -3,7 +3,7 @@
 
 use rustc_ast::node_id::NodeMap;
 use rustc_ast::{self as ast, NodeId};
-use rustc_attr_ir::{LanguageItems, StrippedCfgItem};
+use rustc_attr_ir::StrippedCfgItem;
 use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
 use rustc_data_structures::steal::Steal;
 use rustc_data_structures::unord::{UnordMap, UnordSet};
@@ -13,7 +13,7 @@ use rustc_hir::def_id::{CrateNum, DefId, LocalDefId, LocalDefIdMap, LocalModId, 
 use rustc_hir::definitions::PerParentDisambiguatorState;
 use rustc_hir::{MissingLifetimeKind, TraitCandidate};
 use rustc_macros::{StableHash, TyDecodable, TyEncodable};
-use rustc_span::{ExpnId, Ident, ParentlessSpan, Span, Symbol};
+use rustc_span::{ExpnId, Ident, Span, Symbol};
 use smallvec::SmallVec;
 
 use crate::middle::privacy::EffectiveVisibilities;
@@ -38,7 +38,7 @@ use crate::ty::Visibility;
 #[derive(Copy, Clone, Debug)]
 pub struct PartialRes {
     base_res: Res<NodeId>,
-    unresolved_segments: u32,
+    unresolved_segments: usize,
 }
 
 impl PartialRes {
@@ -52,8 +52,6 @@ impl PartialRes {
         if base_res == Res::Err {
             unresolved_segments = 0
         }
-        let unresolved_segments: u32 =
-            unresolved_segments.try_into().expect("Path had 2^32 unresolved segments");
         PartialRes { base_res, unresolved_segments }
     }
 
@@ -64,7 +62,7 @@ impl PartialRes {
 
     #[inline]
     pub fn unresolved_segments(&self) -> usize {
-        self.unresolved_segments as usize
+        self.unresolved_segments
     }
 
     #[inline]
@@ -184,10 +182,10 @@ pub struct ResolverGlobalCtxt {
     pub proc_macros: Vec<LocalDefId>,
     /// Path spans where the ident matches an associated type for an enclosing trait. Used to
     /// improve certain error messages.
-    pub paths_matching_assoc_types: UnordSet<ParentlessSpan>,
+    pub paths_matching_assoc_types: UnordSet<Span>,
     /// Mapping from ident span to path span for paths that don't exist as written, but that
     /// exist under `std`. For example, wrote `str::from_utf8` instead of `std::str::from_utf8`.
-    pub confused_type_with_std_module: FxIndexMap<ParentlessSpan, Span>,
+    pub confused_type_with_std_module: FxIndexMap<Span, Span>,
     pub doc_link_resolutions: FxIndexMap<LocalModId, DocLinkResMap>,
     pub doc_link_traits_in_scope: FxIndexMap<LocalModId, Vec<DefId>>,
     pub all_macro_rules: UnordSet<Symbol>,
@@ -197,7 +195,6 @@ pub struct ResolverGlobalCtxt {
     pub delegation_infos: FxIndexMap<LocalDefId, DelegationInfo>,
     pub delegation_inherent_fn_map:
         FxIndexMap<LocalDefId, FxIndexMap<Ident, DelegationInherentFnKind>>,
-    pub lang_items: LanguageItems,
 }
 
 #[derive(Debug)]
@@ -297,7 +294,6 @@ pub struct DelegationInfo {
 }
 
 #[derive(Debug, StableHash)]
-// FIXME(fn_delegation): replace with `Result<DefId, ErrorGuaranteed>`.
 pub enum TypeRelativeDelegationRes {
     Ok(DefId),
     Ambig(ErrorGuaranteed),
@@ -335,6 +331,8 @@ pub type DocLinkResMap = FxIndexMap<(Symbol, Namespace), Option<Res<NodeId>>>;
 /// is as good a place as any for it.
 #[derive(Debug)]
 pub enum AstOwner {
+    /// This definition does not correspond to a HIR owner.
+    NonOwner,
     Crate(Box<ast::Crate>),
     Item(Box<ast::Item>),
     TraitItem(Box<ast::AssocItem>),

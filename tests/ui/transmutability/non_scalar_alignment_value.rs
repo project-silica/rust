@@ -1,10 +1,4 @@
-#![feature(
-    gca_adts,
-    gca_macroless_args,
-    gca_min_const_items,
-    min_adt_const_params,
-    transmutability
-)]
+#![feature(gca_min_const_items, gca_macroless_args, transmutability)]
 
 mod assert {
     use std::mem::{Assume, TransmuteFrom};

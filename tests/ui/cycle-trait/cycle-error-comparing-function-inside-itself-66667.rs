@@ -1,18 +1,18 @@
 // https://github.com/rust-lang/rust/issues/66667
 fn first() {
-    second == 1 //~ ERROR cannot compare
+    second == 1 //~ ERROR binary operation
     //~^ ERROR mismatched types
     //~| ERROR mismatched types
 }
 
 fn second() {
-    first == 1 //~ ERROR cannot compare
+    first == 1 //~ ERROR binary operation
     //~^ ERROR mismatched types
     //~| ERROR mismatched types
 }
 
 fn bar() {
-    bar == 1 //~ ERROR cannot compare
+    bar == 1 //~ ERROR binary operation
     //~^ ERROR mismatched types
     //~| ERROR mismatched types
 }

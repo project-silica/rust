@@ -557,23 +557,10 @@ impl CommandLineStep for Llvm {
         // which saves both memory during parallel links and overall disk space
         // for the tools. We don't do this on every platform as it doesn't work
         // equally well everywhere.
-        //
-        // Under normal circumstances, the dylib LINK and BUILD vars below should
-        // be set to the same value. See #160597
-        let llvm_dylib = if link_shared { "ON" } else { "OFF" };
-        cfg.define("LLVM_LINK_LLVM_DYLIB", llvm_dylib);
-        cfg.define("LLVM_BUILD_LLVM_DYLIB", llvm_dylib);
-        // Keep the pre-LLVM23 behavior for now.
-        cfg.define("LLVM_VERSIONED_DYLIB_NAME_ON_DARWIN", "OFF");
-
         if link_shared {
-            // We inform LLVM tools where they can find the LLVM library
-            // by adding an rpath entry to the expected parent `lib` directory,
-            // e.g. `rust-objcopy` is shipped in `lib/rustlib/<host>/bin`.
-            if let Some(rpath) = llvm_lib_rpath(builder, target) {
-                ldflags.exe.push(" ");
-                ldflags.exe.push(rpath);
-            }
+            cfg.define("LLVM_LINK_LLVM_DYLIB", "ON");
+            // Keep the pre-LLVM23 behavior for now.
+            cfg.define("LLVM_VERSIONED_DYLIB_NAME_ON_DARWIN", "OFF");
         }
 
         if (target.starts_with("csky")
@@ -715,6 +702,10 @@ impl CommandLineStep for Llvm {
         configure_cmake(builder, target, &mut cfg, true, ldflags, CcFlags::default(), &[]);
         configure_llvm(builder, target, &mut cfg);
 
+        for (key, val) in &builder.config.llvm_build_config {
+            cfg.define(key, val);
+        }
+
         if builder.config.dry_run() {
             return output;
         }
@@ -813,11 +804,11 @@ fn check_llvm_version(builder: &Builder<'_>, llvm_config: &Path) {
     let version = get_llvm_version(builder, llvm_config);
     let mut parts = version.split('.').take(2).filter_map(|s| s.parse::<u32>().ok());
     if let (Some(major), Some(_minor)) = (parts.next(), parts.next())
-        && major >= 22
+        && major >= 21
     {
         return;
     }
-    panic!("\n\nbad LLVM version: {version}, need >=22\n\n")
+    panic!("\n\nbad LLVM version: {version}, need >=21\n\n")
 }
 
 /// C/C++ debug info remap flags for LLVM build.
@@ -850,7 +841,7 @@ fn try_link_with_in_tree_lld(
     cfg: &mut cmake::Config,
     ldflags: &mut LdFlags,
 ) {
-    // Apple has its own ld64 linker, so don't use LLD on Darwin.
+    // Apple has it's own ld64 linker, so don't use LLD on Darwin.
     if target.contains("apple") {
         return;
     }
@@ -865,8 +856,7 @@ fn try_link_with_in_tree_lld(
     }
 
     let lld_bin = builder.ensure(Lld { target }).join("bin");
-    // Quote the path to LLD to prevent it from splitting if it contains a space
-    ldflags.push_all(format!("'-B{}' -fuse-ld=lld", lld_bin.display()));
+    ldflags.push_all(format!("-B{} -fuse-ld=lld", lld_bin.display()));
 
     if llvm_output.link_shared() {
         // LLD in this case needs the LLVM lib, so tell where to look for it.
@@ -1017,17 +1007,6 @@ fn configure_cmake(
     if use_compiler_launcher && let Some(ref ccache) = builder.config.ccache {
         cfg.define("CMAKE_C_COMPILER_LAUNCHER", ccache)
             .define("CMAKE_CXX_COMPILER_LAUNCHER", ccache);
-        // LLVM started using PreCompiledHeaders (PCH) to improve build times. In the default
-        // configuration, ccache won't cache pch, which makes it a lot less effective. We follow
-        // the ccache docs and LLVM's default to allow using pch and ccache together.
-        if builder.cxx_tool(target).is_like_clang() && env::var_os("CCACHE_SLOPPINESS").is_none() {
-            cfg.env("CCACHE_SLOPPINESS", "pch_defines,time_macros");
-        }
-        // FIXME(LLVM 24): Once our LLVM submodule version is 24, we can consider using
-        // `LLVM_CCACHE_BUILD` instead of tuning ccache ourselves.
-        if env::var_os("CCACHE_DEPEND").is_none() && env::var_os("CCACHE_NODEPEND").is_none() {
-            cfg.env("CCACHE_DEPEND", "1");
-        }
     }
     cfg.define("CMAKE_C_COMPILER", sanitize_cc(&cc))
         .define("CMAKE_CXX_COMPILER", sanitize_cc(&cxx))
@@ -1168,10 +1147,6 @@ fn configure_llvm(builder: &Builder<'_>, target: TargetSelection, cfg: &mut cmak
     if builder.config.llvm_allow_old_toolchain {
         cfg.define("LLVM_TEMPORARILY_ALLOW_OLD_TOOLCHAIN", "YES");
     }
-
-    for (key, val) in &builder.config.llvm_build_config {
-        cfg.define(key, val);
-    }
 }
 
 // Adapted from https://github.com/alexcrichton/cc-rs/blob/fba7feded71ee4f63cfe885673ead6d7b4f2f454/src/lib.rs#L2347-L2365
@@ -1182,23 +1157,6 @@ fn get_var(var_base: &str, host: &str, target: &str) -> Option<OsString> {
         .or_else(|| env::var_os(format!("{var_base}_{target_u}")))
         .or_else(|| env::var_os(format!("{kind}_{var_base}")))
         .or_else(|| env::var_os(var_base))
-}
-
-/// Generate a RPATH entry for a binary that will link to LLVM (libLLVM.so) dynamically.
-/// This will make it possible to execute the binary outside Rustup, so that it can still find the libLLVM.so file.
-fn llvm_lib_rpath(builder: &Builder<'_>, target: TargetSelection) -> Option<&'static str> {
-    if builder.config.rpath_enabled(target) && helpers::use_host_linker(target) {
-        // Be careful when changing this path, we need to ensure it's quoted or escaped:
-        // `$ORIGIN` would otherwise be expanded when the `LdFlags` are passed verbatim to
-        // cmake.
-        if target.contains("linux") {
-            return Some("-Wl,-rpath,'$ORIGIN/../../../'");
-        }
-        if target.contains("apple-darwin") {
-            return Some("-Wl,-rpath,'@loader_path/../../../'");
-        }
-    }
-    None
 }
 
 #[derive(Clone)]
@@ -1475,12 +1433,19 @@ impl CommandLineStep for OmpOffload {
             ldflags.push_all(format!("-L{}", dir.display()));
         }
 
-        if llvm_output.link_shared() {
+        if builder.config.rpath_enabled(target)
+            && helpers::use_host_linker(target)
+            && llvm_output.link_shared()
+            && target.contains("linux")
+        {
+            // Same logic as in Lld::run
             // We inform libomptarget.so where it can find LLVM's libraries
             // by adding an rpath entry to the expected parent `lib` directory.
-            if let Some(rpath) = llvm_lib_rpath(builder, target) {
-                ldflags.push_all(rpath);
-            }
+            //
+            // Be careful when changing this path, we need to ensure it's quoted or escaped:
+            // `$ORIGIN` would otherwise be expanded when the `LdFlags` are passed verbatim to
+            // cmake.
+            ldflags.push_all("-Wl,-rpath,'$ORIGIN/../../../'");
         }
 
         configure_cmake(builder, target, &mut cfg, true, ldflags, cflags, &[]);
@@ -1719,17 +1684,8 @@ impl CommandLineStep for Lld {
 
         let out_dir = builder.out.join(target).join("lld");
 
-        static STAMP_HASH_MEMO: OnceLock<String> = OnceLock::new();
-        let smart_stamp_hash = STAMP_HASH_MEMO.get_or_init(|| {
-            generate_smart_stamp_hash(
-                builder,
-                &builder.config.src.join("src/llvm-project"),
-                builder.in_tree_llvm_info.sha().unwrap_or_default(),
-            )
-        });
-
-        let lld_stamp = BuildStamp::new(&out_dir).with_prefix("lld").add_stamp(smart_stamp_hash);
-        if lld_stamp.is_up_to_date() {
+        let lld_stamp = BuildStamp::new(&out_dir).with_prefix("lld");
+        if lld_stamp.path().exists() {
             return out_dir;
         }
 
@@ -1765,11 +1721,21 @@ impl CommandLineStep for Lld {
         // component installed, one can successfully invoke `rust-lld` directly without rustup's
         // `LD_LIBRARY_PATH` overrides)
         //
-        if llvm_output.link_shared() {
+        if builder.config.rpath_enabled(target)
+            && helpers::use_host_linker(target)
+            && llvm_output.link_shared()
+        {
             // So we inform LLD where it can find LLVM's libraries by adding an rpath entry to the
             // expected parent `lib` directory.
-            if let Some(rpath) = llvm_lib_rpath(builder, target) {
-                ldflags.push_all(rpath);
+            //
+            // Be careful when changing this path, we need to ensure it's quoted or escaped:
+            // `$ORIGIN` would otherwise be expanded when the `LdFlags` are passed verbatim to
+            // cmake.
+            if target.contains("linux") {
+                ldflags.push_all("-Wl,-rpath,'$ORIGIN/../../../'");
+            }
+            if target.contains("apple-darwin") {
+                ldflags.push_all("-Wl,-rpath,'@loader_path/../../../'");
             }
         }
 
@@ -1965,7 +1931,7 @@ fn supported_sanitizers(
         "aarch64-unknown-linux-gnu" => common_libs(
             "linux",
             "aarch64",
-            &["asan", "lsan", "msan", "tsan", "hwasan", "rtsan", "ubsan", "ubsan_minimal"],
+            &["asan", "lsan", "msan", "tsan", "hwasan", "rtsan", "ubsan"],
         ),
         "aarch64-unknown-linux-ohos" => {
             common_libs("linux", "aarch64", &["asan", "lsan", "msan", "tsan", "hwasan"])
@@ -1986,17 +1952,7 @@ fn supported_sanitizers(
         "x86_64-unknown-linux-gnu" => common_libs(
             "linux",
             "x86_64",
-            &[
-                "asan",
-                "dfsan",
-                "lsan",
-                "msan",
-                "safestack",
-                "tsan",
-                "rtsan",
-                "ubsan",
-                "ubsan_minimal",
-            ],
+            &["asan", "dfsan", "lsan", "msan", "safestack", "tsan", "rtsan", "ubsan"],
         ),
         "x86_64-unknown-linux-gnuasan" => common_libs("linux", "x86_64", &["asan"]),
         "x86_64-unknown-linux-gnumsan" => common_libs("linux", "x86_64", &["msan"]),
@@ -2310,193 +2266,5 @@ impl Step for FileCheck {
         // Here we take the filecheck from LLVM directly
         let llvm_output = builder.ensure(Llvm { target: self.target });
         llvm_output.root_dir().join("bin").join(exe("FileCheck", self.target))
-    }
-}
-
-/// Result of building TPDE artifacts.
-///
-/// Currently only tpde-plugin.so is consumed elsewhere.
-#[derive(Clone)]
-pub struct TpdeOutput {
-    tpde_root_dir: PathBuf,
-    tpde_plugin_path: PathBuf,
-}
-
-impl TpdeOutput {
-    /// Path to tpde-plugin.so
-    pub fn plugin_path(&self) -> &Path {
-        &self.tpde_plugin_path
-    }
-}
-
-pub struct TpdeBuildInfo {
-    stamp: BuildStamp,
-    output: TpdeOutput,
-}
-
-pub enum TpdeBuildStatus {
-    AlreadyBuilt(TpdeOutput),
-    ShouldBuild(TpdeBuildInfo),
-}
-
-/// Return build status of TPDE, considering only the locally built TPDE.
-///
-/// Calling this function should never attempt to checkout the TPDE submodule.
-fn get_locally_built_tpde_build_status(
-    builder: &Builder<'_>,
-    target: TargetSelection,
-) -> TpdeBuildStatus {
-    let out_dir = tpde_output_dir(builder, target);
-
-    let res = TpdeOutput {
-        tpde_plugin_path: out_dir.join("build").join("tpde-llvm").join("tpde-plugin.so"),
-        tpde_root_dir: out_dir,
-    };
-
-    // TPDE links against LLVM.
-    // By including the LLVM hash as well as the TPDE hash we force a rebuild of TPDE when updating LLVM.
-    let tpde_hash_input = builder.in_tree_llvm_info.sha().unwrap_or_default().to_owned()
-        + builder.in_tree_tpde_info.sha().unwrap_or_default();
-
-    static STAMP_HASH_MEMO: OnceLock<String> = OnceLock::new();
-    let smart_stamp_hash = STAMP_HASH_MEMO.get_or_init(|| {
-        generate_smart_stamp_hash(builder, &builder.config.src.join("src/tpde"), &tpde_hash_input)
-    });
-
-    // Rebuild if build options change
-    let stamp = BuildStamp::new(&res.tpde_root_dir)
-        .with_prefix("tpde")
-        .add_stamp(smart_stamp_hash)
-        .add_stamp(builder.config.llvm_assertions)
-        .add_stamp(builder.config.llvm_optimize)
-        .add_stamp(builder.config.llvm_release_debuginfo)
-        .add_stamp(builder.config.llvm_clang);
-
-    if stamp.is_up_to_date() {
-        if smart_stamp_hash.is_empty() {
-            builder.info(
-                "Could not determine the TPDE submodule commit hash. \
-                     Assuming that a TPDE rebuild is not necessary.",
-            );
-            builder.info(&format!(
-                "To force TPDE to rebuild, remove the file `{}`",
-                stamp.path().display()
-            ));
-        }
-        return TpdeBuildStatus::AlreadyBuilt(res);
-    }
-
-    TpdeBuildStatus::ShouldBuild(TpdeBuildInfo { stamp, output: res })
-}
-
-/// Output directory of *locally built* TPDE for the given `target`.
-/// Should only be used within this module, when building TPDE.
-/// Otherwise, you should ensure the `Tpde` step and read its root directory.
-fn tpde_output_dir(builder: &Builder<'_>, target: TargetSelection) -> PathBuf {
-    builder.config.out.join(target).join("tpde")
-}
-
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-pub struct Tpde {
-    pub target: TargetSelection,
-}
-
-impl CommandLineStep for Tpde {
-    type Output = TpdeOutput;
-
-    const IS_HOST: bool = true;
-
-    fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
-        run.path("src/tpde").alias("tpde")
-    }
-
-    fn make_run(run: RunConfig<'_>) {
-        run.builder.ensure(Tpde { target: run.target });
-    }
-
-    /// Compile TPDE for `target`.
-    fn run(self, builder: &Builder<'_>) -> TpdeOutput {
-        let target = self.target;
-        if !target.contains("linux") {
-            builder.info(&format!("WARNING: host target {target} not supported by TPDE"));
-        }
-        let llvm = builder.ensure(Llvm { target });
-        if llvm.kind() != LlvmKind::BuiltLocally || !llvm.link_shared() {
-            // Due to current limitations with the way LLVM configures CMake exports, it is not possible to use CI LLVM.
-            // FIXME: experiment with LLVM_OMIT_EXPORTS_FROM_CONFIG=OFF and changing library search paths as described in https://github.com/rust-lang/rust/pull/163731#discussion_r4286684608,
-            // or (preferred) wait until upstream LLVM patches have landed to decouple static exports from dynamic exports in the CMake config
-            panic!(
-                "TPDE currently requires building with a locally built LLVM and `llvm.link-shared = true` in bootstrap"
-            );
-        }
-        builder.config.update_submodule("src/tpde");
-        // If TPDE has already been built, we avoid building it again.
-        let TpdeBuildInfo { stamp, output } =
-            match get_locally_built_tpde_build_status(builder, target) {
-                TpdeBuildStatus::AlreadyBuilt(p) => return p,
-                TpdeBuildStatus::ShouldBuild(m) => m,
-            };
-
-        let _guard = builder.msg_unstaged(Kind::Build, "TPDE", target);
-        t!(stamp.remove());
-        let _time = helpers::timeit(builder);
-        t!(fs::create_dir_all(&output.tpde_root_dir));
-
-        let mut cfg = cmake::Config::new(builder.src.join("src/tpde"));
-
-        let profile = get_llvm_profile(&builder.config);
-        let assertions = if builder.config.llvm_assertions { "ON" } else { "OFF" };
-
-        cfg.out_dir(&output.tpde_root_dir)
-            .profile(profile)
-            .define("TPDE_ENABLE_ASSERTIONS", assertions)
-            .define("TPDE_ENABLE_LLVM", "ON")
-            .define("TPDE_ENABLE_ENCODEGEN", "ON")
-            .define("TPDE_INCLUDE_TESTS", "OFF")
-            .define("TPDE_ENABLE_ASAN", "OFF")
-            .define("TPDE_LOGGING", "OFF")
-            .define("TPDE_ENABLE_COVERAGE", "OFF")
-            .define("TPDE_BUILD_DOCS", "OFF")
-            .define("TPDE_ENABLE_EH", "OFF")
-            .define("CMAKE_INSTALL_LIBDIR", "lib")
-            .define("LLVM_DIR", llvm.cmake_dir());
-
-        let mut ldflags = LdFlags::default();
-        try_link_with_in_tree_lld(builder, target, &llvm, &mut cfg, &mut ldflags);
-        configure_cmake(builder, target, &mut cfg, true, ldflags, CcFlags::default(), &[]);
-
-        if builder.config.llvm_clang {
-            let clang_bin_dir = llvm.llvm_config().parent().map(Path::to_path_buf).unwrap();
-            let clang = clang_bin_dir.join(exe("clang", target));
-            let clangxx = clang_bin_dir.join(exe("clang++", target));
-
-            cfg.define("CMAKE_C_COMPILER", &clang)
-                .define("CMAKE_CXX_COMPILER", &clangxx)
-                .define("CMAKE_ASM_COMPILER", &clang);
-        }
-
-        if builder.config.dry_run() {
-            return output;
-        }
-
-        cfg.build_target("tpde-plugin.so");
-        cfg.build();
-
-        // When building TPDE as a shared library on linux, it can contain unexpected debuginfo:
-        // some can come from the C++ standard library. Unless we're explicitly requesting TPDE to
-        // be built with debuginfo, strip it away after the fact, to make dist artifacts smaller.
-        if builder.config.llvm_optimize && !builder.config.llvm_release_debuginfo {
-            // If the shared library exists in TPDE's `/build/tpde-llvm` folder, strip its
-            // debuginfo.
-            crate::core::build_steps::compile::strip_debug(builder, target, output.plugin_path());
-        }
-
-        t!(stamp.write());
-
-        output
-    }
-
-    fn metadata(&self) -> Option<StepMetadata> {
-        Some(StepMetadata::build("tpde", self.target))
     }
 }

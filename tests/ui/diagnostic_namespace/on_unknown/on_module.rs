@@ -1,7 +1,7 @@
 #![crate_type = "lib"]
 #![feature(diagnostic_on_unknown)]
 
-#[diagnostic::on_unknown(message = "oh no, `{unresolved}` is not in module `{this}`")]
+#[diagnostic::on_unknown(message = "oh no, `{Unresolved}` is not in module `{This}`")]
 pub mod x {
     pub struct Foo;
 }

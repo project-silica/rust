@@ -4,10 +4,11 @@ use std::time::Instant;
 #[cfg(feature = "master")]
 use gccjit::VarAttribute;
 use gccjit::{CType, FunctionType, GlobalKind};
-use rustc_attr_ir::{AttributeKind, Linkage, find_attr};
 use rustc_codegen_ssa::ModuleCodegen;
 use rustc_codegen_ssa::base::maybe_create_entry_wrapper;
 use rustc_codegen_ssa::mono_item::MonoItemExt;
+use rustc_hir::attrs::{AttributeKind, Linkage};
+use rustc_hir::find_attr;
 use rustc_middle::dep_graph;
 #[cfg(feature = "master")]
 use rustc_middle::mono::Visibility;
@@ -55,14 +56,19 @@ pub fn global_linkage_to_gcc(linkage: Linkage) -> GlobalKind {
         | Linkage::LinkOnceODR
         | Linkage::WeakAny
         | Linkage::WeakODR
-        | Linkage::ExternalWeak => GlobalKind::Exported,
+        | Linkage::ExternalWeak
+        | Linkage::Common => GlobalKind::Exported,
     }
 }
 
 /// The attribute a global *definition* needs on top of its [`GlobalKind`] to get this linkage.
 #[cfg(feature = "master")]
 pub fn global_linkage_attribute<'gcc>(linkage: Linkage) -> Option<VarAttribute<'gcc>> {
-    if linkage_needs_weak_attribute(linkage) { Some(VarAttribute::Weak) } else { None }
+    match linkage {
+        Linkage::Common => Some(VarAttribute::Common),
+        _ if linkage_needs_weak_attribute(linkage) => Some(VarAttribute::Weak),
+        _ => None,
+    }
 }
 
 /// The type of a function *definition* with an explicit `#[linkage]`.
@@ -80,12 +86,17 @@ pub fn linkage_to_gcc(linkage: Linkage) -> FunctionType {
         | Linkage::LinkOnceODR
         | Linkage::WeakAny
         | Linkage::WeakODR
-        | Linkage::ExternalWeak => FunctionType::Exported,
+        | Linkage::ExternalWeak
+        | Linkage::Common => FunctionType::Exported,
     }
 }
 
 /// Whether a definition with this linkage must carry the `weak` attribute, so that a strong
 /// definition in another object file wins over it instead of clashing with it.
+///
+/// `common` is in here for functions only: GCC honours that attribute on a variable, but drops it
+/// on a function, so a common function falls back to weak. Globals go through
+/// `global_linkage_attribute` instead.
 #[cfg(feature = "master")]
 pub fn linkage_needs_weak_attribute(linkage: Linkage) -> bool {
     match linkage {
@@ -93,7 +104,8 @@ pub fn linkage_needs_weak_attribute(linkage: Linkage) -> bool {
         | Linkage::LinkOnceODR
         | Linkage::WeakAny
         | Linkage::WeakODR
-        | Linkage::ExternalWeak => true,
+        | Linkage::ExternalWeak
+        | Linkage::Common => true,
         Linkage::External | Linkage::AvailableExternally | Linkage::Internal => false,
     }
 }
@@ -149,8 +161,6 @@ pub fn compile_codegen_unit(
             // FIXME: to make it less error-prone (calling get_target_info() will add the flag
             // -fsyntax-only), forbid the compilation when get_target_info() is called on a
             // context.
-            // FIXME: the target_info we use here does *not* have `-Ctarget-feature` applied,
-            // so it is out of sync with what we actually use for codegen.
             let f16_type_supported = target_info.supports_target_dependent_type(CType::Float16);
             let f16b_type_supported = target_info.supports_target_dependent_type(CType::BFloat16);
             let f32_type_supported = target_info.supports_target_dependent_type(CType::Float32);
@@ -184,8 +194,10 @@ pub fn compile_codegen_unit(
             for &(mono_item, item_data) in &mono_items {
                 mono_item.define::<Builder<'_, '_, '_>>(&mut cx, cgu_name.as_str(), item_data);
 
+                // Now that this function's blocks all exist, fill in the cleanup
+                // regions reconstructed from MIR while lowering its `invoke`s.
                 #[cfg(feature = "master")]
-                cx.finish_landing_pads();
+                cx.populate_cleanup_regions();
             }
 
             // If this codegen unit contains the main function, also create the

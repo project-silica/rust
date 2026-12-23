@@ -10,11 +10,10 @@ use super::raw::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use crate::alloc::Allocator;
 #[cfg(not(target_os = "trusty"))]
 use crate::fs;
-use crate::macros::rustdoc_skip_body;
 use crate::marker::PhantomData;
 use crate::mem::ManuallyDrop;
 #[cfg(not(any(
-    all(target_family = "wasm", not(target_os = "emscripten")),
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
     target_env = "sgx",
     target_os = "hermit",
     target_os = "trusty",
@@ -92,27 +91,6 @@ impl BorrowedFd<'_> {
     pub const unsafe fn borrow_raw(fd: RawFd) -> Self {
         Self { fd: ValidRawFd::new(fd).expect("fd != -1"), _phantom: PhantomData }
     }
-
-    /// Converts a `BorrowedFd` into a reference to a file-like type.
-    ///
-    #[cfg_attr(unix, doc = "```")]
-    #[cfg_attr(not(unix), doc = "```ignore (needs unix)")]
-    /// # #![feature(fd_view)]
-    /// # use std::fs::File;
-    /// # use std::io;
-    /// # use std::os::fd::AsFd;
-    /// let meta = io::stdout().as_fd().to_view::<File>().metadata().unwrap();
-    /// if meta.is_file() {
-    ///     println!("stdout is a regular file");
-    /// }
-    /// ```
-    #[unstable(feature = "fd_view", issue = "160402")]
-    pub fn to_view<T>(&self) -> &T
-    where
-        Self: AsRef<T>,
-    {
-        self.as_ref()
-    }
 }
 
 impl OwnedFd {
@@ -127,52 +105,70 @@ impl OwnedFd {
 impl BorrowedFd<'_> {
     /// Creates a new `OwnedFd` instance that shares the same underlying file
     /// description as the existing `BorrowedFd` instance.
+    #[cfg(not(any(
+        all(target_arch = "wasm32", not(target_os = "emscripten")),
+        target_os = "hermit",
+        target_os = "trusty",
+        target_os = "motor",
+        target_os = "silica"
+    )))]
     #[stable(feature = "io_safety", since = "1.63.0")]
     pub fn try_clone_to_owned(&self) -> io::Result<OwnedFd> {
-        cfg_select! {
-            any(
-                all(target_family = "wasm", not(target_os = "emscripten")),
-                target_os = "hermit",
-                target_os = "trusty"
-            ) => Err(io::Error::UNSUPPORTED_PLATFORM),
-            target_os = "motor" => {
-                let fd = moto_rt::fs::duplicate(self.as_raw_fd())
-                    .map_err(crate::sys::map_motor_error)?;
-                Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-            }
-            target_os = "silica" => {
-                // Avoid allocating file descriptors below 3 (stdin/stdout/stderr).
-                let mut newfd: i32 = -1;
-                crate::sys::cvt_errno(unsafe {
-                    crate::sys::abi::__silica_sys_fcntl(
-                        self.as_raw_fd(),
-                        crate::sys::abi::F_DUPFD_CLOEXEC,
-                        3,
-                        &mut newfd,
-                    )
-                })?;
-                Ok(unsafe { OwnedFd::from_raw_fd(newfd) })
-            }
-            unix => {
-                // We want to atomically duplicate this file descriptor and set the
-                // CLOEXEC flag, and currently that's done via F_DUPFD_CLOEXEC. This
-                // is a POSIX flag that was added to Linux in 2.6.24.
-                #[cfg(not(any(target_os = "espidf", target_os = "vita")))]
-                let cmd = libc::F_DUPFD_CLOEXEC;
+        // We want to atomically duplicate this file descriptor and set the
+        // CLOEXEC flag, and currently that's done via F_DUPFD_CLOEXEC. This
+        // is a POSIX flag that was added to Linux in 2.6.24.
+        #[cfg(not(any(target_os = "espidf", target_os = "vita")))]
+        let cmd = libc::F_DUPFD_CLOEXEC;
 
-                // For ESP-IDF, F_DUPFD is used instead, because the CLOEXEC semantics
-                // will never be supported, as this is a bare metal framework with
-                // no capabilities for multi-process execution. While F_DUPFD is also
-                // not supported yet, it might be (currently it returns ENOSYS).
-                #[cfg(any(target_os = "espidf", target_os = "vita"))]
-                let cmd = libc::F_DUPFD;
+        // For ESP-IDF, F_DUPFD is used instead, because the CLOEXEC semantics
+        // will never be supported, as this is a bare metal framework with
+        // no capabilities for multi-process execution. While F_DUPFD is also
+        // not supported yet, it might be (currently it returns ENOSYS).
+        #[cfg(any(target_os = "espidf", target_os = "vita"))]
+        let cmd = libc::F_DUPFD;
 
-                // Avoid using file descriptors below 3 as they are used for stdio
-                let fd = cvt(unsafe { libc::fcntl(self.as_raw_fd(), cmd, 3) })?;
-                Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-            }
-            doc => loop {},
-        }
+        // Avoid using file descriptors below 3 as they are used for stdio
+        let fd = cvt(unsafe { libc::fcntl(self.as_raw_fd(), cmd, 3) })?;
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Creates a new `OwnedFd` instance that shares the same underlying file
+    /// description as the existing `BorrowedFd` instance.
+    #[cfg(any(
+        all(target_arch = "wasm32", not(target_os = "emscripten")),
+        target_os = "hermit",
+        target_os = "trusty"
+    ))]
+    #[stable(feature = "io_safety", since = "1.63.0")]
+    pub fn try_clone_to_owned(&self) -> io::Result<OwnedFd> {
+        Err(io::Error::UNSUPPORTED_PLATFORM)
+    }
+
+    /// Creates a new `OwnedFd` instance that shares the same underlying file
+    /// description as the existing `BorrowedFd` instance.
+    #[cfg(target_os = "motor")]
+    #[stable(feature = "io_safety", since = "1.63.0")]
+    pub fn try_clone_to_owned(&self) -> io::Result<OwnedFd> {
+        let fd = moto_rt::fs::duplicate(self.as_raw_fd()).map_err(crate::sys::map_motor_error)?;
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Creates a new `OwnedFd` instance that shares the same underlying file
+    /// description as the existing `BorrowedFd` instance.
+    #[cfg(target_os = "silica")]
+    #[stable(feature = "io_safety", since = "1.63.0")]
+    pub fn try_clone_to_owned(&self) -> io::Result<OwnedFd> {
+        // Avoid allocating file descriptors below 3 (stdin/stdout/stderr).
+        let mut newfd: i32 = -1;
+        crate::sys::cvt_errno(unsafe {
+            crate::sys::abi::__silica_sys_fcntl(
+                self.as_raw_fd(),
+                crate::sys::abi::F_DUPFD_CLOEXEC,
+                3,
+                &mut newfd,
+            )
+        })?;
+        Ok(unsafe { OwnedFd::from_raw_fd(newfd) })
     }
 }
 
@@ -224,7 +220,6 @@ impl FromRawFd for OwnedFd {
 #[stable(feature = "io_safety", since = "1.63.0")]
 impl Drop for OwnedFd {
     #[inline]
-    #[rustdoc_skip_body]
     fn drop(&mut self) {
         unsafe {
             // Note that errors are ignored when closing a file descriptor. According to POSIX 2024,
@@ -346,7 +341,6 @@ impl AsFd for OwnedFd {
 #[cfg(not(target_os = "trusty"))]
 impl AsFd for fs::File {
     #[inline]
-    #[rustdoc_skip_body]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.as_inner().as_fd()
     }
@@ -357,7 +351,6 @@ impl AsFd for fs::File {
 impl From<fs::File> for OwnedFd {
     /// Takes ownership of a [`File`](fs::File)'s underlying file descriptor.
     #[inline]
-    #[rustdoc_skip_body]
     fn from(file: fs::File) -> OwnedFd {
         file.into_inner().into_inner().into_inner()
     }
@@ -369,7 +362,6 @@ impl From<OwnedFd> for fs::File {
     /// Returns a [`File`](fs::File) that takes ownership of the given
     /// file descriptor.
     #[inline]
-    #[rustdoc_skip_body]
     fn from(owned_fd: OwnedFd) -> Self {
         Self::from_inner(FromInner::from_inner(FromInner::from_inner(owned_fd)))
     }
@@ -379,7 +371,6 @@ impl From<OwnedFd> for fs::File {
 #[cfg(not(target_os = "trusty"))]
 impl AsFd for crate::net::TcpStream {
     #[inline]
-    #[rustdoc_skip_body]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.as_inner().socket().as_fd()
     }
@@ -390,7 +381,6 @@ impl AsFd for crate::net::TcpStream {
 impl From<crate::net::TcpStream> for OwnedFd {
     /// Takes ownership of a [`TcpStream`](crate::net::TcpStream)'s socket file descriptor.
     #[inline]
-    #[rustdoc_skip_body]
     fn from(tcp_stream: crate::net::TcpStream) -> OwnedFd {
         tcp_stream.into_inner().into_socket().into_inner().into_inner()
     }
@@ -400,7 +390,6 @@ impl From<crate::net::TcpStream> for OwnedFd {
 #[cfg(not(target_os = "trusty"))]
 impl From<OwnedFd> for crate::net::TcpStream {
     #[inline]
-    #[rustdoc_skip_body]
     fn from(owned_fd: OwnedFd) -> Self {
         Self::from_inner(FromInner::from_inner(FromInner::from_inner(FromInner::from_inner(
             owned_fd,
@@ -412,7 +401,6 @@ impl From<OwnedFd> for crate::net::TcpStream {
 #[cfg(not(target_os = "trusty"))]
 impl AsFd for crate::net::TcpListener {
     #[inline]
-    #[rustdoc_skip_body]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.as_inner().socket().as_fd()
     }
@@ -423,7 +411,6 @@ impl AsFd for crate::net::TcpListener {
 impl From<crate::net::TcpListener> for OwnedFd {
     /// Takes ownership of a [`TcpListener`](crate::net::TcpListener)'s socket file descriptor.
     #[inline]
-    #[rustdoc_skip_body]
     fn from(tcp_listener: crate::net::TcpListener) -> OwnedFd {
         tcp_listener.into_inner().into_socket().into_inner().into_inner()
     }
@@ -433,7 +420,6 @@ impl From<crate::net::TcpListener> for OwnedFd {
 #[cfg(not(target_os = "trusty"))]
 impl From<OwnedFd> for crate::net::TcpListener {
     #[inline]
-    #[rustdoc_skip_body]
     fn from(owned_fd: OwnedFd) -> Self {
         Self::from_inner(FromInner::from_inner(FromInner::from_inner(FromInner::from_inner(
             owned_fd,
@@ -445,7 +431,6 @@ impl From<OwnedFd> for crate::net::TcpListener {
 #[cfg(not(target_os = "trusty"))]
 impl AsFd for crate::net::UdpSocket {
     #[inline]
-    #[rustdoc_skip_body]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.as_inner().socket().as_fd()
     }
@@ -456,7 +441,6 @@ impl AsFd for crate::net::UdpSocket {
 impl From<crate::net::UdpSocket> for OwnedFd {
     /// Takes ownership of a [`UdpSocket`](crate::net::UdpSocket)'s file descriptor.
     #[inline]
-    #[rustdoc_skip_body]
     fn from(udp_socket: crate::net::UdpSocket) -> OwnedFd {
         udp_socket.into_inner().into_socket().into_inner().into_inner()
     }
@@ -466,65 +450,12 @@ impl From<crate::net::UdpSocket> for OwnedFd {
 #[cfg(not(target_os = "trusty"))]
 impl From<OwnedFd> for crate::net::UdpSocket {
     #[inline]
-    #[rustdoc_skip_body]
     fn from(owned_fd: OwnedFd) -> Self {
         Self::from_inner(FromInner::from_inner(FromInner::from_inner(FromInner::from_inner(
             owned_fd,
         ))))
     }
 }
-
-/// Implements `AsRef<$t>` conversions from `BorrowedFd` to the specified types.
-///
-/// # Safety
-///
-/// It must be sound to transmute `&BorrowedFd` to `&$t`.
-///
-/// This typically implies that:
-///
-/// - $t must be a wrapper with `BorrowedFd`, `OwnedFd` or `RawFd` being the single non-ZST-field.
-///   Nominally it also requires repr(transparent), but std can cheat because we can stay in
-///   sync with rustc's layout implementation details.
-/// - `&$t` must not have any methods that would allow closing the file descriptor.
-/// - `&$t` impls must tolerate instances being created from any kind of file-descriptor without
-///   going through some dedicated constructor function, akin to `From<OwnedFd>` being a noop
-///   conversion.
-pub(crate) macro unsafe_impl_fd_asrefs {
-    ($($t:ty),*$(,)?) => {$(
-        #[unstable(feature = "fd_view", issue = "160402")]
-        #[unstable_feature_bound(fd_view)]
-        impl AsRef<$t> for BorrowedFd<'_> {
-            #[inline]
-            fn as_ref(&self) -> &$t {
-                use core::mem;
-
-                // These are neither necessary nor sufficient, but generally
-                // a type that implements them is more likely to have the required behavior.
-                fn type_check<T: From<OwnedFd> + Into<OwnedFd> + AsFd>() {}
-
-                // sanity check in case layouts change
-                const {
-                    assert!(mem::size_of::<RawFd>() == mem::size_of::<$t>());
-                    assert!(mem::size_of::<RawFd>() == mem::size_of::<BorrowedFd<'_>>());
-                }
-                type_check::<$t>();
-                // SAFETY: See macro-level requirements.
-                unsafe { mem::transmute::<&BorrowedFd<'_>, &$t>(self) }
-            }
-        }
-    )*}
-}
-
-#[cfg(not(target_os = "trusty"))]
-unsafe_impl_fd_asrefs!(
-    crate::fs::File,
-    crate::net::TcpStream,
-    crate::net::TcpListener,
-    crate::net::UdpSocket,
-);
-
-#[cfg(unix)]
-unsafe_impl_fd_asrefs!(io::PipeWriter, io::PipeReader);
 
 #[stable(feature = "asfd_ptrs", since = "1.64.0")]
 /// This impl allows implementing traits that require `AsFd` on Arc.
@@ -627,7 +558,6 @@ impl<'a> AsFd for io::StderrLock<'a> {
 #[stable(feature = "anonymous_pipe", since = "1.87.0")]
 #[cfg(not(target_os = "trusty"))]
 impl AsFd for io::PipeReader {
-    #[rustdoc_skip_body]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
@@ -636,7 +566,6 @@ impl AsFd for io::PipeReader {
 #[stable(feature = "anonymous_pipe", since = "1.87.0")]
 #[cfg(not(target_os = "trusty"))]
 impl From<io::PipeReader> for OwnedFd {
-    #[rustdoc_skip_body]
     fn from(pipe: io::PipeReader) -> Self {
         pipe.0.into_inner()
     }
@@ -645,7 +574,6 @@ impl From<io::PipeReader> for OwnedFd {
 #[stable(feature = "anonymous_pipe", since = "1.87.0")]
 #[cfg(not(target_os = "trusty"))]
 impl AsFd for io::PipeWriter {
-    #[rustdoc_skip_body]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
@@ -654,7 +582,6 @@ impl AsFd for io::PipeWriter {
 #[stable(feature = "anonymous_pipe", since = "1.87.0")]
 #[cfg(not(target_os = "trusty"))]
 impl From<io::PipeWriter> for OwnedFd {
-    #[rustdoc_skip_body]
     fn from(pipe: io::PipeWriter) -> Self {
         pipe.0.into_inner()
     }

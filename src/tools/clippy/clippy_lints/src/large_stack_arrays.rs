@@ -10,6 +10,7 @@ use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::ty;
 use rustc_middle::ty::layout::LayoutOf as _;
 use rustc_span::Span;
+use rustc_middle::ty::consts::ConstExt;
 
 declare_clippy_lint! {
     /// ### What it does
@@ -81,7 +82,7 @@ impl<'tcx> LateLintPass<'tcx> for LargeStackArrays {
             && !self.is_from_vec_macro(cx, expr.span)
             && let ty::Array(element_type, cst) = cx.typeck_results().expr_ty(expr).kind()
             && let Some(element_count) = cst.try_to_target_usize(cx.tcx)
-            && let Ok(element_size) = cx.layout_of(element_type).map(|l| l.size.bytes())
+            && let Ok(element_size) = cx.layout_of(*element_type).map(|l| l.size.bytes())
             && !cx.tcx.hir_parent_iter(expr.hir_id).any(|(_, node)| {
                 matches!(
                     node,

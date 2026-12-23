@@ -52,10 +52,12 @@ help: consider `await`ing on the `Future`
    |
 LL |         async_dummy2().await
    |                       ++++++
-help: consider removing this semicolon
+help: consider removing this semicolon and boxing the expressions
    |
-LL -         async_dummy();
-LL +         async_dummy()
+LL ~         Box::new(async_dummy())
+LL |
+LL |     } else {
+LL ~         Box::new(async_dummy2())
    |
 
 error[E0308]: `if` and `else` have incompatible types

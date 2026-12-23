@@ -1,5 +1,3 @@
-//@ compile-flags: -Znext-solver
-
 #![feature(unsafe_binders)]
 
 fn foo<'a>() {

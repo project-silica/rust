@@ -14,10 +14,10 @@ impl Reborrow for MyMut<'_> {}
 #[derive(Copy, Clone)]
 struct MyRef<'a> {
     x: &'a (),
-    y: &'static (),
     //~^ ERROR
+    y: &'static (),
 }
 
-impl<'a: 'b, 'b> CoerceShared<MyRef<'b>> for MyMut<'a> {}
+impl<'a> CoerceShared<MyRef<'a>> for MyMut<'a> {}
 
 fn main() {}

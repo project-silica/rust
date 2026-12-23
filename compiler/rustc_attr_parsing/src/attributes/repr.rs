@@ -4,7 +4,6 @@ use rustc_attr_ir::IntType::{SignedInt, UnsignedInt};
 use rustc_attr_ir::ReprAttr;
 use rustc_feature::AttributeStability;
 use rustc_session::diagnostics::feature_err;
-use rustc_span::OrdSpan;
 
 use super::prelude::*;
 use crate::diagnostics;
@@ -162,7 +161,7 @@ fn parse_repr(cx: &mut AcceptContext<'_, '_>, param: &MetaItemParser) -> Option<
                 &AllowedTargets::AllowList(&[
                     Allow(Target::Struct),
                     Allow(Target::Enum),
-                    Allow(Target::Union), // Feature gated in `rustc_hir_analysis`
+                    Allow(Target::Union), // Feature gated in `rustc_attr_ir_analysis`
                     Warn(Target::MacroCall),
                 ]),
             );
@@ -273,7 +272,7 @@ fn parse_alignment(node: &LitKind, cx: &AcceptContext<'_, '_>) -> Result<Align, 
 
 /// Parse #[align(N)].
 #[derive(Default)]
-pub(crate) struct RustcAlignParser(Option<(Align, OrdSpan)>);
+pub(crate) struct RustcAlignParser(Option<(Align, Span)>);
 
 impl RustcAlignParser {
     const PATH: &[Symbol] = &[sym::rustc_align];
@@ -294,7 +293,7 @@ impl RustcAlignParser {
         };
 
         match parse_alignment(&lit.kind, cx) {
-            Ok(literal) => self.0 = Ord::max(self.0, Some((literal, OrdSpan(cx.attr_span)))),
+            Ok(literal) => self.0 = Ord::max(self.0, Some((literal, cx.attr_span))),
             Err(message) => {
                 cx.emit_err(diagnostics::InvalidAlignmentValue {
                     span: lit.span,
@@ -319,7 +318,7 @@ impl AttributeParser for RustcAlignParser {
 
     fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         let (align, span) = self.0?;
-        Some(AttributeKind::RustcAlign { align, span: span.0 })
+        Some(AttributeKind::RustcAlign { align, span })
     }
 }
 
@@ -343,6 +342,6 @@ impl AttributeParser for RustcAlignStaticParser {
 
     fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         let (align, span) = self.0.0?;
-        Some(AttributeKind::RustcAlign { align, span: span.0 })
+        Some(AttributeKind::RustcAlign { align, span })
     }
 }

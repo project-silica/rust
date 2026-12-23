@@ -6,8 +6,7 @@
 pub struct Foo;
 
 //@ count foo/struct.Foo.html '//*[@class="impl-items"]//*[@class="method"]' 2
-//@ has - '//*[@class="impl-items"]//*[@class="method"]' 'pub fn foo(self)'
-//@ has - '//*[@class="impl-items"]//*[@class="method"]' 'pub fn bar(bar: ())'
+//@ !has - '//*[@class="impl-items"]//*[@class="method"]' 'mut'
 impl Foo {
     pub fn foo(mut self) {}
 
@@ -15,5 +14,5 @@ impl Foo {
 }
 
 //@ count foo/fn.baz.html '//pre[@class="rust item-decl"]' 1
-//@ has - '//pre[@class="rust item-decl"]' 'fn baz(foo: Foo)'
+//@ !has - '//pre[@class="rust item-decl"]' 'mut'
 pub fn baz(mut foo: Foo) {}

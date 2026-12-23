@@ -174,9 +174,12 @@ impl LocalContext {
                 self.input.typekind(*idx)
                     .map_or_else(err, |ty| {
                         let literal = if let Some(opts) = opts {
-                            opts.prefix(ty.base_type().map(|bt| *bt.kind()).ok_or_else(|| {
+                            #[allow(clippy::obfuscated_if_else)]
+                            opts.contains(ty.base_type().map(|bt| *bt.kind()).ok_or_else(|| {
                                 format!("cannot retrieve a type literal out of {ty}")
                             })?)
+                            .then(|| ty.type_kind())
+                            .unwrap_or_default()
                         } else {
                             ty.type_kind()
                         };

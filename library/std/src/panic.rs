@@ -151,7 +151,7 @@ impl<'a> PanicHookInfo<'a> {
     ///             location.line(),
     ///         );
     ///     } else {
-    ///         println!("panicked at unknown location");
+    ///         println!("panic occurred but can't get location information...");
     ///     }
     /// }));
     ///
@@ -162,7 +162,7 @@ impl<'a> PanicHookInfo<'a> {
     #[stable(feature = "panic_hooks", since = "1.10.0")]
     pub fn location(&self) -> Option<&'static Location<'static>> {
         // NOTE: If this is changed to sometimes return None,
-        // deal with that case in std::panicking::default_hook and std::panicking::panic_with_hook.
+        // deal with that case in std::panicking::default_hook and core::panicking::panic_fmt.
         Some(self.location)
     }
 

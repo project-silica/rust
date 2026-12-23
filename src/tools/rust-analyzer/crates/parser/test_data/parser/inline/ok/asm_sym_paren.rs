@@ -1,3 +1,3 @@
 fn foo() {
-    k#asm("", f = sym (foo::bar));
+    builtin#asm("", f = sym (foo::bar));
 }

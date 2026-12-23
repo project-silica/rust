@@ -18,7 +18,7 @@ pub use self::ref_decodable::RefDecodable;
 use crate::infer::canonical::{CanonicalVarKind, CanonicalVarKinds};
 use crate::mir;
 use crate::mir::interpret::{AllocId, ConstAllocation, CtfeProvenance};
-use crate::ty::{self, AdtDef, GenericArgs, Ty, TyCtxt};
+use crate::ty::{self, AdtDef, GenericArgsRef, Ty, TyCtxt};
 
 mod ref_decodable;
 
@@ -61,7 +61,7 @@ pub trait TyDecoder<'tcx>:
 
 pub trait EncodableWithShorthand<'tcx, E: TyEncoder<'tcx>>: Copy + Eq + Hash {
     type Variant: Encodable<E>;
-    fn variant(&self) -> Self::Variant;
+    fn variant(&self) -> &Self::Variant;
 }
 
 #[allow(rustc::usage_of_ty_tykind)]
@@ -69,7 +69,7 @@ impl<'tcx, E: TyEncoder<'tcx>> EncodableWithShorthand<'tcx, E> for Ty<'tcx> {
     type Variant = ty::TyKind<'tcx>;
 
     #[inline]
-    fn variant(&self) -> Self::Variant {
+    fn variant(&self) -> &Self::Variant {
         self.kind()
     }
 }
@@ -78,8 +78,8 @@ impl<'tcx, E: TyEncoder<'tcx>> EncodableWithShorthand<'tcx, E> for ty::Predicate
     type Variant = ty::PredicateKind<'tcx>;
 
     #[inline]
-    fn variant(&self) -> Self::Variant {
-        *self
+    fn variant(&self) -> &Self::Variant {
+        self
     }
 }
 
@@ -106,7 +106,7 @@ where
 
     // The shorthand encoding uses the same usize as the
     // discriminant, with an offset so they can't conflict.
-    let discriminant = intrinsics::discriminant_value(&variant);
+    let discriminant = intrinsics::discriminant_value(variant);
     assert!(SHORTHAND_OFFSET > discriminant as usize);
 
     let shorthand = start + SHORTHAND_OFFSET;
@@ -230,7 +230,7 @@ impl<'tcx, D: TyDecoder<'tcx>> Decodable<D> for ty::Clause<'tcx> {
     }
 }
 
-impl<'tcx, D: TyDecoder<'tcx>> Decodable<D> for GenericArgs<'tcx> {
+impl<'tcx, D: TyDecoder<'tcx>> Decodable<D> for GenericArgsRef<'tcx> {
     fn decode(decoder: &mut D) -> Self {
         let len = decoder.read_usize();
         let tcx = decoder.interner();

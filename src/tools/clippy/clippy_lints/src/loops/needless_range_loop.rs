@@ -15,6 +15,7 @@ use rustc_hir::intravisit::{Visitor, walk_expr};
 use rustc_hir::{BinOpKind, BorrowKind, Closure, Expr, ExprKind, HirId, Mutability, Pat, PatKind, QPath};
 use rustc_lint::LateContext;
 use rustc_middle::middle::region;
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Ty};
 use rustc_span::symbol::{Symbol, sym};
 use rustc_span::{Span, SyntaxContext};
@@ -418,7 +419,7 @@ impl<'tcx> Visitor<'tcx> for VarVisitor<'_, 'tcx> {
                 for expr in args {
                     let ty = self.cx.typeck_results().expr_ty_adjusted(expr);
                     self.prefer_mutable = false;
-                    if let ty::Ref(_, _, mutbl) = ty.kind()
+                    if let ty::Ref(_, _, mutbl) = *ty.kind()
                         && mutbl == Mutability::Mut
                     {
                         self.prefer_mutable = true;
@@ -439,7 +440,7 @@ impl<'tcx> Visitor<'tcx> for VarVisitor<'_, 'tcx> {
                     iter::once(receiver).chain(args.iter()),
                 ) {
                     self.prefer_mutable = false;
-                    if let ty::Ref(_, _, mutbl) = ty.kind()
+                    if let ty::Ref(_, _, mutbl) = *ty.kind()
                         && mutbl == Mutability::Mut
                     {
                         self.prefer_mutable = true;

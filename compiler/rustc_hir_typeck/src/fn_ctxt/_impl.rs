@@ -2,12 +2,12 @@ use std::collections::hash_map::Entry;
 use std::slice;
 
 use rustc_abi::FieldIdx;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_data_structures::thin_vec::ThinVec;
 use rustc_errors::{
     Applicability, Diag, DiagCtxtHandle, Diagnostic, ErrorGuaranteed, Level, MultiSpan,
 };
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def::{CtorOf, DefKind, Res};
 use rustc_hir::def_id::DefId;
 use rustc_hir::intravisit::Visitor;
@@ -22,13 +22,15 @@ use rustc_hir_analysis::hir_ty_lowering::{
 };
 use rustc_infer::infer::canonical::{Canonical, OriginalQueryValues, QueryResponse};
 use rustc_infer::infer::{DefineOpaqueTypes, InferResult};
-use rustc_infer::traits::{TraitErrors, WellFormedLoc};
+use rustc_infer::traits::TraitErrors;
 use rustc_lint_defs::builtin::{SELF_CONSTRUCTOR_FROM_OUTER_ITEM, UNREACHABLE_CODE};
-use rustc_middle::ty::adjustment::{Adjust, Adjustment, AutoBorrow, DerefAdjustKind};
+use rustc_middle::ty::adjustment::{
+    Adjust, Adjustment, AutoBorrow, AutoBorrowMutability, DerefAdjustKind,
+};
 use rustc_middle::ty::{
-    self, AdtKind, CanonicalUserType, GenericArgs, GenericParamDefKind, IsIdentity, SizedTraitKind,
-    SplattedDef, Ty, TyCtxt, TypeFoldable, TypeVisitable, TypeVisitableExt, Unnormalized, UserArgs,
-    UserSelfTy,
+    self, AdtKind, CanonicalUserType, GenericArgsRef, GenericParamDefKind, IsIdentity,
+    SizedTraitKind, SplattedDef, Ty, TyCtxt, TypeFoldable, TypeVisitable, TypeVisitableExt,
+    Unnormalized, UserArgs, UserSelfTy,
 };
 use rustc_span::def_id::LocalDefId;
 use rustc_span::hygiene::DesugaringKind;
@@ -82,8 +84,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // `.await` operator.
             Some(DesugaringKind::Await) => return,
 
-            // Don't lint *within* contract attrs
-            Some(DesugaringKind::Contract) => return,
             _ => {}
         }
 
@@ -235,7 +235,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         &self,
         hir_id: HirId,
         fn_id: SplatLoweringInfo<'tcx>,
-        callee_generic_args: Option<GenericArgs<'tcx>>,
+        callee_generic_args: Option<GenericArgsRef<'tcx>>,
         first_tupled_arg_index: u16,
         tupled_args_count: u16,
     ) {
@@ -283,7 +283,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         }
     }
 
-    fn write_args(&self, node_id: HirId, args: GenericArgs<'tcx>) {
+    fn write_args(&self, node_id: HirId, args: GenericArgsRef<'tcx>) {
         if !args.is_empty() {
             debug!("write_args({:?}, {:?}) in fcx {}", node_id, args, self.tag());
 
@@ -303,7 +303,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         &self,
         hir_id: HirId,
         def_id: DefId,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
         user_self_ty: Option<UserSelfTy<'tcx>>,
     ) {
         debug!("fcx {}", self.tag());
@@ -357,7 +357,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             match a.kind {
                 Adjust::NeverToAny => {
                     if let ty::Infer(ty::TyVar(a_id)) = a.target.kind() {
-                        self.diverging_type_vars.borrow_mut().push(a_id);
+                        self.diverging_type_vars.borrow_mut().push(*a_id);
                         debug!("apply_adjustments: adding `{:?}` as diverging type var", a.target);
                     }
                 }
@@ -391,8 +391,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         let autoborrow_mut = adj.iter().any(|adj| {
             matches!(
-                adj.kind,
-                Adjust::Borrow(autoborrow) if autoborrow.mutability().is_mut()
+                adj,
+                &Adjustment {
+                    kind: Adjust::Borrow(AutoBorrow::Ref(AutoBorrowMutability::Mut { .. })),
+                    ..
+                }
             )
         });
 
@@ -462,20 +465,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     where
         T: TypeFoldable<TyCtxt<'tcx>>,
     {
-        self.normalize_with_cause(span, value, ObligationCauseCode::Misc)
-    }
-
-    pub(crate) fn normalize_with_cause<T>(
-        &self,
-        span: Span,
-        value: Unnormalized<'tcx, T>,
-        code: ObligationCauseCode<'tcx>,
-    ) -> T
-    where
-        T: TypeFoldable<TyCtxt<'tcx>>,
-    {
         self.register_infer_ok_obligations(
-            self.at(&self.cause(span, code), self.param_env).normalize(value),
+            self.at(&self.misc(span), self.param_env).normalize(value),
         )
     }
 
@@ -552,11 +543,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
     pub(crate) fn lower_ty(&self, hir_ty: &hir::Ty<'_>) -> LoweredTy<'tcx> {
         let ty = self.lowerer().lower_ty(hir_ty);
-        self.register_wf_obligation(
-            ty.into(),
-            hir_ty.span,
-            ObligationCauseCode::WellFormed(WellFormedLoc::HirId(hir_ty.hir_id)),
-        );
+        self.register_wf_obligation(ty.into(), hir_ty.span, ObligationCauseCode::WellFormed(None));
         LoweredTy::from_raw(self, hir_ty.span, ty)
     }
 
@@ -604,7 +591,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     pub(super) fn user_args_for_adt(ty: LoweredTy<'tcx>) -> UserArgs<'tcx> {
         match (ty.raw.kind(), ty.normalized.kind()) {
             (ty::Adt(_, args), _) => UserArgs { args, user_self_ty: None },
-            (_, ty::Adt(ref adt, args)) => UserArgs {
+            (_, ty::Adt(adt, args)) => UserArgs {
                 args,
                 user_self_ty: Some(UserSelfTy { impl_def_id: adt.did(), self_ty: ty.raw }),
             },
@@ -621,21 +608,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         self.register_wf_obligation(
             ct.into(),
             self.tcx.hir_span(const_arg.hir_id),
-            ObligationCauseCode::WellFormed(WellFormedLoc::HirId(const_arg.hir_id)),
-        );
-        ct
-    }
-
-    pub(crate) fn lower_const_arg_expr(
-        &self,
-        expr: &hir::Expr<'_>,
-        ty: Ty<'tcx>,
-    ) -> ty::Const<'tcx> {
-        let ct = self.lowerer().lower_const_arg_expr(expr, ty);
-        self.register_wf_obligation(
-            ct.into(),
-            expr.span,
-            ObligationCauseCode::WellFormed(WellFormedLoc::None),
+            ObligationCauseCode::WellFormed(None),
         );
         ct
     }
@@ -691,13 +664,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     }
 
     /// Registers obligations that all `args` are well-formed.
-    pub(crate) fn add_wf_bounds(&self, args: GenericArgs<'tcx>, span: Span, hir_id: HirId) {
+    pub(crate) fn add_wf_bounds(&self, args: GenericArgsRef<'tcx>, span: Span) {
         for term in args.iter().filter_map(ty::GenericArg::as_term) {
-            self.register_wf_obligation(
-                term,
-                span,
-                ObligationCauseCode::WellFormed(WellFormedLoc::HirId(hir_id)),
-            );
+            self.register_wf_obligation(term, span, ObligationCauseCode::WellFormed(None));
         }
     }
 
@@ -708,7 +677,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         &self,
         span: Span,
         field: &'tcx ty::FieldDef,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
     ) -> Ty<'tcx> {
         self.normalize(span, field.ty(self.tcx, args))
     }
@@ -728,7 +697,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             }
             ty::TypingMode::Coherence
             | ty::TypingMode::Reflection
-            | ty::TypingMode::PostTypeckThroughBorrowck { .. }
+            | ty::TypingMode::PostTypeckUntilBorrowck { .. }
             | ty::TypingMode::PostBorrowck { .. }
             | ty::TypingMode::PostAnalysis
             | ty::TypingMode::Codegen => {
@@ -841,7 +810,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         self.register_wf_obligation(
             ty.raw.into(),
             qself.span,
-            ObligationCauseCode::WellFormed(WellFormedLoc::HirId(hir_id)),
+            ObligationCauseCode::WellFormed(None),
         );
         self.select_obligations_where_possible(|_| {});
 
@@ -1037,9 +1006,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         span: Span,
         path_span: Span,
         hir_id: HirId,
-        call_args: Option<&'tcx [hir::Expr<'tcx>]>,
+        has_args: bool,
     ) -> (Ty<'tcx>, Res) {
-        let has_args = call_args.is_some();
         let tcx = self.tcx;
 
         let generic_segments = match res {
@@ -1357,7 +1325,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             generic_segments: &'a [GenericPathSegment],
             infer_args_for_err: &'a FxHashSet<usize>,
             segments: &'tcx [hir::PathSegment<'tcx>],
-            call_args: Option<&'tcx [hir::Expr<'tcx>]>,
         }
         impl<'a, 'tcx> GenericArgsLowerer<'a, 'tcx> for CtorGenericArgsCtxt<'a, 'tcx> {
             fn args_for_def_id(
@@ -1426,26 +1393,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 infer_args: bool,
             ) -> ty::GenericArg<'tcx> {
                 let tcx = self.fcx.tcx();
-                // For arg position params, the generic arg comes from the call argument
-                // rather than an inference variable.
-                if let Some(pos) = param.kind.arg_pos() {
-                    let Some(args) = self.call_args else {
-                        let guard =
-                            self.fcx.dcx().span_err(self.span, "argument should be provided");
-                        return ty::Const::new_error(tcx, guard).into();
-                    };
-
-                    let Some(arg) = args.get(pos as usize) else {
-                        let guard = self
-                            .fcx
-                            .dcx()
-                            .span_delayed_bug(self.span, "missing argument for const param");
-                        return ty::Const::new_error(tcx, guard).into();
-                    };
-                    let ty =
-                        tcx.type_of(param.def_id).instantiate(tcx, preceding_args).skip_norm_wip();
-                    return self.fcx.lower_const_arg_expr(arg, ty).into();
-                }
                 if !infer_args && let Some(default) = param.default_value(tcx) {
                     // If we have a default, then it doesn't matter that we're not inferring
                     // the type/const arguments: We provide the default where any is missing.
@@ -1473,7 +1420,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     generic_segments: &generic_segments,
                     infer_args_for_err: &infer_args_for_err,
                     segments,
-                    call_args,
                 },
             )
         });
@@ -1501,9 +1447,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // This also occurs for an enum variant on a type alias.
             let impl_ty = self.normalize(span, tcx.type_of(impl_def_id).instantiate(tcx, args));
             let self_ty = self.normalize(span, Unnormalized::new_wip(self_ty));
-            match self.eq_raw(
-                &self.misc(span),
-                self.param_env,
+            match self.at(&self.misc(span), self.param_env).eq(
                 DefineOpaqueTypes::Yes,
                 impl_ty,
                 self_ty,
@@ -1532,7 +1476,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         &self,
         span: Span,
         def_id: DefId,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
         hir_id: HirId,
     ) {
         self.add_required_obligations_with_code(span, def_id, args, |idx, span| {
@@ -1545,7 +1489,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         &self,
         span: Span,
         def_id: DefId,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
         code: impl Fn(usize, Span) -> ObligationCauseCode<'tcx>,
     ) {
         let param_env = self.param_env;

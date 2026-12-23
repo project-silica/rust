@@ -1,4 +1,4 @@
-error: duplicate `deprecated` attributes
+error: multiple `deprecated` attributes
   --> $DIR/attr-order-deprecated.rs:3:1
    |
 LL | #[deprecated = "BBB"]

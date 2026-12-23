@@ -3,8 +3,8 @@ use std::convert::identity;
 use rustc_ast::token::Delimiter;
 use rustc_ast::tokenstream::{DelimSpan, WithTokens};
 use rustc_ast::{AttrItem, Attribute, LitKind, ast, token};
-use rustc_attr_ir::target::{AstTarget, Target};
-use rustc_attr_ir::{AttrErrorGuaranteed, AttrPath, CfgEntry, RustcVersion};
+use rustc_attr_ir::target::Target;
+use rustc_attr_ir::{AttrPath, CfgEntry, RustcVersion};
 use rustc_errors::{Applicability, Diagnostic, PResult, msg};
 use rustc_feature::{Features, GatedCfg, find_gated_cfg};
 use rustc_lint_defs::builtin::UNEXPECTED_CFGS;
@@ -14,7 +14,7 @@ use rustc_session::Session;
 use rustc_session::config::ExpectedValues;
 use rustc_session::diagnostics::feature_err;
 use rustc_session::parse::ParseSess;
-use rustc_span::{Span, Symbol, sym};
+use rustc_span::{ErrorGuaranteed, Span, Symbol, sym};
 use thin_vec::ThinVec;
 
 use crate::attributes::AttributeSafety;
@@ -79,7 +79,7 @@ pub fn parse_cfg(cx: &mut AcceptContext<'_, '_>, args: &ArgParser) -> Option<Cfg
 pub fn parse_cfg_entry(
     cx: &mut AcceptContext<'_, '_>,
     item: &MetaItemOrLitParser,
-) -> Result<CfgEntry, AttrErrorGuaranteed> {
+) -> Result<CfgEntry, ErrorGuaranteed> {
     Ok(match item {
         MetaItemOrLitParser::MetaItemParser(meta) => match meta.args() {
             ArgParser::List(list) => match meta.path().word_sym() {
@@ -126,7 +126,7 @@ fn parse_cfg_entry_version(
     cx: &mut AcceptContext<'_, '_>,
     list: &MetaItemListParser,
     meta_span: Span,
-) -> Result<CfgEntry, AttrErrorGuaranteed> {
+) -> Result<CfgEntry, ErrorGuaranteed> {
     try_gate_cfg(sym::version, meta_span, cx.sess(), cx.features_option());
     let Some(version) = list.as_single() else {
         return Err(cx.emit_err(diagnostics::ExpectedSingleVersionLiteral { span: list.span }));
@@ -150,7 +150,7 @@ fn parse_cfg_entry_target(
     cx: &mut AcceptContext<'_, '_>,
     list: &MetaItemListParser,
     meta_span: Span,
-) -> Result<CfgEntry, AttrErrorGuaranteed> {
+) -> Result<CfgEntry, ErrorGuaranteed> {
     if let Some(features) = cx.features_option()
         && !features.cfg_target_compact()
     {
@@ -188,7 +188,7 @@ pub(crate) fn parse_name_value(
     value: Option<&NameValueParser>,
     span: Span,
     cx: &mut AcceptContext<'_, '_>,
-) -> Result<CfgEntry, AttrErrorGuaranteed> {
+) -> Result<CfgEntry, ErrorGuaranteed> {
     try_gate_cfg(name, span, cx.sess(), cx.features_option());
 
     let value = match value {
@@ -228,21 +228,14 @@ pub(crate) fn parse_name_value(
 
 pub fn eval_config_entry(sess: &Session, cfg_entry: &CfgEntry) -> EvalConfigResult {
     match cfg_entry {
-        CfgEntry::All(subs, span) => {
-            // `collect` would eagerly allocate in the happy case
-            let mut failed_subs = ThinVec::new();
+        CfgEntry::All(subs, ..) => {
             for sub in subs {
                 let res = eval_config_entry(sess, sub);
                 if !res.as_bool() {
-                    failed_subs.push(sub.clone());
+                    return res;
                 }
             }
-
-            match failed_subs.len() {
-                0 => EvalConfigResult::True,
-                1 => EvalConfigResult::False { reason: failed_subs.remove(0) },
-                _ => EvalConfigResult::False { reason: CfgEntry::All(failed_subs, *span) },
-            }
+            EvalConfigResult::True
         }
         CfgEntry::Any(subs, _) => {
             for sub in subs {
@@ -313,8 +306,7 @@ pub fn parse_cfg_attr(
     features: Option<&Features>,
     lint_node_id: ast::NodeId,
 ) -> Option<(CfgEntry, Vec<(WithTokens<AttrItem>, Span)>)> {
-    let item = cfg_attr.get_normal_item();
-    match &item.args {
+    match &cfg_attr.get_normal_item().args {
         ast::AttrArgs::Delimited(ast::DelimArgs { dspan, delim, tokens }) if !tokens.is_empty() => {
             check_cfg_attr_bad_delim(&sess.psess, *dspan, *delim);
             match parse_in(&sess.psess, tokens.clone(), "`cfg_attr` input", |p| {
@@ -324,11 +316,11 @@ pub fn parse_cfg_attr(
                 Err(e) => {
                     let suggestions = CFG_ATTR_TEMPLATE.suggestions(
                         ParsedDescription::Attribute,
-                        item.unsafety,
+                        cfg_attr.get_normal_item().unsafety,
                         sym::cfg_attr,
                     );
                     e.with_span_suggestions(
-                        item.span,
+                        cfg_attr.get_normal_item().span,
                         "must be of the form",
                         suggestions,
                         Applicability::HasPlaceholders,
@@ -342,24 +334,25 @@ pub fn parse_cfg_attr(
             }
         }
         _ => {
-            let (span, reason) =
-                if let ast::AttrArgs::Delimited(ast::DelimArgs { dspan, .. }) = item.args {
-                    (dspan.entire(), AttributeParseErrorReason::ExpectedAtLeastOneArgument)
-                } else {
-                    (item.span, AttributeParseErrorReason::ExpectedList)
-                };
+            let (span, reason) = if let ast::AttrArgs::Delimited(ast::DelimArgs { dspan, .. }) =
+                cfg_attr.get_normal_item().args
+            {
+                (dspan.entire(), AttributeParseErrorReason::ExpectedAtLeastOneArgument)
+            } else {
+                (cfg_attr.get_normal_item().span, AttributeParseErrorReason::ExpectedList)
+            };
 
             sess.dcx().emit_err(AttributeParseError {
                 span,
-                inner_span: item.span,
+                inner_span: cfg_attr.get_normal_item().span,
                 template: CFG_ATTR_TEMPLATE,
-                path: AttrPath::from_ast(&item.path, identity),
+                path: AttrPath::from_ast(&cfg_attr.get_normal_item().path, identity),
                 description: ParsedDescription::Attribute,
                 reason,
                 suggestions: diagnostics::AttributeParseErrorSuggestions::CreatedByTemplate(
                     CFG_ATTR_TEMPLATE.suggestions(
                         ParsedDescription::Attribute,
-                        item.unsafety,
+                        cfg_attr.get_normal_item().unsafety,
                         sym::cfg_attr,
                     ),
                 ),
@@ -396,27 +389,26 @@ fn parse_cfg_attr_internal<'a>(
     )?;
     let pred_span = pred_start.with_hi(parser.token.span.hi());
 
-    let item = attribute.get_normal_item();
     let cfg_predicate = AttributeParser::parse_single_args(
         sess,
         attribute.span,
-        item.span,
+        attribute.get_normal_item().span,
         attribute.style,
-        AttrPath::from_ast(&item.path, identity),
-        Some(item.unsafety),
+        AttrPath { segments: attribute.path().into_boxed_slice(), span: attribute.span },
+        Some(attribute.get_normal_item().unsafety),
         AttributeSafety::Normal,
         ParsedDescription::Attribute,
         pred_span,
         lint_node_id,
-        AstTarget::None(Target::Crate),
+        Target::Crate,
         features,
         ShouldEmit::ErrorsAndLints { recovery: Recovery::Allowed },
         &meta,
         parse_cfg_entry,
         &CFG_ATTR_TEMPLATE,
     )
-    .map_err(|_err: AttrErrorGuaranteed| {
-        // We have an `AttrErrorGuaranteed` so this delayed bug cannot fail, but we need a `Diag` for the `PResult` so we make one anyways
+    .map_err(|_err: ErrorGuaranteed| {
+        // We have an `ErrorGuaranteed` so this delayed bug cannot fail, but we need a `Diag` for the `PResult` so we make one anyways
         let mut diag = sess.dcx().struct_err(
             "cfg_entry parsing failing with `ShouldEmit::ErrorsAndLints` should emit a error.",
         );

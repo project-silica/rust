@@ -1,8 +1,8 @@
-error[E0277]: expected `Fn(&'a ())` signature, found `()`
+error[E0277]: expected an `Fn(&'a ())` closure, found `()`
   --> $DIR/const-host-effect-hrtb-no-ice.rs:9:21
    |
 LL |     with_positive::<()>();
-   |                     ^^ expected `Fn(&'a ())` signature, found `()`
+   |                     ^^ expected an `Fn(&'a ())` closure, found `()`
    |
    = help: the trait `for<'a> Fn(&'a ())` is not implemented for `()`
 note: required by a bound in `with_positive`

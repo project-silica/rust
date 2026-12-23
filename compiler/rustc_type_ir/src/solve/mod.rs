@@ -16,9 +16,10 @@ use tracing::debug;
 use crate::inherent::*;
 use crate::lang_items::SolverTraitLangItem;
 use crate::region_constraint::RegionConstraint;
+use crate::search_graph::PathKind;
 use crate::{
-    self as ty, Canonical, CantBeErased, Const, ConstVid, FloatVid, GenericArgKind, InferConst,
-    IntVid, Interner, TermKind, TyVid, TypingMode, Upcast,
+    self as ty, Canonical, CanonicalVarValues, CantBeErased, Const, ConstVid, FloatVid,
+    GenericArgKind, InferConst, IntVid, Interner, TermKind, TyVid, TypingMode, Upcast,
 };
 
 pub type CanonicalInputData<I> =
@@ -80,6 +81,87 @@ impl From<RerunNonErased> for NoSolutionOrRerunNonErased {
     }
 }
 
+/// A small set of up to 3 `Copy` elements, used as an optimization in [`RerunCondition`].
+/// The entire set can be `Copy`ed because of this requirement.
+///
+/// Set properties maintained using [`union`](SmallCopySet::union), which deduplicates values.
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+#[derive(TypeVisitable_Generic, TypeFoldable_Generic, GenericTypeVisitable)]
+#[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
+pub enum SmallCopySet<T: Copy + Debug + Hash + Eq> {
+    Empty,
+    One([T; 1]),
+    Two([T; 2]),
+    Three([T; 3]),
+}
+
+impl<T: Copy + Debug + Hash + Eq> SmallCopySet<T> {
+    fn empty() -> Self {
+        Self::Empty
+    }
+
+    fn new(first: T) -> Self {
+        Self::One([first])
+    }
+
+    /// Computes the union of two lists. Duplicates are removed.
+    ///
+    /// Since the set can hold at most 3 elements, returns `None` if the resulting set cannot be
+    /// represented.
+    ///
+    /// In the context of [`RerunCondition`], this means we fall back to rerunning unconditionally.
+    /// This can be beneficial, since at some point, tracking all the conditions under which a query
+    /// has to be rerun becomes slower than just rerunning unconditionally. This is especially so,
+    /// since as long as rerun conditions are tracked, we keep executing the current query. As soon as
+    /// we cannot track anymore, and unconditionally rerun, we also abort the current query.
+    /// By at some point opting to abort early, we may save a lot of time skipping further work
+    /// that will have to likely be redone anyway.
+    ///
+    /// note that *not* all cases are handled. you can union two lists of two elements with equal
+    /// elements, and still get `none` back. checking for all cases is more work than just rerunning
+    /// in some cases.
+    fn union(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Empty, other) | (other, Self::Empty) => Some(other),
+
+            (Self::One([a]), Self::One([b])) if a == b => Some(Self::One([a])),
+            (Self::One([a]), Self::One([b])) => Some(Self::Two([a, b])),
+            (Self::One([a]), Self::Two([b, c])) | (Self::Two([a, b]), Self::One([c]))
+                if a == b && b == c =>
+            {
+                Some(Self::One([a]))
+            }
+            (Self::One([a]), Self::Two([b, c])) | (Self::Two([a, b]), Self::One([c])) if a == b => {
+                Some(Self::Two([a, c]))
+            }
+            (Self::One([a]), Self::Two([b, c])) | (Self::Two([a, b]), Self::One([c])) if a == c => {
+                Some(Self::Two([a, b]))
+            }
+            (Self::One([a]), Self::Two([b, c])) | (Self::Two([a, b]), Self::One([c])) if b == c => {
+                Some(Self::Two([a, b]))
+            }
+            (Self::One([a]), Self::Two([b, c])) | (Self::Two([a, b]), Self::One([c])) => {
+                Some(Self::Three([a, b, c]))
+            }
+            // There are some more cases we could handle, like 2 + 2 => 3 if there's one duplicate,
+            // But the check seems to be more expensive than the gain. Even then, the difference is
+            // tiny, and could just be noise. Not worth it regardless.
+            _ => None,
+        }
+    }
+}
+
+impl<T: Copy + Debug + Hash + Eq> AsRef<[T]> for SmallCopySet<T> {
+    fn as_ref(&self) -> &[T] {
+        match self {
+            Self::Empty => &[],
+            Self::One(l) => l,
+            Self::Two(l) => l,
+            Self::Three(l) => l,
+        }
+    }
+}
+
 /// Information about how we accessed opaque types
 /// This is what the trait solver does when each states is encountered:
 ///
@@ -87,7 +169,7 @@ impl From<RerunNonErased> for NoSolutionOrRerunNonErased {
 /// | ----------------------- | ----- | -------------------------------------------------------------------------------------------------------------------- |
 /// | never                   | no    | no                                                                                                                   |
 /// | always                  | yes   | yes                                                                                                                  |
-/// | post-analysis           | no    | only if TypingMode::PostAnalysis                                                                                     |
+/// | [defid in storage]      | no    | only if any of the defids in the list is in the opaque type storage OR if TypingMode::PostAnalysis                   |
 /// | opaque with hidden type | no    | only if any of the opaques in the opaque type storage has a hidden type in this list AND if TypingMode::Typeck       |
 ///
 /// - "bail" is implemented with [`should_bail`](Self::should_bail).
@@ -98,66 +180,79 @@ impl From<RerunNonErased> for NoSolutionOrRerunNonErased {
 /// - Rerun goal is implemented with `should_rerun_after_erased_canonicalization`, on the `EvalCtxt`.
 ///
 /// Some variant names contain an `Or` here. They rerun when any of the two conditions applies
-#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+#[derive_where(Copy, Clone, Debug, Hash, PartialEq, Eq; I: Interner)]
 #[derive(TypeVisitable_Generic, TypeFoldable_Generic, GenericTypeVisitable)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
-pub enum RerunCondition {
+pub enum RerunCondition<I: Interner> {
     Never,
 
     /// Note that this only reruns according to the condition *if* we are in [`TypingMode::Typeck`].
     AnyOpaqueHasInferAsHidden,
-    /// Unconditionally reruns in post-analysis
-    InPostAnalysis,
+    /// Note: unconditionally reruns in postanalysis
+    OpaqueInStorage(SmallCopySet<I::LocalDefId>),
 
-    /// Merges [`Self::AnyOpaqueHasInferAsHidden`] and [`Self::InPostAnalysis`].
-    /// Note that just like the unmerged [`Self::AnyOpaqueHasInferAsHidden`], that part of the
+    /// Merges [`Self::AnyOpaqueHasInferAsHidden`] and [`Self::OpaqueInStorage`].
+    /// Note that just like the unmerged [`Self::OpaqueInStorage`], that part of the
     /// condition only matters in [`TypingMode::Typeck`]
-    InPostAnalysisOrAnyOpaqueHasInferAsHidden,
+    OpaqueInStorageOrAnyOpaqueHasInferAsHidden(SmallCopySet<I::LocalDefId>),
 
     Always,
 }
 
-impl RerunCondition {
+impl<I: Interner> RerunCondition<I> {
     /// Merge two rerun states according to the following transition diagram
     /// (some cells are empty because the table is symmetric, i.e. `a.merge(b)` == `b.merge(a)`).
     ///
     /// - "self" here means the current state, i.e. the state of the current column
+    /// - square brackets represents that this is a list of things. Even if the state doesn't
+    /// change, we might grow the list to effectively end up in a different state anyway
+    /// - `[o. in s.]` abbreviates "opaque in storage"
     ///
     ///
-    /// |                                 | never  | always | post-analysis | opaque has infer as hidden    | post-analysis or i. as hidden |
-    /// | ------------------------------- | ------ | ------ | ------------- | ----------------------------- | ----------------------------- |
-    /// | never                           | self   | self   | self          | self                          | self                          |
-    /// | always                          |        | always | always        | always                        | always                        |
-    /// | post-analysis                   |        |        | self          | post-analysis or i. as hidden | self                          |
-    /// | opaque has infer as hidden type |        |        |               | self                          | to self                       |
+    /// |                                 | never  | always | [opaque in storage] | opaque has infer as hidden | [o. in s.] or i. as hidden |
+    /// | ------------------------------- | ------ | ------ | ------------------- | -------------------------- | -------------------------- |
+    /// | never                           | self   | self   | self                | self                       | self                       |
+    /// | always                          |        | always | always              | always                     | always                     |
+    /// | [opaque in storage]             |        |        | concat self         | [o. in s.] or i. as hidden | concat to self             |
+    /// | opaque has infer as hidden type |        |        |                     | self                       | to self                    |
     ///
     fn merge(self, other: Self) -> Self {
         let merged = match (self, other) {
             (Self::Never, other) | (other, Self::Never) => other,
             (Self::Always, _) | (_, Self::Always) => Self::Always,
 
-            (Self::InPostAnalysis, Self::InPostAnalysis) => self,
+            (Self::OpaqueInStorage(a), Self::OpaqueInStorage(b)) => {
+                a.union(b).map(Self::OpaqueInStorage).unwrap_or(Self::Always)
+            }
             (Self::AnyOpaqueHasInferAsHidden, Self::AnyOpaqueHasInferAsHidden) => {
                 Self::AnyOpaqueHasInferAsHidden
             }
-            (Self::AnyOpaqueHasInferAsHidden, Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden)
-            | (Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden, Self::AnyOpaqueHasInferAsHidden) => {
-                Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden
-            }
+            (
+                Self::AnyOpaqueHasInferAsHidden,
+                Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a),
+            )
+            | (
+                Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a),
+                Self::AnyOpaqueHasInferAsHidden,
+            ) => Self::OpaqueInStorage(a),
 
             (
-                Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden,
-                Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden,
-            ) => Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden,
+                Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a),
+                Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b),
+            ) => a
+                .union(b)
+                .map(Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden)
+                .unwrap_or(Self::Always),
 
-            (Self::InPostAnalysis, Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden)
-            | (Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden, Self::InPostAnalysis) => {
-                Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden
-            }
+            (Self::OpaqueInStorage(a), Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b))
+            | (Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b), Self::OpaqueInStorage(a)) => a
+                .union(b)
+                .map(Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden)
+                .unwrap_or(Self::Always),
 
-            (Self::InPostAnalysis, Self::AnyOpaqueHasInferAsHidden)
-            | (Self::AnyOpaqueHasInferAsHidden, Self::InPostAnalysis) => {
-                Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden
+            (Self::OpaqueInStorage(a), Self::AnyOpaqueHasInferAsHidden)
+            | (Self::AnyOpaqueHasInferAsHidden, Self::OpaqueInStorage(a)) => {
+                Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a)
             }
         };
         debug!("merging rerun state {self:?} + {other:?} => {merged:?}");
@@ -169,8 +264,8 @@ impl RerunCondition {
         match self {
             Self::Always => Err(RerunNonErased(())),
             Self::Never
-            | Self::InPostAnalysis
-            | Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden
+            | Self::OpaqueInStorage(_)
+            | Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(_)
             | Self::AnyOpaqueHasInferAsHidden => Ok(()),
         }
     }
@@ -182,8 +277,8 @@ impl RerunCondition {
         match self {
             Self::Never => false,
             Self::Always
-            | Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden
-            | Self::InPostAnalysis
+            | Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(_)
+            | Self::OpaqueInStorage(_)
             | Self::AnyOpaqueHasInferAsHidden => true,
         }
     }
@@ -206,23 +301,23 @@ pub enum RerunReason {
     TryStallCoroutine,
 }
 
-#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+#[derive_where(Copy, Clone, Debug, Hash, PartialEq, Eq; I: Interner)]
 #[derive(TypeVisitable_Generic, TypeFoldable_Generic, GenericTypeVisitable)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
-pub struct AccessedOpaques {
+pub struct AccessedOpaques<I: Interner> {
     #[cfg_attr(feature = "nightly", type_visitable(ignore))]
     #[type_foldable(identity)]
     pub reason: Option<RerunReason>,
-    pub rerun: RerunCondition,
+    pub rerun: RerunCondition<I>,
 }
 
-impl Default for AccessedOpaques {
+impl<I: Interner> Default for AccessedOpaques<I> {
     fn default() -> Self {
         Self { reason: None, rerun: RerunCondition::Never }
     }
 }
 
-impl AccessedOpaques {
+impl<I: Interner> AccessedOpaques<I> {
     pub fn update(&mut self, other: Self) -> Result<(), RerunNonErased> {
         *self = Self {
             // prefer the newest reason
@@ -254,7 +349,22 @@ impl AccessedOpaques {
 
     pub fn rerun_if_in_post_analysis(&mut self, reason: RerunReason) -> Result<(), RerunNonErased> {
         debug!("set rerun if post analysis");
-        self.update(AccessedOpaques { reason: Some(reason), rerun: RerunCondition::InPostAnalysis })
+        self.update(AccessedOpaques {
+            reason: Some(reason),
+            rerun: RerunCondition::OpaqueInStorage(SmallCopySet::empty()),
+        })
+    }
+
+    pub fn rerun_if_opaque_in_opaque_type_storage(
+        &mut self,
+        reason: RerunReason,
+        defid: I::LocalOpaqueTyId,
+    ) -> Result<(), RerunNonErased> {
+        debug!("set rerun if opaque type {defid:?} in storage");
+        self.update(AccessedOpaques {
+            reason: Some(reason),
+            rerun: RerunCondition::OpaqueInStorage(SmallCopySet::new(defid.into())),
+        })
     }
 
     pub fn rerun_if_any_opaque_has_infer_as_hidden_type(
@@ -301,15 +411,22 @@ impl<I: Interner, P> Goal<I, P> {
 
 /// Why a specific goal has to be proven.
 ///
-/// This is used by proof tree visitors, especially for diagnostics purposes.
+/// This is necessary as we treat nested goals different depending on
+/// their source. This is used to decide whether a cycle is coinductive.
+/// See the documentation of `EvalCtxt::step_kind_for_source` for more details
+/// about this.
 ///
-/// FIXME(-Znext-solver=coinductive): This will also matter in the future when
-/// deciding whether a step in a cycle is coinductive. We're currently still
-/// matching the old solver behavior here for now, so the `GoalSource` is ignored.
+/// It is also used by proof tree visitors, e.g. for diagnostics purposes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "nightly", derive(StableHash))]
 pub enum GoalSource {
     Misc,
+    /// A nested goal required to prove that types are equal/subtypes.
+    /// This is always an unproductive step.
+    ///
+    /// This is also used for all `NormalizesTo` goals as we they are used
+    /// to relate types in `AliasRelate`.
+    TypeRelating,
     /// We're proving a where-bound of an impl.
     ImplWhereBound,
     /// Const conditions that need to hold for `[const]` alias bounds to hold.
@@ -321,8 +438,12 @@ pub enum GoalSource {
     /// 2. for rigid projections's trait goal,
     /// 3. for GAT where clauses.
     AliasWellFormed,
-    /// Normalizing happens in the current context and is unproductive by itself.
-    Normalization,
+    /// In case normalizing aliases in nested goals cycles, eagerly normalizing these
+    /// aliases in the context of the parent may incorrectly change the cycle kind.
+    /// Normalizing aliases in goals therefore tracks the original path kind for this
+    /// nested goal. See the comment of the `ReplaceAliasWithInfer` visitor for more
+    /// details.
+    NormalizeGoal(PathKind),
 }
 
 #[derive_where(Clone, Hash, PartialEq, Debug; I: Interner, Goal<I, P>)]
@@ -352,8 +473,9 @@ pub enum CandidatePreferenceMode {
 impl CandidatePreferenceMode {
     /// Given `trait_def_id`, which candidate preference mode should be used?
     pub fn compute<I: Interner>(cx: I, trait_id: I::TraitId) -> CandidatePreferenceMode {
-        let is_sizedness_or_auto_or_default_goal = cx.trait_is_auto(trait_id)
-            || cx.is_implicit_trait(trait_id, ty::IncludeSizedImplicitBounds::Yes);
+        let is_sizedness_or_auto_or_default_goal = cx.is_sizedness_trait(trait_id)
+            || cx.trait_is_auto(trait_id)
+            || cx.is_default_trait(trait_id);
         if is_sizedness_or_auto_or_default_goal {
             CandidatePreferenceMode::Marker
         } else {
@@ -472,69 +594,14 @@ pub enum FetchEligibleAssocItemResponse<I: Interner> {
     NotFoundBecauseErased,
 }
 
-/// The variant order here matters for the `PartialOrd`/`Ord` impls.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
-pub enum IsIdentity {
-    No,
-    ModuloRegions,
-    Yes,
-}
-
 #[derive_where(Clone, Copy, Hash, PartialEq, Debug; I: Interner)]
 #[derive(TypeVisitable_Generic, GenericTypeVisitable, TypeFoldable_Generic)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
 pub struct Response<I: Interner> {
     pub certainty: Certainty,
-    pub var_values: I::GenericArgs,
-    /// Is `var_values` an identity?
-    pub var_values_is_identity: IsIdentity,
+    pub var_values: CanonicalVarValues<I>,
     /// Additional constraints returned by this query.
     pub external_constraints: I::ExternalConstraints,
-}
-
-impl<I: Interner> Response<I> {
-    pub fn update_var_values_is_identity(&mut self) {
-        // We start optimistic and downgrade if necessary along the way.
-        self.var_values_is_identity = IsIdentity::Yes;
-
-        let mut bv = ty::BoundVar::ZERO;
-        for arg in self.var_values.iter() {
-            match arg.kind() {
-                ty::GenericArgKind::Lifetime(r) => {
-                    if let ty::ReBound(ty::BoundVarIndexKind::Canonical, br) = r.kind()
-                        && bv == br.var()
-                    {
-                        bv = bv + 1;
-                    } else {
-                        // If this region var isn't an identity variable we can't be
-                        // `IsIdentity::Yes`, but we can still be `IsIdentity::ModuloRegions`.
-                        self.var_values_is_identity = IsIdentity::ModuloRegions;
-                    }
-                }
-                ty::GenericArgKind::Type(ty) => {
-                    if let ty::Bound(ty::BoundVarIndexKind::Canonical, bt) = ty.kind()
-                        && bv == bt.var()
-                    {
-                        bv = bv + 1;
-                    } else {
-                        self.var_values_is_identity = IsIdentity::No;
-                        break;
-                    }
-                }
-                ty::GenericArgKind::Const(ct) => {
-                    if let ty::ConstKind::Bound(ty::BoundVarIndexKind::Canonical, bc) = ct.kind()
-                        && bv == bc.var()
-                    {
-                        bv = bv + 1;
-                    } else {
-                        self.var_values_is_identity = IsIdentity::No;
-                        break;
-                    }
-                }
-            }
-        }
-    }
 }
 
 impl<I: Interner> Eq for Response<I> {}
@@ -917,31 +984,31 @@ impl SizedTraitKind {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum SucceededInErased {
+#[derive_where(Clone, Debug; I: Interner)]
+pub enum SucceededInErased<I: Interner> {
     /// This goal previously succeeded in erased mode, which based on `accessed_opaques`
     /// might make us take a fast path slightly more often.
     Yes {
-        accessed_opaques: AccessedOpaques,
+        accessed_opaques: AccessedOpaques<I>,
     },
     No,
 }
 
-#[derive(Clone, Debug)]
-pub enum GoalStalledOnOpaques {
+#[derive_where(Clone, Debug; I: Interner)]
+pub enum GoalStalledOnOpaques<I: Interner> {
     /// This goal got stalled in `compute_goal_fast_path`. Usually this means
     /// the goal is stalled on not that much, only one or two variables, and
     /// definitely nothing to do with opaque types. So we don't store that information.
     No,
     Yes {
         num_opaques_in_storage: usize,
-        previously_succeeded_in_erased: SucceededInErased,
+        previously_succeeded_in_erased: SucceededInErased<I>,
     },
 }
 
 /// The conditions that must change for a goal to warrant
-#[derive(Clone, Debug)]
-pub struct GoalStalledOn {
+#[derive_where(Clone, Debug; I: Interner)]
+pub struct GoalStalledOn<I: Interner> {
     // `ThinVec` is important for performance. See #160005.
     pub stalled_vars: ThinVec<TyOrConstInferVar>,
     // `ThinVec` is important for performance. See #160005.
@@ -949,20 +1016,20 @@ pub struct GoalStalledOn {
     /// The `MaybeInfo` that will be returned on subsequent evaluations if this
     /// goal remains stalled.
     pub stalled_maybe_info: MaybeInfo,
-    pub opaques: GoalStalledOnOpaques,
+    pub opaques: GoalStalledOnOpaques<I>,
 }
 
 /// For some goals we can trivially answer some questions without going through
 /// canonicalization. There are three options:
 #[derive(Clone, Debug)]
-pub enum ComputeGoalFastPathOutcome {
+pub enum ComputeGoalFastPathOutcome<I: Interner> {
     /// Do not attempt the fast path. Compute as normal.
     NoFastPath,
     /// The goal trivially holds, immediately produce a result with [`Certainty::Yes`]
     TriviallyHolds,
     /// The goal is trivially stalled: we know for sure that it makes no sense to compute it right
     /// now, but can return information about what its stalled on and when it can be computed for real.
-    TriviallyStalled { stalled_on: GoalStalledOn },
+    TriviallyStalled { stalled_on: GoalStalledOn<I> },
 }
 
 /// Helper for `InferCtxt::ty_or_const_infer_var_changed` (see comment on that), used

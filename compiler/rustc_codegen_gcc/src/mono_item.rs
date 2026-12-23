@@ -1,8 +1,8 @@
 use gccjit::Function;
 #[cfg(feature = "master")]
 use gccjit::{FnAttribute, GlobalKind, ToRValue, Type, VarAttribute};
-use rustc_attr_ir::Linkage;
 use rustc_codegen_ssa::traits::PreDefineCodegenMethods;
+use rustc_hir::attrs::Linkage;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
@@ -13,7 +13,6 @@ use rustc_span::bug;
 
 use crate::consts::const_alloc_type;
 use crate::context::CodegenCx;
-use crate::diagnostics::SymbolAlreadyDefined;
 use crate::type_of::LayoutGccExt;
 use crate::{attributes, base};
 
@@ -26,7 +25,6 @@ impl<'gcc, 'tcx> PreDefineCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
         visibility: Visibility,
         global_name: &str,
     ) {
-        let global_name = self.gcc_symbol_name(global_name);
         let attrs = self.tcx.codegen_fn_attrs(def_id);
         let instance = Instance::mono(self.tcx, def_id);
         // Declare the global with the type its initializer will have, so that `codegen_static`
@@ -50,14 +48,8 @@ impl<'gcc, 'tcx> PreDefineCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
 
         let is_tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
         let global_kind = base::global_linkage_to_gcc(linkage);
-        let global = self
-            .define_global(global_name, gcc_type, global_kind, is_tls, attrs.link_section)
-            .unwrap_or_else(|| {
-                self.tcx.dcx().emit_fatal(SymbolAlreadyDefined {
-                    span: self.tcx.def_span(def_id),
-                    symbol_name: global_name,
-                })
-            });
+        let global =
+            self.define_global(global_name, gcc_type, global_kind, is_tls, attrs.link_section);
         #[cfg(feature = "master")]
         {
             // Visibility is meaningless on an internal global: GCC ignores the attribute and
@@ -94,7 +86,6 @@ impl<'gcc, 'tcx> PreDefineCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
     ) {
         assert!(!instance.args.has_infer());
 
-        let symbol_name = self.gcc_symbol_name(symbol_name);
         let attrs = self.tcx.codegen_instance_attrs(instance.def);
 
         let decl =
@@ -121,10 +112,10 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
 
         for &(alias, linkage, visibility) in aliases {
             let instance = Instance::mono(self.tcx, alias);
-            let symbol_name = self.symbol_name(instance);
+            let symbol_name = self.tcx.symbol_name(instance);
 
             let alias = self.declare_global(
-                symbol_name,
+                symbol_name.name,
                 gcc_type,
                 GlobalKind::Imported,
                 is_tls,
@@ -155,7 +146,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         aliases: &[(DefId, Linkage, Visibility)],
     ) {
         for &(alias, linkage, visibility) in aliases {
-            let symbol_name = self.symbol_name(Instance::mono(self.tcx, alias));
+            let symbol_name = self.tcx.symbol_name(Instance::mono(self.tcx, alias));
 
             // predefine another copy of the original instance
             // with a new symbol name
@@ -164,7 +155,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
                 attrs,
                 linkage,
                 visibility,
-                symbol_name,
+                symbol_name.name,
             );
 
             let block = alias_fn_decl.new_block("start");

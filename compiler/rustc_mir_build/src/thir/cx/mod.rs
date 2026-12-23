@@ -2,13 +2,12 @@
 //! structures into the THIR. The `builder` is generally ignorant of the tcx,
 //! etc., and instead goes through the `Cx` for most of its work.
 
-use rustc_attr_ir::find_attr;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::steal::Steal;
 use rustc_errors::ErrorGuaranteed;
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::{self as hir, HirId};
+use rustc_hir::{self as hir, HirId, find_attr};
 use rustc_middle::thir::*;
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::bug;
@@ -107,7 +106,7 @@ impl<'tcx> ThirBuildCx<'tcx> {
         Self {
             tcx,
             thir: Thir::new(body_type),
-            typing_env: ty::TypingEnv::post_typeck_through_borrowck_for_mir_build(tcx, def),
+            typing_env: ty::TypingEnv::post_typeck_until_borrowck_for_mir_build(tcx, def),
             typeck_results,
             body_owner: def.to_def_id(),
             apply_adjustments: !find_attr!(tcx, hir_id, CustomMir(..)),
@@ -139,7 +138,7 @@ impl<'tcx> ThirBuildCx<'tcx> {
         }
 
         let closure_ty = self.typeck_results.node_type(expr_id);
-        Some(match closure_ty.kind() {
+        Some(match *closure_ty.kind() {
             ty::Coroutine(..) => {
                 Param { ty: closure_ty, pat: None, ty_span: None, self_kind: None, hir_id: None }
             }
@@ -224,4 +223,3 @@ impl<'tcx> ThirBuildCx<'tcx> {
 
 mod block;
 mod expr;
-mod place;

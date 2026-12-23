@@ -12,11 +12,10 @@ use rustc_codegen_ssa::debuginfo::type_names;
 use rustc_codegen_ssa::mir::debuginfo::VariableKind;
 use rustc_codegen_ssa::mir::debuginfo::VariableKind::*;
 use rustc_codegen_ssa::traits::*;
-use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::unord::UnordMap;
 use rustc_hir::def_id::{DefId, DefIdMap};
 use rustc_middle::ty::layout::{HasTypingEnv, LayoutOf};
-use rustc_middle::ty::{self, GenericArgs, Instance, Ty, TypeVisitableExt, Unnormalized};
+use rustc_middle::ty::{self, GenericArgsRef, Instance, Ty, TypeVisitableExt, Unnormalized};
 use rustc_session::Session;
 use rustc_session::config::{self, DebugInfo};
 use rustc_span::{
@@ -33,12 +32,12 @@ use self::metadata::{
     UNKNOWN_COLUMN_NUMBER, UNKNOWN_LINE_NUMBER, file_metadata, spanned_type_di_node, type_di_node,
 };
 use self::namespace::mangled_name_of_instance;
-use self::utils::{DIB, create_DIArray, debug_context, is_node_local_to_unit};
+use self::utils::{DIB, create_DIArray, is_node_local_to_unit};
 use crate::builder::Builder;
-use crate::common::CodegenCx;
+use crate::common::{AsCCharPtr, CodegenCx};
 use crate::debuginfo::di_builder::DIBuilderBox;
 use crate::llvm::debuginfo::{
-    DIArray, DIFile, DIFlags, DILexicalBlock, DILocation, DISPFlags, DIScope, DISubprogram,
+    DIArray, DIFile, DIFlags, DILexicalBlock, DILocation, DISPFlags, DIScope,
     DITemplateTypeParameter, DIType, DIVariable,
 };
 use crate::llvm::{self, Value};
@@ -54,39 +53,15 @@ mod utils;
 pub(crate) struct CodegenUnitDebugContext<'ll, 'tcx> {
     builder: DIBuilderBox<'ll>,
     created_files: RefCell<UnordMap<Option<(StableSourceFileId, SourceFileHash)>, &'ll DIFile>>,
+
     type_map: metadata::TypeMap<'ll, 'tcx>,
-    adt_stack: RefCell<Vec<(DefId, GenericArgs<'tcx>)>>,
+    adt_stack: RefCell<Vec<(DefId, GenericArgsRef<'tcx>)>>,
     namespace_map: RefCell<DefIdMap<&'ll DIScope>>,
     recursion_marker_type: OnceCell<&'ll DIType>,
-
-    /// A cache that lets different functions (within this CGU) that contain the same inlined
-    /// callee share a single `DISubprogram`.
-    inlined_function_scopes: RefCell<FxHashMap<Instance<'tcx>, &'ll DIScope>>,
-
-    /// Used alongside `inlined_function_scopes` to ensure that each `(subprogram, arg_index)` pair
-    /// has just one `DILocalVariable`, which LLVM requires.
-    ///
-    /// Consider the following example.
-    /// ```ignore (incomplete)
-    /// #[inline] fn callee(x: &[u8]) { ... }
-    /// fn f1(s: &[u8]) { callee(s) }
-    /// fn f2(s: &mut [u8]) { callee(&*s) }
-    /// fn f3(p: *const [u8]) { callee(unsafe { &*p }) }
-    /// ```
-    /// The `ReferencePropagation` pass eliminates reborrows, and we end up with a MIR local in
-    /// each of `f1`, `f2`, and `f3` that `callee`'s parameter debuginfo points to. But each of
-    /// those MIR locals has a different type: `&[u8]`, `&mut [u8]`, and `*const [u8]`. Naively, we
-    /// would end up with three distinct `DILocalVariable` entries, each one claiming to be param 1
-    /// of `callee`, identical except for their type. LLVM's debug verifier doesn't like this.
-    ///
-    /// With `params_seen`, we create a `DILocalVariable` for `f1` and then `f2` and `f3` reuse it.
-    /// (Though it's not guaranteed `f1` will come first.) That means they get a slightly wrong
-    /// type in the debugger (e.g. `&[u8]` instead of `&mut [u8]` in `f2`).
-    params_seen: RefCell<FxHashMap<(&'ll DISubprogram, usize), &'ll DIVariable>>,
 }
 
 impl<'ll, 'tcx> CodegenUnitDebugContext<'ll, 'tcx> {
-    pub(crate) fn new(llmod: llvm::Module<'ll>, sess: &Session) -> Self {
+    pub(crate) fn new(llmod: &'ll llvm::Module, sess: &Session) -> Self {
         debug!("CodegenUnitDebugContext::new");
 
         match sess.target.debuginfo_kind {
@@ -134,10 +109,8 @@ impl<'ll, 'tcx> CodegenUnitDebugContext<'ll, 'tcx> {
             created_files: Default::default(),
             type_map: Default::default(),
             adt_stack: Default::default(),
-            namespace_map: Default::default(),
+            namespace_map: RefCell::new(Default::default()),
             recursion_marker_type: OnceCell::new(),
-            inlined_function_scopes: Default::default(),
-            params_seen: Default::default(),
         }
     }
 
@@ -148,7 +121,7 @@ impl<'ll, 'tcx> CodegenUnitDebugContext<'ll, 'tcx> {
 
 impl<'ll> Builder<'_, 'll, '_> {
     pub(crate) fn get_dbg_loc(&self) -> Option<&'ll DILocation> {
-        unsafe { llvm::LLVMGetCurrentDebugLocation2(self.llbuilder()) }
+        unsafe { llvm::LLVMGetCurrentDebugLocation2(self.llbuilder) }
     }
 }
 
@@ -157,17 +130,9 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
         &mut self,
         instance: Instance<'tcx>,
         fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
-        maybe_definition_llfn: Option<Value<'ll>>,
+        maybe_definition_llfn: Option<&'ll Value>,
     ) -> &'ll DIScope {
         let tcx = self.tcx;
-
-        // If `maybe_definition_llfn` is `None` then it's an inlined callee. Reuse the previously
-        // generated scope for that callee, if there is one.
-        if maybe_definition_llfn.is_none()
-            && let Some(scope) = debug_context(self).inlined_function_scopes.borrow().get(&instance)
-        {
-            return scope;
-        }
 
         let def_id = instance.def_id();
         let (containing_scope, is_method) = get_containing_scope(self, instance);
@@ -232,9 +197,9 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
             llvm::LLVMRustDIBuilderCreateMethod(
                 DIB(self),
                 containing_scope,
-                name.as_ptr(),
+                name.as_c_char_ptr(),
                 name.len(),
-                linkage_name.as_ptr(),
+                linkage_name.as_c_char_ptr(),
                 linkage_name.len(),
                 file_metadata,
                 loc.line,
@@ -245,13 +210,13 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
             )
         });
 
-        let scope = unsafe {
+        return unsafe {
             llvm::LLVMRustDIBuilderCreateFunction(
                 DIB(self),
                 containing_scope,
-                name.as_ptr(),
+                name.as_c_char_ptr(),
                 name.len(),
-                linkage_name.as_ptr(),
+                linkage_name.as_c_char_ptr(),
                 linkage_name.len(),
                 file_metadata,
                 loc.line,
@@ -264,10 +229,6 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
                 decl,
             )
         };
-        if maybe_definition_llfn.is_none() {
-            debug_context(self).inlined_function_scopes.borrow_mut().insert(instance, scope);
-        }
-        return scope;
 
         fn get_function_signature<'ll, 'tcx>(
             cx: &CodegenCx<'ll, 'tcx>,
@@ -281,7 +242,7 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
             let mut signature = Vec::with_capacity(fn_abi.args.len() + 1);
 
             // Return type -- llvm::DIBuilder wants this at index 0
-            signature.push(if fn_abi.ret.layout.ty.is_unit() {
+            signature.push(if fn_abi.ret.is_ignore() {
                 None
             } else {
                 Some(spanned_type_di_node(cx, fn_abi.ret.layout.ty, span))
@@ -303,9 +264,9 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
                     let t = arg.layout.ty;
                     let t = match t.kind() {
                         ty::Array(ct, _)
-                            if (ct == cx.tcx.types.u8) || cx.layout_of(ct).is_zst() =>
+                            if (*ct == cx.tcx.types.u8) || cx.layout_of(*ct).is_zst() =>
                         {
-                            Ty::new_imm_ptr(cx.tcx, ct)
+                            Ty::new_imm_ptr(cx.tcx, *ct)
                         }
                         _ => t,
                     };
@@ -326,7 +287,7 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
         fn get_template_parameters<'ll, 'tcx>(
             cx: &CodegenCx<'ll, 'tcx>,
             generics: &ty::Generics,
-            args: GenericArgs<'tcx>,
+            args: GenericArgsRef<'tcx>,
         ) -> &'ll DIArray {
             if args.terms().next().is_none() {
                 return create_DIArray(DIB(cx), &[]);
@@ -473,22 +434,6 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
         variable_kind: VariableKind,
         span: Span,
     ) -> &'ll DIVariable {
-        let mut opt_subprogram = None;
-        match variable_kind {
-            ArgumentVariable(arg_index) => {
-                // `scope_metadata` must be a local scope. The `params_seen` key must be a
-                // `DISubprogram`.
-                let subprogram = unsafe { llvm::LLVMRustGetDISubprogram(scope_metadata) };
-                if let Some(var) =
-                    debug_context(self).params_seen.borrow().get(&(subprogram, arg_index))
-                {
-                    return var;
-                }
-                opt_subprogram = Some(subprogram);
-            }
-            LocalVariable => {}
-        }
-
         let loc = self.lookup_debug_loc(span.lo());
         let file_metadata = file_metadata(self, &loc.file);
 
@@ -499,27 +444,20 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
         let name = variable_name.as_str();
 
         match variable_kind {
-            ArgumentVariable(arg_index) => {
-                let var = unsafe {
-                    llvm::LLVMDIBuilderCreateParameterVariable(
-                        DIB(self),
-                        scope_metadata,
-                        name.as_ptr(),
-                        name.len(),
-                        arg_index as c_uint,
-                        file_metadata,
-                        loc.line,
-                        type_metadata,
-                        llvm::Bool::TRUE, // (preserve descriptor during optimizations)
-                        DIFlags::FlagZero,
-                    )
-                };
-                debug_context(self)
-                    .params_seen
-                    .borrow_mut()
-                    .insert((opt_subprogram.unwrap(), arg_index), var);
-                var
-            }
+            ArgumentVariable(arg_index) => unsafe {
+                llvm::LLVMDIBuilderCreateParameterVariable(
+                    DIB(self),
+                    scope_metadata,
+                    name.as_ptr(),
+                    name.len(),
+                    arg_index as c_uint,
+                    file_metadata,
+                    loc.line,
+                    type_metadata,
+                    llvm::Bool::TRUE, // (preserve descriptor during optimizations)
+                    DIFlags::FlagZero,
+                )
+            },
             LocalVariable => unsafe {
                 llvm::LLVMDIBuilderCreateAutoVariable(
                     DIB(self),
@@ -602,22 +540,22 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
 
         if direct_offset.bytes() > 0 {
             addr_ops.push(DW_OP_plus_uconst);
-            addr_ops.push(direct_offset.bytes());
+            addr_ops.push(direct_offset.bytes() as u64);
             addr_ops.push(DW_OP_stack_value);
         }
         for &offset in indirect_offsets {
             addr_ops.push(DW_OP_deref);
             if offset.bytes() > 0 {
                 addr_ops.push(DW_OP_plus_uconst);
-                addr_ops.push(offset.bytes());
+                addr_ops.push(offset.bytes() as u64);
             }
         }
         if let Some(fragment) = fragment {
             // `DW_OP_LLVM_fragment` takes as arguments the fragment's
             // offset and size, both of them in bits.
             addr_ops.push(DW_OP_LLVM_fragment);
-            addr_ops.push(fragment.start.bits());
-            addr_ops.push((fragment.end - fragment.start).bits());
+            addr_ops.push(fragment.start.bits() as u64);
+            addr_ops.push((fragment.end - fragment.start).bits() as u64);
         }
 
         let di_builder = DIB(self.cx());
@@ -638,13 +576,13 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
 
     fn set_dbg_loc(&mut self, dbg_loc: &'ll DILocation) {
         unsafe {
-            llvm::LLVMSetCurrentDebugLocation2(self.llbuilder(), dbg_loc);
+            llvm::LLVMSetCurrentDebugLocation2(self.llbuilder, dbg_loc);
         }
     }
 
     fn clear_dbg_loc(&mut self) {
         unsafe {
-            llvm::LLVMSetCurrentDebugLocation2(self.llbuilder(), ptr::null());
+            llvm::LLVMSetCurrentDebugLocation2(self.llbuilder, ptr::null());
         }
     }
 
@@ -652,7 +590,7 @@ impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
         gdb::insert_reference_to_gdb_debug_scripts_section_global(self)
     }
 
-    fn set_var_name(&mut self, value: Value<'ll>, name: &str) {
+    fn set_var_name(&mut self, value: &'ll Value, name: &str) {
         // Avoid wasting time if LLVM value names aren't even enabled.
         if self.sess().fewer_names() {
             return;
@@ -778,7 +716,7 @@ impl<'ll> CodegenCx<'ll, '_> {
             llvm::LLVMRustDIBuilderCreateTemplateTypeParameter(
                 DIB(self),
                 None,
-                name.as_ptr(),
+                name.as_c_char_ptr(),
                 name.len(),
                 actual_type_metadata,
             )

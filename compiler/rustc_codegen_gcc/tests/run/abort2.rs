@@ -3,7 +3,7 @@
 // Run-time:
 //   status: signal
 
-#![feature(no_core, rustc_private)]
+#![feature(no_core)]
 #![no_std]
 #![no_core]
 #![no_main]
@@ -12,7 +12,7 @@ extern crate mini_core;
 use mini_core::*;
 
 fn fail() -> i32 {
-    unsafe { intrinsics::abort_immediate() };
+    unsafe { intrinsics::abort() };
     0
 }
 

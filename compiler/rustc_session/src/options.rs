@@ -3,14 +3,14 @@ use std::num::{IntErrorKind, NonZero};
 use std::path::PathBuf;
 use std::str;
 
-use rustc_abi::{Align, PackCoroutineLayout};
+use rustc_abi::Align;
 use rustc_ast::attr::version::RustcVersion;
 use rustc_data_structures::profiling::TimePassesFormat;
 use rustc_data_structures::stable_hash::StableHasher;
 use rustc_errors::{ColorConfig, TerminalUrl};
 use rustc_feature::UnstableFeatures;
 use rustc_hashes::Hash64;
-use rustc_macros::{BlobDecodable, Encodable, StableHash};
+use rustc_macros::{BlobDecodable, Encodable};
 use rustc_span::edit_distance::edit_distance;
 use rustc_span::edition::Edition;
 use rustc_span::{RealFileName, RemapPathScopeComponents, SourceFileHashAlgorithm};
@@ -22,7 +22,6 @@ use rustc_target::spec::{
 };
 
 use crate::config::*;
-use crate::output::{ErrorOutputType, OutputTypes, ResolveDocLinks};
 use crate::search_paths::SearchPath;
 use crate::utils::NativeLib;
 use crate::{EarlyDiagCtxt, Session, lint};
@@ -68,11 +67,9 @@ macro_rules! hash_substruct {
 /// Target modifier enum value + user value ('2') from external crate
 /// is converted into description: prefix ('Z'), name ('regparm'), tech value ('Some(2)').
 pub struct ExtendedTargetModifierInfo {
-    /// Flag prefix (usually, 'C' for codegen flags or 'Z' for unstable flags). And empty string
-    /// indicates a synthetic target modifier, which does not correspond directly to a flag.
+    /// Flag prefix (usually, 'C' for codegen flags or 'Z' for unstable flags)
     pub prefix: String,
-    /// Flag name. For synthetic target modifiers, this is still relevant as the name is used with
-    /// `-Cunsafe-allow-abi-mismatch`.
+    /// Flag name
     pub name: String,
     /// Flag parsed technical value
     pub tech_value: String,
@@ -80,8 +77,7 @@ pub struct ExtendedTargetModifierInfo {
 
 /// A recorded -Zopt_name=opt_value (or -Copt_name=opt_value)
 /// which alter the ABI or effectiveness of exploit mitigations.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-#[derive(Encodable, BlobDecodable, StableHash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encodable, BlobDecodable)]
 pub struct TargetModifier {
     /// Option enum value
     pub opt: OptionsTargetModifiers,
@@ -140,21 +136,6 @@ mod target_modifier_consistency_check {
         }
         true
     }
-    pub(super) fn sanitizer_cfi_minimal_runtime(
-        sess: &Session,
-        l: &TargetModifier,
-        r: Option<&TargetModifier>,
-    ) -> bool {
-        // For CFI, the helper flag -Zsanitizer-cfi-minimal-runtime should also be a target modifier
-        if sess.sanitizers().contains(SanitizerSet::CFI) {
-            if let Some(r) = r {
-                return l.extend().tech_value == r.extend().tech_value;
-            } else {
-                return false;
-            }
-        }
-        true
-    }
     pub(super) fn target_cpu(
         sess: &Session,
         l: &TargetModifier,
@@ -177,25 +158,6 @@ mod target_modifier_consistency_check {
         };
         l_tech_value == r_tech_value
     }
-    pub(super) fn codegen_backend_name(
-        sess: &Session,
-        l: &TargetModifier,
-        r: Option<&TargetModifier>,
-    ) -> bool {
-        let l_val = l.value_name.as_str();
-        let r_val = match r {
-            Some(r) => r.value_name.as_str(),
-            None => option_env!("CFG_DEFAULT_CODEGEN_BACKEND").unwrap_or("dummy"),
-        };
-        if l_val == r_val {
-            // Same codegen backend: all good.
-            // (We assume codegen backends with the same name are compatible wrt target features.)
-            return true;
-        }
-        // If the codegen backends differ, there must be no LLVM target features. (Those are
-        // themselves a target modifier so we know they are consistent across the crate graph.)
-        sess.opts.unstable_opts.llvm_target_feature.is_empty()
-    }
 }
 
 impl TargetModifier {
@@ -216,11 +178,6 @@ impl TargetModifier {
                         sess, self, other,
                     );
                 }
-                UnstableOptionsTargetModifiers::SanitizerCfiMinimalRuntime => {
-                    return target_modifier_consistency_check::sanitizer_cfi_minimal_runtime(
-                        sess, self, other,
-                    );
-                }
                 _ => {}
             },
             OptionsTargetModifiers::CodegenOptions(codegen) => match codegen {
@@ -228,10 +185,6 @@ impl TargetModifier {
                     return target_modifier_consistency_check::target_cpu(sess, self, other);
                 }
             },
-            OptionsTargetModifiers::CodegenBackendName => {
-                return target_modifier_consistency_check::codegen_backend_name(sess, self, other);
-            }
-            _ => {}
         };
         match other {
             Some(other) => self.extend().tech_value == other.extend().tech_value,
@@ -263,22 +216,13 @@ macro_rules! top_level_options {
             )*
         }
     ) => {
-        #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Copy, Clone)]
-        #[derive(Encodable, BlobDecodable, StableHash)]
+        #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Copy, Clone, Encodable, BlobDecodable)]
         pub enum OptionsTargetModifiers {
             $(
                 $(
                     $tmod_variant($tmod_enum),
                 )?
             )*
-
-            // Synthetic target modifiers, manually computed.
-
-            /// List of target features that are actually target modifiers.
-            TargetFeatures,
-            /// Name of the codegen backend.
-            /// (Not the full path to the .so file to avoid storing file system paths.)
-            CodegenBackendName,
         }
 
         impl OptionsTargetModifiers {
@@ -289,30 +233,11 @@ macro_rules! top_level_options {
                             Self::$tmod_variant(v) => v.reparse(user_value),
                         )?
                     )*
-
-                    // Synthetic target modifiers.
-                    Self::TargetFeatures => {
-                        ExtendedTargetModifierInfo {
-                            prefix: String::new(),
-                            name: "target-feature".into(),
-                            tech_value: format!("{:?}", user_value),
-                        }
-                    }
-                    Self::CodegenBackendName => {
-                        ExtendedTargetModifierInfo {
-                            prefix: String::new(),
-                            name: "codegen-backend-name".into(),
-                            tech_value: format!("{:?}", user_value),
-                        }
-                    }
-
                     #[allow(unreachable_patterns)]
                     _ => panic!("unknown target modifier option: {self:?}"),
                 }
             }
 
-            /// Used by `-Cunsafe-allow-abi-mismatch` to determine whether this is a valid thing to
-            /// allow.
             pub fn is_target_modifier(flag_name: &str) -> bool {
                 $(
                     $(
@@ -321,12 +246,6 @@ macro_rules! top_level_options {
                         }
                     )?
                 )*
-
-                // Synthetic target modifiers. The names must match `reparse` above.
-                if flag_name == "target-feature" || flag_name == "codegen-backend-name" {
-                    return true;
-                }
-
                 false
             }
         }
@@ -338,8 +257,6 @@ macro_rules! top_level_options {
                 $(#[$attr])*
                 pub $opt: $t,
             )*
-            /// Store values for target modifiers. `gather_target_modifiers` takes those values
-            /// to decide what to store in metadata.
             pub target_modifiers: BTreeMap<OptionsTargetModifiers, String>,
             pub mitigation_coverage_map: mitigation_coverage::MitigationCoverageMap,
         }
@@ -378,7 +295,6 @@ macro_rules! top_level_options {
 
             pub fn gather_target_modifiers(&self) -> Vec<TargetModifier> {
                 let mut mods = Vec::<TargetModifier>::new();
-                // Forward values from `self.target_modifiers` into `mods`.
                 $(
                     $(
                         // Only expand for flags that have `TARGET_MODIFIER`.
@@ -386,8 +302,6 @@ macro_rules! top_level_options {
                         self.$opt.gather_target_modifiers(&mut mods, &self.target_modifiers);
                     )?
                 )*
-                tmod_push_impl(OptionsTargetModifiers::TargetFeatures, &self.target_modifiers, &mut mods);
-                tmod_push_impl(OptionsTargetModifiers::CodegenBackendName, &self.target_modifiers, &mut mods);
                 mods.sort_by(|a, b| a.opt.cmp(&b.opt));
                 mods
             }
@@ -524,7 +438,6 @@ top_level_options!(
         color: ColorConfig [UNTRACKED],
         verbose: bool [TRACKED_NO_CRATE_HASH],
         jobs: Jobs [UNTRACKED],
-        recommended_stack_size: usize [UNTRACKED],
     }
 );
 
@@ -609,8 +522,7 @@ macro_rules! options {
             )*
         }
 
-        #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Copy, Clone)]
-        #[derive(Encodable, BlobDecodable, StableHash)]
+        #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Copy, Clone, Encodable, BlobDecodable)]
         pub enum $tmod_enum {
             $(
                 $( $tmod_variant, )?
@@ -909,7 +821,7 @@ mod desc {
         "a comma-separated list of strings, with elements beginning with + or -";
     pub(crate) const parse_pointer_authentication_list_with_polarity: &str = "a comma-separated list of options, each of the form `+<name>` or `-<name>`, where `<name>` is one of: `aarch64-jump-table-hardening`, `auth-traps`, `calls`, `elf-got`, `function-pointer-type-discrimination`, `indirect-gotos`, `init-fini`, `init-fini-address-discrimination`, `intrinsics`, `return-addresses`, `typeinfo-vt-ptr-discrimination`, `vt-ptr-addr-discrimination` or `vt-ptr-type-discrimination`";
     pub(crate) const parse_autodiff: &str = "a comma separated list of settings: `Enable`, `PrintSteps`, `PrintTA`, `PrintTAFn`, `PrintAA`, `PrintPerf`, `PrintModBefore`, `PrintModAfter`, `PrintModFinal`, `PrintPasses`, `NoPostopt`, `LooseTypes`, `Inline`, `NoTT`";
-    pub(crate) const parse_offload: &str = "a comma separated list of settings: `Host`, `HostMetadata=<Absolute-Path>`, `DeviceImage=<Absolute-Path>`, `Device` (empty manifest) or `Device=<Absolute-Path>`";
+    pub(crate) const parse_offload: &str = "a comma separated list of settings: `Host=<Absolute-Path>`, `HostMetadata=<Absolute-Path>`, `Device` (empty manifest) or `Device=<Absolute-Path>`, `Test`";
     pub(crate) const parse_comma_list: &str = "a comma-separated list of strings";
     pub(crate) const parse_opt_comma_list: &str = parse_comma_list;
     pub(crate) const parse_number: &str = "a number";
@@ -920,7 +832,6 @@ mod desc {
     pub(crate) const parse_panic_strategy: &str = "either `unwind`, `abort`, or `immediate-abort`";
     pub(crate) const parse_on_broken_pipe: &str = "either `kill`, `error`, or `inherit`";
     pub(crate) const parse_patchable_function_entry: &str = "a comma separated list of (prefix_nops,total_nops,section_name), (prefix_nops,total_nops), or (total_nops). Where prefix_nops <= total_nops where 0 < total_nops <= 255 and prefix_nops <= total_nops";
-    pub(crate) const parse_pack_coroutine_layout: &str = "either `classic` or `captures-only`";
     pub(crate) const parse_opt_panic_strategy: &str = parse_panic_strategy;
     pub(crate) const parse_relro_level: &str = "one of: `full`, `partial`, or `off`";
     pub(crate) const parse_sanitizers: &str = "comma separated list of sanitizers: `address`, `cfi`, `dataflow`, `hwaddress`, `kcfi`, `kernel-address`, `kernel-hwaddress`, `leak`, `memory`, `memtag`, `safestack`, `shadow-call-stack`, `thread`, or 'realtime'";
@@ -945,7 +856,7 @@ mod desc {
     pub(crate) const parse_unpretty: &str = "`string` or `string=string`";
     pub(crate) const parse_treat_err_as_bug: &str = "either no value or a non-negative number";
     pub(crate) const parse_next_solver_config: &str =
-        "either `globally` (when used without an argument), or `coherence` (default)";
+        "either `globally` (when used without an argument), `coherence` (default) or `no`";
     pub(crate) const parse_lto: &str =
         "either a boolean (`yes`, `no`, `on`, `off`, etc), `thin`, `fat`, or omitted";
     pub(crate) const parse_linker_plugin_lto: &str =
@@ -972,7 +883,6 @@ mod desc {
     pub(crate) const parse_target_feature: &str = parse_string;
     pub(crate) const parse_terminal_url: &str =
         "either a boolean (`yes`, `no`, `on`, `off`, etc), or `auto`";
-    pub(crate) const parse_llvm_tpde: &str = "either no value or one of: `try` (default), `only`";
     pub(crate) const parse_wasi_exec_model: &str = "either `command` or `reactor`";
     pub(crate) const parse_split_debuginfo: &str =
         "one of supported split-debuginfo modes (`off`, `packed`, or `unpacked`)";
@@ -986,7 +896,8 @@ mod desc {
         "either no value or one of `legacy` (the default), `off`, or `next`";
     pub(crate) const parse_annotate_moves: &str =
         "either a boolean (`yes`, `no`, `on`, `off`, etc.), or a size limit in bytes";
-    pub(crate) const parse_stack_protector: &str = "one of (`none` (default), `strong`, or `all`)";
+    pub(crate) const parse_stack_protector: &str =
+        "one of (`none` (default), `basic`, `strong`, or `all`)";
     pub(crate) const parse_branch_protection: &str = "a `,` separated combination of `bti`, `gcs`, `pac-ret`, (optionally with `pc`, `b-key`, `leaf` if `pac-ret` is set)";
     pub(crate) const parse_proc_macro_execution_strategy: &str =
         "one of supported execution strategies (`same-thread`, or `cross-thread`)";
@@ -1598,11 +1509,10 @@ pub mod parse {
 
             let variant = match key {
                 "Host" => {
-                    if let Some(_) = arg {
-                        // Host does not accept a value
-                        return false;
+                    if let Some(p) = arg {
+                        Offload::Host(p.to_string())
                     } else {
-                        Offload::Host
+                        return false;
                     }
                 }
                 "HostMetadata" => {
@@ -1617,12 +1527,12 @@ pub mod parse {
                     // instantiations are discovered via monomorphization.
                     Offload::Device(arg.unwrap_or_default().to_string())
                 }
-                "DeviceImage" => {
-                    if let Some(p) = arg {
-                        Offload::DeviceImage(p.to_string())
-                    } else {
+                "Test" => {
+                    if let Some(_) = arg {
+                        // Test does not accept a value
                         return false;
                     }
+                    Offload::Test
                 }
                 _ => {
                     // FIXME(ZuseZ4): print an error saying which value is not recognized
@@ -1864,12 +1774,13 @@ pub mod parse {
     pub(crate) fn parse_next_solver_config(slot: &mut NextSolverConfig, v: Option<&str>) -> bool {
         if let Some(config) = v {
             *slot = match config {
-                "no" | "coherence" => NextSolverConfig::Coherence,
-                "globally" => NextSolverConfig::Globally,
+                "no" => NextSolverConfig { coherence: false, globally: false },
+                "coherence" => NextSolverConfig { coherence: true, globally: false },
+                "globally" => NextSolverConfig { coherence: true, globally: true },
                 _ => return false,
             };
         } else {
-            *slot = NextSolverConfig::Globally;
+            *slot = NextSolverConfig { coherence: true, globally: true };
         }
 
         true
@@ -1965,15 +1876,6 @@ pub mod parse {
             Some("on" | "" | "yes" | "y") | None => TerminalUrl::Yes,
             Some("off" | "no" | "n") => TerminalUrl::No,
             Some("auto") => TerminalUrl::Auto,
-            _ => return false,
-        };
-        true
-    }
-
-    pub(crate) fn parse_llvm_tpde(slot: &mut Option<LlvmTpde>, v: Option<&str>) -> bool {
-        *slot = match v {
-            Some("try") | None => Some(LlvmTpde::Try),
-            Some("only") => Some(LlvmTpde::Only),
             _ => return false,
         };
         true
@@ -2183,18 +2085,6 @@ pub mod parse {
         true
     }
 
-    pub(crate) fn parse_pack_coroutine_layout(
-        slot: &mut PackCoroutineLayout,
-        v: Option<&str>,
-    ) -> bool {
-        *slot = match v {
-            Some("classic") => PackCoroutineLayout::Classic,
-            Some("captures-only") => PackCoroutineLayout::CapturesOnly,
-            _ => return false,
-        };
-        true
-    }
-
     pub(crate) fn parse_inlining_threshold(slot: &mut InliningThreshold, v: Option<&str>) -> bool {
         match v {
             Some("always" | "yes") => {
@@ -2341,8 +2231,6 @@ options! {
         "version of DWARF debug information to emit (default: 2 or 4, depending on platform)"),
     embed_bitcode: bool = (true, parse_bool, [TRACKED],
         "emit bitcode in rlibs (default: yes)"),
-    embed_metadata: Option<bool> = (None, parse_opt_bool, [TRACKED],
-        "embed metadata in rlibs and dylibs (default: yes)"),
     extra_filename: String = (String::new(), parse_string, [UNTRACKED],
         "extra data to put in each output filename"),
     force_frame_pointers: FramePointer = (FramePointer::MayOmit, parse_frame_pointer, [TRACKED],
@@ -2493,8 +2381,6 @@ options! {
     assumptions_on_binders: bool = (false, parse_bool, [TRACKED],
         "allow deducing higher-ranked outlives assumptions from all binders (`for<'a>`); \
          implies `-Znext-solver=globally`"),
-    async_panic: bool = (true, parse_bool, [TRACKED],
-        "let async blocks and functions panic when polled after completion"),
     autodiff: Vec<crate::config::AutoDiff> = (Vec::new(), parse_autodiff, [TRACKED],
         "a list of autodiff flags to enable
         Mandatory setting:
@@ -2608,8 +2494,7 @@ options! {
         them only if an error has not been emitted"),
     ehcont_guard: bool = (false, parse_bool, [TRACKED],
         "generate Windows EHCont Guard tables"),
-    // FIXME(kobzol): remove in 2027
-    embed_metadata: Option<bool> = (None, parse_opt_bool, [TRACKED],
+    embed_metadata: bool = (true, parse_bool, [TRACKED],
         "embed metadata in rlibs and dylibs (default: yes)"),
     embed_source: bool = (false, parse_bool, [TRACKED],
         "embed source text in DWARF debug sections (default: no)"),
@@ -2781,8 +2666,6 @@ options! {
     mir_include_spans: MirIncludeSpans = (MirIncludeSpans::default(), parse_mir_include_spans, [UNTRACKED],
         "include extra comments in mir pretty printing, like line numbers and statement indices, \
          details about types, etc. (boolean for all passes, 'nll' to enable in NLL MIR only, default: 'nll')"),
-    mir_move_elimination: bool = (false, parse_bool, [TRACKED],
-        "enable the experimental MIR semantics for the move elimination optimization (default: no)"),
     mir_opt_bisect_limit: Option<usize> = (None, parse_opt_number, [TRACKED],
         "limit the number of MIR optimization pass executions (global across all bodies). \
         Pass executions after this limit are skipped and reported. (default: no limit)"),
@@ -2800,9 +2683,6 @@ options! {
         "allow crates to be namespaced by other crates (default: no)"),
     next_solver: NextSolverConfig = (NextSolverConfig::default(), parse_next_solver_config, [TRACKED],
         "enable and configure the next generation trait solver used by rustc"),
-    next_solver_overflow_fcw_limit: Option<usize> = (None, parse_opt_number, [TRACKED_NO_CRATE_HASH],
-        "set the depth limit for displaying the overflow FCW chain \
-        (final limit = min(this, recursion_limit_from_crate * 2))"),
     nll_facts: bool = (false, parse_bool, [UNTRACKED],
         "dump facts from NLL analysis into side files (default: no)"),
     nll_facts_dir: String = ("nll-facts".to_string(), parse_string, [UNTRACKED],
@@ -2840,8 +2720,6 @@ options! {
         "behavior of std::io::ErrorKind::BrokenPipe (SIGPIPE)"),
     osx_rpath_install_name: bool = (false, parse_bool, [TRACKED],
         "pass `-install_name @rpath/...` to the macOS linker (default: no)"),
-    pack_coroutine_layout: PackCoroutineLayout = (PackCoroutineLayout::default(), parse_pack_coroutine_layout, [TRACKED],
-        "set strategy to pack coroutine state layout (default: classic)"),
     packed_bundled_libs: bool = (false, parse_bool, [TRACKED],
         "change rlib format to store native libraries as archives"),
     packed_stack: bool = (false, parse_bool, [TRACKED],
@@ -2923,7 +2801,7 @@ options! {
         \"C\", \"cdecl\", and \"stdcall\" fn.\
         It is UNSOUND to link together crates that use different values for this flag!"),
     relax_elf_relocations: Option<bool> = (None, parse_opt_bool, [TRACKED],
-        "whether ELF relocations can be relaxed (x86 only)"),
+        "whether ELF relocations can be relaxed"),
     remap_cwd_prefix: Option<PathBuf> = (None, parse_opt_pathbuf, [TRACKED],
         "remap paths under the current working directory to this path prefix"),
     remark_dir: Option<PathBuf> = (None, parse_opt_pathbuf, [UNTRACKED],
@@ -2951,8 +2829,6 @@ written to standard error output)"),
         "enable CFI diagnostics (default: no)"),
     sanitizer_cfi_recover: Option<bool> = (None, parse_opt_bool, [TRACKED],
         "enable CFI recovery (default: no)"),
-    sanitizer_cfi_minimal_runtime: Option<bool> = (None, parse_opt_bool, [TRACKED] { TARGET_MODIFIER: SanitizerCfiMinimalRuntime },
-        "enable minimal UBSan runtime for CFI (default: no)"),
     sanitizer_dataflow_abilist: Vec<String> = (Vec::new(), parse_comma_list, [TRACKED],
         "additional ABI list files that control how shadow parameters are passed (comma separated)"),
     sanitizer_kcfi_arity: Option<bool> = (None, parse_opt_bool, [TRACKED],
@@ -3004,7 +2880,7 @@ written to standard error output)"),
                  file which is ignored by the linker
         `single`: sections which do not require relocation are written into object file but ignored
                   by the linker"),
-    split_dwarf_out_dir : Option<PathBuf> = (None, parse_opt_pathbuf, [TRACKED_NO_CRATE_HASH],
+    split_dwarf_out_dir : Option<PathBuf> = (None, parse_opt_pathbuf, [TRACKED],
         "location for writing split DWARF objects (`.dwo`) if enabled"),
     split_lto_unit: Option<bool> = (None, parse_opt_bool, [TRACKED],
         "enable LTO unit splitting (default: no)"),
@@ -3046,7 +2922,6 @@ written to standard error output)"),
     #[rustc_lint_opt_deny_field_access("use `Session::tls_model` instead of this field")]
     tls_model: Option<TlsModel> = (None, parse_tls_model, [TRACKED],
         "choose the TLS model to use (`rustc --print tls-models` for details)"),
-    llvm_tpde: Option<LlvmTpde> = (None, parse_llvm_tpde, [TRACKED], "enable the experimental TPDE-LLVM codegen backend for debug builds"),
     trace_macros: bool = (false, parse_bool, [UNTRACKED],
         "for every macro invocation, print its name and arguments (default: no)"),
     track_diagnostics: bool = (false, parse_bool, [UNTRACKED],
@@ -3062,6 +2937,9 @@ written to standard error output)"),
         "in diagnostics, use heuristics to shorten paths referring to items"),
     tune_cpu: Option<String> = (None, parse_opt_string, [TRACKED],
         "select processor to schedule for (`rustc --print target-cpus` for details)"),
+    #[rustc_lint_opt_deny_field_access("use `TyCtxt::use_typing_mode_post_typeck` instead of this field")]
+    typing_mode_post_typeck_until_borrowck: bool = (false, parse_bool, [TRACKED],
+        "enable `TypingMode::PostTypeckUntilBorrowck`, changing the way opaque types are handled during MIR borrowck"),
     #[rustc_lint_opt_deny_field_access("use `Session::ub_checks` instead of this field")]
     ub_checks: Option<bool> = (None, parse_opt_bool, [TRACKED],
         "emit runtime checks for Undefined Behavior (default: -Cdebug-assertions)"),
@@ -3095,7 +2973,7 @@ written to standard error output)"),
     /// stable options. That separate check doesn't handle boolean values, so
     /// to avoid an inconsistent state we also forbid them here.
     #[rustc_lint_opt_deny_field_access("use `Session::unstable_options` instead of this field")]
-    unstable_options: bool = (false, parse_no_value, [TRACKED_NO_CRATE_HASH],
+    unstable_options: bool = (false, parse_no_value, [UNTRACKED],
         "adds unstable command line options to rustc interface (default: no)"),
     use_ctors_section: Option<bool> = (None, parse_opt_bool, [TRACKED],
         "use legacy .ctors section for initializers rather than .init_array"),

@@ -1,8 +1,6 @@
 // ignore-tidy-file-filelength
 use std::num::NonZero;
 
-use rustc_attr_ir::find_attr;
-use rustc_attr_parsing::{RenamedLintSuggestion, UnknownLintSuggestion};
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_errors::codes::*;
 use rustc_errors::formatting::DiagMessageAddArg;
@@ -11,9 +9,8 @@ use rustc_errors::{
     Subdiagnostic, SuggestionStyle, msg,
 };
 use rustc_hir as hir;
-use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::def_id::DefId;
 use rustc_hir::intravisit::Visitor;
-use rustc_lint_defs::LintName;
 use rustc_macros::{Diagnostic, Subdiagnostic};
 use rustc_middle::ty::inhabitedness::InhabitedPredicate;
 use rustc_middle::ty::{Clause, PolyExistentialTraitRef, Ty, TyCtxt};
@@ -26,14 +23,14 @@ use crate::builtin::{InitError, ShorthandAssocTyCollector, TypeAliasBounds};
 use crate::lifetime_syntax::LifetimeSyntaxCategories;
 
 #[derive(Diagnostic)]
-#[diag("{$lint_level}({$lint_name}) incompatible with previous forbid", code = E0453)]
+#[diag("{$lint_level}({$lint_source}) incompatible with previous forbid", code = E0453)]
 pub(crate) struct OverruledAttribute<'a> {
     #[primary_span]
     pub span: Span,
     #[label("overruled by previous forbid")]
     pub overruled: Span,
     pub lint_level: &'a str,
-    pub lint_name: LintName,
+    pub lint_source: Symbol,
     #[subdiagnostic]
     pub sub: OverruledAttributeSub,
 }
@@ -41,7 +38,7 @@ pub(crate) struct OverruledAttribute<'a> {
 pub(crate) enum OverruledAttributeSub {
     DefaultSource { id: String },
     NodeSource { span: Span, reason: Option<Symbol> },
-    CommandLineSource { forbidden_lint_name: LintName },
+    CommandLineSource { id: Symbol },
 }
 
 impl Subdiagnostic for OverruledAttributeSub {
@@ -57,14 +54,42 @@ impl Subdiagnostic for OverruledAttributeSub {
                     diag.note(rationale.to_string());
                 }
             }
-            OverruledAttributeSub::CommandLineSource { forbidden_lint_name } => {
-                diag.note(msg!(
-                    "`forbid` lint level was set on command line (`-F {$forbidden_lint_name}`)"
-                ));
-                diag.arg("forbidden_lint_name", forbidden_lint_name);
+            OverruledAttributeSub::CommandLineSource { id } => {
+                diag.note(msg!("`forbid` lint level was set on command line (`-F {$id}`)"));
+                diag.arg("id", id);
             }
         }
     }
+}
+
+#[derive(Diagnostic)]
+#[diag("malformed lint attribute input", code = E0452)]
+pub(crate) struct MalformedAttribute {
+    #[primary_span]
+    pub span: Span,
+    #[subdiagnostic]
+    pub sub: MalformedAttributeSub,
+}
+
+#[derive(Subdiagnostic)]
+pub(crate) enum MalformedAttributeSub {
+    #[label("bad attribute argument")]
+    BadAttributeArgument(#[primary_span] Span),
+    #[label("reason must be a string literal")]
+    ReasonMustBeStringLiteral(#[primary_span] Span),
+    #[label("reason in lint attribute must come last")]
+    ReasonMustComeLast(#[primary_span] Span),
+}
+
+#[derive(Diagnostic)]
+#[diag("unknown tool name `{$tool_name}` found in scoped lint: `{$tool_name}::{$lint_name}`", code = E0710)]
+pub(crate) struct UnknownToolInScopedLint {
+    #[primary_span]
+    pub span: Option<Span>,
+    pub tool_name: Symbol,
+    pub lint_name: String,
+    #[help("add `#![register_tool({$tool_name})]` to the crate root")]
+    pub is_nightly_build: bool,
 }
 
 #[derive(Diagnostic)]
@@ -100,9 +125,9 @@ pub(crate) struct BuiltinEllipsisInclusiveRangePatterns {
 
 #[derive(Subdiagnostic)]
 #[note("requested on the command line with `{$level} {$lint_name}`")]
-pub(crate) struct RequestedLevel {
+pub(crate) struct RequestedLevel<'a> {
     pub level: rustc_lint_defs::Level,
-    pub lint_name: LintName,
+    pub lint_name: &'a str,
 }
 
 #[derive(Diagnostic)]
@@ -113,10 +138,10 @@ pub(crate) struct UnsupportedGroup {
 
 #[derive(Diagnostic)]
 #[diag("unknown lint tool: `{$tool_name}`", code = E0602)]
-pub(crate) struct CheckNameUnknownTool {
+pub(crate) struct CheckNameUnknownTool<'a> {
     pub tool_name: Symbol,
     #[subdiagnostic]
-    pub sub: RequestedLevel,
+    pub sub: RequestedLevel<'a>,
 }
 
 // array_into_iter.rs
@@ -303,14 +328,21 @@ pub(crate) struct BuiltinAnonymousParams<'a> {
 }
 
 #[derive(Diagnostic)]
-#[diag("identifier `{$ident}` is bound more than once in this parameter list")]
-pub(crate) struct BuiltinDuplicateParameterNames {
-    #[primary_span]
-    #[label("used as parameter more than once")]
-    pub(crate) span: Span,
-    pub(crate) ident: Ident,
-    #[label("used here already")]
-    pub(crate) prev_use: Span,
+#[diag("unused doc comment")]
+pub(crate) struct BuiltinUnusedDocComment<'a> {
+    pub kind: &'a str,
+    #[label("rustdoc does not generate documentation for {$kind}")]
+    pub label: Span,
+    #[subdiagnostic]
+    pub sub: BuiltinUnusedDocCommentSub,
+}
+
+#[derive(Subdiagnostic)]
+pub(crate) enum BuiltinUnusedDocCommentSub {
+    #[help("use `//` for a plain comment")]
+    PlainHelp,
+    #[help("use `/* */` for a plain comment")]
+    BlockHelp,
 }
 
 #[derive(Diagnostic)]
@@ -371,47 +403,33 @@ pub(crate) struct MacroExprFragment2024 {
     pub suggestion: Span,
 }
 
-pub(crate) struct BuiltinTypeAliasBounds<'tcx> {
+pub(crate) struct BuiltinTypeAliasBounds<'hir> {
     pub in_where_clause: bool,
     pub label: Span,
+    pub enable_feat_help: bool,
     pub suggestions: Vec<(Span, String)>,
-
-    pub def_id: LocalDefId,
-    pub preds: &'tcx [hir::WherePredicate<'tcx>],
-    pub ty: Option<&'tcx hir::Ty<'tcx>>,
-    pub tcx: TyCtxt<'tcx>,
+    pub preds: &'hir [hir::WherePredicate<'hir>],
+    pub ty: Option<&'hir hir::Ty<'hir>>,
 }
 
 impl<'a> Diagnostic<'a> for BuiltinTypeAliasBounds<'_> {
     fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
-        // We perform various checks (i.e., query calls & the walk) in here instead of in
-        // `<TypeAliasBounds as LateLintPass>` to avoid doing throwaway work in case the lint
-        // ends up getting suppressed.
-
-        let is_marked = find_attr!(self.tcx, self.def_id, UncheckedTypeAlias);
-
-        let kind = if is_marked { "unchecked " } else { "" };
-        let msg = if self.in_where_clause {
-            format!("where clauses on {kind}type aliases are not enforced")
+        let mut diag = Diag::new(dcx, level, if self.in_where_clause {
+            msg!("where clauses on type aliases are not enforced")
         } else {
-            format!("bounds on generic parameters in {kind}type aliases are not enforced")
-        };
-
-        let mut diag = Diag::new(dcx, level, msg).with_span_label(
-            self.label,
-            msg!("will not be checked at usage sites of the type alias"),
-        );
-
-        if !is_marked {
-            diag.note(msg!(
+            msg!("bounds on generic parameters in type aliases are not enforced")
+        })
+            .with_span_label(self.label, msg!("will not be checked at usage sites of the type alias"))
+            .with_note(msg!(
                 "this is a known limitation of the type checker that may be lifted in a future edition.
                 see issue #112792 <https://github.com/rust-lang/rust/issues/112792> for more information"
             ));
-            if self.tcx.sess.is_nightly_build() {
-                diag.help(msg!("add `#![feature(checked_type_aliases)]` to the crate attributes to enable the desired semantics"));
-            }
+        if self.enable_feat_help {
+            diag.help(msg!("add `#![feature(checked_type_aliases)]` to the crate attributes to enable the desired semantics"));
         }
 
+        // We perform the walk in here instead of in `<TypeAliasBounds as LateLintPass>` to
+        // avoid doing throwaway work in case the lint ends up getting suppressed.
         let mut collector = ShorthandAssocTyCollector { qselves: Vec::new() };
         if let Some(ty) = self.ty {
             collector.visit_ty_unambig(ty);
@@ -926,7 +944,8 @@ pub(crate) enum RedefiningRuntimeSymbolsDiag<'tcx> {
         "invalid definition of the runtime `{$symbol_name}` symbol used by the standard library"
     )]
     #[note(
-        "expected `{$expected_fn_sig}` (for the current target)\n{\"   \"}found `{$found_fn_sig}`"
+        "expected `{$expected_fn_sig}` (for the current target)
+    found    `{$found_fn_sig}`"
     )]
     #[help(
         "either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = \"{$symbol_name}\")]`, or `#[link_name = \"{$symbol_name}\"]`"
@@ -936,7 +955,8 @@ pub(crate) enum RedefiningRuntimeSymbolsDiag<'tcx> {
         "suspicious definition of the runtime `{$symbol_name}` symbol used by the standard library"
     )]
     #[note(
-        "expected `{$expected_fn_sig}` (for the current target)\n{\"   \"}found `{$found_fn_sig}`"
+        "expected `{$expected_fn_sig}` (for the current target)
+    found    `{$found_fn_sig}`"
     )]
     #[help(
         "either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = \"{$symbol_name}\")]`, or `#[link_name = \"{$symbol_name}\"]`"
@@ -947,9 +967,8 @@ pub(crate) enum RedefiningRuntimeSymbolsDiag<'tcx> {
 
 // drop_forget_useless.rs
 #[derive(Diagnostic)]
-#[diag("calls to `{$fn_path}` with a reference instead of an owned value does nothing")]
+#[diag("calls to `std::mem::drop` with a reference instead of an owned value does nothing")]
 pub(crate) struct DropRefDiag<'a> {
-    pub fn_path: String,
     pub arg_ty: Ty<'a>,
     #[label("argument has type `{$arg_ty}`")]
     pub label: Span,
@@ -958,9 +977,8 @@ pub(crate) struct DropRefDiag<'a> {
 }
 
 #[derive(Diagnostic)]
-#[diag("calls to `{$fn_path}` with a value that implements `Copy` does nothing")]
+#[diag("calls to `std::mem::drop` with a value that implements `Copy` does nothing")]
 pub(crate) struct DropCopyDiag<'a> {
-    pub fn_path: String,
     pub arg_ty: Ty<'a>,
     #[label("argument has type `{$arg_ty}`")]
     pub label: Span,
@@ -971,12 +989,11 @@ pub(crate) struct DropCopyDiag<'a> {
 #[derive(Diagnostic)]
 #[diag(
     "calls to {$from_fn ->
-        [true] `{$fn_path}`
+        [true] `std::ptr::drop_in_place`
         *[false] `drop_in_place`
     } with a pointer to a reference instead of a pointer to an owned value does nothing"
 )]
 pub(crate) struct DropInPlaceRefDiag<'a> {
-    pub fn_path: String,
     pub from_fn: bool,
     pub arg_ty: Ty<'a>,
     #[label("argument has type `{$arg_ty}`")]
@@ -988,12 +1005,11 @@ pub(crate) struct DropInPlaceRefDiag<'a> {
 #[derive(Diagnostic)]
 #[diag(
     "calls to {$from_fn ->
-        [true] `{$fn_path}`
+        [true] `std::ptr::drop_in_place`
         *[false] `drop_in_place`
     } with a pointer to a value that implements `Copy` does nothing"
 )]
 pub(crate) struct DropInPlaceCopyDiag<'a> {
-    pub fn_path: String,
     pub from_fn: bool,
     pub arg_ty: Ty<'a>,
     #[label("argument has type `{$arg_ty}`")]
@@ -1003,9 +1019,8 @@ pub(crate) struct DropInPlaceCopyDiag<'a> {
 }
 
 #[derive(Diagnostic)]
-#[diag("calls to `{$fn_path}` with a reference instead of an owned value does nothing")]
+#[diag("calls to `std::mem::forget` with a reference instead of an owned value does nothing")]
 pub(crate) struct ForgetRefDiag<'a> {
-    pub fn_path: String,
     pub arg_ty: Ty<'a>,
     #[label("argument has type `{$arg_ty}`")]
     pub label: Span,
@@ -1014,9 +1029,8 @@ pub(crate) struct ForgetRefDiag<'a> {
 }
 
 #[derive(Diagnostic)]
-#[diag("calls to `{$fn_path}` with a value that implements `Copy` does nothing")]
+#[diag("calls to `std::mem::forget` with a value that implements `Copy` does nothing")]
 pub(crate) struct ForgetCopyDiag<'a> {
-    pub fn_path: String,
     pub arg_ty: Ty<'a>,
     #[label("argument has type `{$arg_ty}`")]
     pub label: Span,
@@ -1107,7 +1121,7 @@ pub(crate) struct ConstItemInteriorMutationsDiag<'tcx> {
     pub method_name: Ident,
     pub const_name: Ident,
     pub const_ty: Ty<'tcx>,
-    #[label("`{$const_name}` is an interior mutable `const` item of type `{$const_ty}`")]
+    #[label("`{$const_name}` is a interior mutable `const` item of type `{$const_ty}`")]
     pub receiver_span: Span,
     #[subdiagnostic]
     pub sugg_static: Option<ConstItemInteriorMutationsSuggestionStatic>,
@@ -1220,11 +1234,13 @@ pub(crate) struct QueryUntracked {
 }
 
 #[derive(Diagnostic)]
-#[diag("using `{$fn_name}` on a string literal")]
+#[diag("use `.eq_ctxt()` instead of `.ctxt() == .ctxt()`")]
+pub(crate) struct SpanUseEqCtxtDiag;
+
+#[derive(Diagnostic)]
+#[diag("using `Symbol::intern` on a string literal")]
 #[help("consider adding the symbol to `compiler/rustc_span/src/symbol.rs`")]
-pub(crate) struct SymbolInternStringLiteralDiag {
-    pub fn_name: &'static str,
-}
+pub(crate) struct SymbolInternStringLiteralDiag;
 
 #[derive(Diagnostic)]
 #[diag("usage of `ty::TyKind::<kind>`")]
@@ -1318,7 +1334,7 @@ pub(crate) struct AttributeKindInFindAttr;
 #[derive(Diagnostic)]
 #[diag("match is not exhaustive")]
 #[help("explicitly list all variants of the enum in a `match`")]
-pub(crate) struct LintMustMatchExhaustivelyNotExhaustive {
+pub(crate) struct RustcMustMatchExhaustivelyNotExhaustive {
     #[label("required because of this attribute")]
     pub attr_span: Span,
 
@@ -1333,13 +1349,6 @@ pub(crate) enum NonBindingLet {
     #[diag("non-binding let on a synchronization lock")]
     SyncLock {
         #[label("this lock is not assigned to a binding and is immediately dropped")]
-        pat: Span,
-        #[subdiagnostic]
-        sub: NonBindingLetSub,
-    },
-    #[diag("non-binding let on a `DropGuard`")]
-    DropGuard {
-        #[label("this `DropGuard` is not assigned to a binding and is immediately dropped")]
         pat: Span,
         #[subdiagnostic]
         sub: NonBindingLetSub,
@@ -1398,61 +1407,131 @@ impl Subdiagnostic for NonBindingLetSub {
 
 // levels.rs
 #[derive(Diagnostic)]
-#[diag("{$lint_level}({$lint_name}) incompatible with previous forbid")]
+#[diag("{$lint_level}({$lint_source}) incompatible with previous forbid")]
 pub(crate) struct OverruledAttributeLint<'a> {
     #[label("overruled by previous forbid")]
     pub overruled: Span,
     pub lint_level: &'a str,
-    pub lint_name: LintName,
+    pub lint_source: Symbol,
     #[subdiagnostic]
     pub sub: OverruledAttributeSub,
 }
 
 #[derive(Diagnostic)]
-#[diag("lint name `{$lint_name}` is deprecated and may not have an effect in the future")]
-#[help("change it to {$replacement}")]
-pub(crate) struct DeprecatedLintNameFromCommandLine {
-    pub lint_name: LintName,
-    pub replacement: LintName,
-    #[subdiagnostic]
-    pub requested_level: RequestedLevel,
+#[diag("lint name `{$name}` is deprecated and may not have an effect in the future")]
+pub(crate) struct DeprecatedLintName<'a> {
+    pub name: String,
+    #[suggestion("change it to", code = "{replace}", applicability = "machine-applicable")]
+    pub suggestion: Span,
+    pub replace: &'a str,
 }
 
 #[derive(Diagnostic)]
-#[diag("lint `{$lint_name}` has been renamed to `{$replacement}`")]
-pub(crate) struct RenamedLintFromCommandLine {
-    pub lint_name: LintName,
-    pub replacement: LintName,
+#[diag("lint name `{$name}` is deprecated and may not have an effect in the future")]
+#[help("change it to {$replace}")]
+pub(crate) struct DeprecatedLintNameFromCommandLine<'a> {
+    pub name: String,
+    pub replace: &'a str,
     #[subdiagnostic]
-    pub suggestion: RenamedLintSuggestion,
-    #[subdiagnostic]
-    pub requested_level: RequestedLevel,
+    pub requested_level: RequestedLevel<'a>,
 }
 
 #[derive(Diagnostic)]
-#[diag("lint `{$lint_name}` has been removed: {$reason}")]
+#[diag("lint `{$name}` has been renamed to `{$replace}`")]
+pub(crate) struct RenamedLint<'a> {
+    pub name: &'a str,
+    pub replace: &'a str,
+    #[subdiagnostic]
+    pub suggestion: RenamedLintSuggestion<'a>,
+}
+
+#[derive(Subdiagnostic)]
+pub(crate) enum RenamedLintSuggestion<'a> {
+    #[suggestion("use the new name", code = "{replace}", applicability = "machine-applicable")]
+    WithSpan {
+        #[primary_span]
+        suggestion: Span,
+        replace: &'a str,
+    },
+    #[help("use the new name `{$replace}`")]
+    WithoutSpan { replace: &'a str },
+}
+
+#[derive(Diagnostic)]
+#[diag("lint `{$name}` has been renamed to `{$replace}`")]
+pub(crate) struct RenamedLintFromCommandLine<'a> {
+    pub name: &'a str,
+    pub replace: &'a str,
+    #[subdiagnostic]
+    pub suggestion: RenamedLintSuggestion<'a>,
+    #[subdiagnostic]
+    pub requested_level: RequestedLevel<'a>,
+}
+
+#[derive(Diagnostic)]
+#[diag("lint `{$name}` has been removed: {$reason}")]
+pub(crate) struct RemovedLint<'a> {
+    pub name: &'a str,
+    pub reason: &'a str,
+}
+
+#[derive(Diagnostic)]
+#[diag("lint `{$name}` has been removed: {$reason}")]
 pub(crate) struct RemovedLintFromCommandLine<'a> {
-    pub lint_name: LintName,
+    pub name: &'a str,
     pub reason: &'a str,
     #[subdiagnostic]
-    pub requested_level: RequestedLevel,
+    pub requested_level: RequestedLevel<'a>,
 }
 
 #[derive(Diagnostic)]
-#[diag("unknown lint: `{$lint_name}`", code = E0602)]
-pub(crate) struct UnknownLintFromCommandLine {
-    pub lint_name: LintName,
+#[diag("unknown lint: `{$name}`")]
+pub(crate) struct UnknownLint {
+    pub name: String,
+    #[subdiagnostic]
+    pub suggestion: Option<UnknownLintSuggestion>,
+}
+
+#[derive(Subdiagnostic)]
+pub(crate) enum UnknownLintSuggestion {
+    #[suggestion(
+        "{$from_rustc ->
+            [true] a lint with a similar name exists in `rustc` lints
+            *[false] did you mean
+        }",
+        code = "{replace}",
+        applicability = "maybe-incorrect"
+    )]
+    WithSpan {
+        #[primary_span]
+        suggestion: Span,
+        replace: Symbol,
+        from_rustc: bool,
+    },
+    #[help(
+        "{$from_rustc ->
+            [true] a lint with a similar name exists in `rustc` lints: `{$replace}`
+            *[false] did you mean: `{$replace}`
+        }"
+    )]
+    WithoutSpan { replace: Symbol, from_rustc: bool },
+}
+
+#[derive(Diagnostic)]
+#[diag("unknown lint: `{$name}`", code = E0602)]
+pub(crate) struct UnknownLintFromCommandLine<'a> {
+    pub name: String,
     #[subdiagnostic]
     pub suggestion: Option<UnknownLintSuggestion>,
     #[subdiagnostic]
-    pub requested_level: RequestedLevel,
+    pub requested_level: RequestedLevel<'a>,
 }
 
 #[derive(Diagnostic)]
-#[diag("{$level}({$lint_name}) is ignored unless specified at crate level")]
+#[diag("{$level}({$name}) is ignored unless specified at crate level")]
 pub(crate) struct IgnoredUnlessCrateSpecified<'a> {
     pub level: &'a str,
-    pub lint_name: LintName,
+    pub name: Symbol,
 }
 
 // dangling.rs
@@ -2243,21 +2322,19 @@ pub(crate) enum InvalidNanComparisons {
 #[derive(Subdiagnostic)]
 pub(crate) enum InvalidNanComparisonsSuggestion {
     #[multipart_suggestion(
-        "use the `is_nan` method instead",
+        "use `f32::is_nan()` or `f64::is_nan()` instead",
         style = "verbose",
         applicability = "machine-applicable"
     )]
-    Ufcs {
-        prefix: String,
-        #[suggestion_part(code = "{prefix}")]
-        prefix_span: Span,
-        suffix: &'static str,
-        #[suggestion_part(code = "{suffix}")]
-        close_span: Span,
+    Spanful {
+        #[suggestion_part(code = "!")]
+        neg: Option<Span>,
+        #[suggestion_part(code = ".is_nan()")]
+        float: Span,
         #[suggestion_part(code = "")]
-        remove_nan: Span,
+        nan_plus_binop: Span,
     },
-    #[help("use the `is_nan` method instead")]
+    #[help("use `f32::is_nan()` or `f64::is_nan()` instead")]
     Spanless,
 }
 
@@ -2381,7 +2458,7 @@ pub(crate) struct AmbiguousWidePointerComparisonsExpectSuggestion<'a> {
 }
 
 #[derive(Diagnostic)]
-pub(crate) enum UnpredictableFunctionPointerComparisons<'tcx> {
+pub(crate) enum UnpredictableFunctionPointerComparisons<'a, 'tcx> {
     #[diag(
         "function pointer comparisons do not produce meaningful results since their addresses are not guaranteed to be unique"
     )]
@@ -2394,7 +2471,7 @@ pub(crate) enum UnpredictableFunctionPointerComparisons<'tcx> {
     )]
     Suggestion {
         #[subdiagnostic]
-        sugg: UnpredictableFunctionPointerComparisonsSuggestion<'tcx>,
+        sugg: UnpredictableFunctionPointerComparisonsSuggestion<'a, 'tcx>,
     },
     #[diag(
         "function pointer comparisons do not produce meaningful results since their addresses are not guaranteed to be unique"
@@ -2410,7 +2487,7 @@ pub(crate) enum UnpredictableFunctionPointerComparisons<'tcx> {
 }
 
 #[derive(Subdiagnostic)]
-pub(crate) enum UnpredictableFunctionPointerComparisonsSuggestion<'tcx> {
+pub(crate) enum UnpredictableFunctionPointerComparisonsSuggestion<'a, 'tcx> {
     #[multipart_suggestion(
         "refactor your code, or use `{$krate}::ptr::fn_addr_eq` to suppress the lint",
         style = "verbose",
@@ -2418,9 +2495,9 @@ pub(crate) enum UnpredictableFunctionPointerComparisonsSuggestion<'tcx> {
     )]
     FnAddrEq {
         krate: &'static str,
-        ne: &'static str,
-        deref_left: String,
-        deref_right: String,
+        ne: &'a str,
+        deref_left: &'a str,
+        deref_right: &'a str,
         #[suggestion_part(code = "{ne}{krate}::ptr::fn_addr_eq({deref_left}")]
         left: Span,
         #[suggestion_part(code = ", {deref_right}")]
@@ -2435,9 +2512,9 @@ pub(crate) enum UnpredictableFunctionPointerComparisonsSuggestion<'tcx> {
     )]
     FnAddrEqWithCast {
         krate: &'static str,
-        ne: &'static str,
-        deref_left: String,
-        deref_right: String,
+        ne: &'a str,
+        deref_left: &'a str,
+        deref_right: &'a str,
         fn_sig: rustc_middle::ty::PolyFnSig<'tcx>,
         #[suggestion_part(code = "{ne}{krate}::ptr::fn_addr_eq({deref_left}")]
         left: Span,
@@ -2538,7 +2615,7 @@ pub(crate) struct UnusedOp<'a> {
 #[derive(Subdiagnostic)]
 pub(crate) enum UnusedOpSuggestion {
     #[suggestion(
-        "if you wish to disregard this recommendation, use `let _ = ...` to ignore the value",
+        "use `let _ = ...` to ignore the resulting value",
         style = "verbose",
         code = "let _ = ",
         applicability = "maybe-incorrect"
@@ -2548,7 +2625,7 @@ pub(crate) enum UnusedOpSuggestion {
         span: Span,
     },
     #[multipart_suggestion(
-        "if you wish to disregard this recommendation, use `let _ = ...` to ignore the value",
+        "use `let _ = ...` to ignore the resulting value",
         style = "verbose",
         applicability = "maybe-incorrect"
     )]
@@ -2612,7 +2689,7 @@ pub(crate) struct UnusedDef<'a, 'b> {
 #[derive(Subdiagnostic)]
 pub(crate) enum UnusedDefSuggestion {
     #[suggestion(
-        "if you wish to disregard this recommendation, use `let _ = ...` to ignore the value",
+        "use `let _ = ...` to ignore the resulting value",
         style = "verbose",
         code = "let _ = ",
         applicability = "maybe-incorrect"
@@ -2622,33 +2699,12 @@ pub(crate) enum UnusedDefSuggestion {
         span: Span,
     },
     #[multipart_suggestion(
-        "if you wish to disregard this recommendation, use `let _ = ...` to ignore the value",
+        "use `let _ = ...` to ignore the resulting value",
         style = "verbose",
         applicability = "maybe-incorrect"
     )]
     BlockTailExpr {
         #[suggestion_part(code = "let _ = ")]
-        before_span: Span,
-        #[suggestion_part(code = ";")]
-        after_span: Span,
-    },
-    #[suggestion(
-        "if you wish to disregard this recommendation, use `let _unused = ...` to ignore the resulting value without dropping it immediately",
-        style = "verbose",
-        code = "let _unused = ",
-        applicability = "maybe-incorrect"
-    )]
-    BindingExpr {
-        #[primary_span]
-        span: Span,
-    },
-    #[multipart_suggestion(
-        "if you wish to disregard this recommendation, use `let _unused = ...` to ignore the resulting value without dropping it immediately",
-        style = "verbose",
-        applicability = "maybe-incorrect"
-    )]
-    BindingBlockTailExpr {
-        #[suggestion_part(code = "let _unused = ")]
         before_span: Span,
         #[suggestion_part(code = ";")]
         after_span: Span,
@@ -3082,16 +3138,12 @@ pub(crate) struct EqInternalMethodImplemented;
 #[derive(Diagnostic)]
 #[diag("cast from `{$expr_ty}` to `{$cast_ty}` implicitly relies on exposed provenance")]
 #[help(
-    "if conforming to strict provenance is not possible, use `{$krate}::ptr::with_exposed_provenance()`"
+    "if conforming to strict provenance is not possible, use `std::ptr::with_exposed_provenance()`"
 )]
-#[note(
-    "for more information, visit <https://doc.rust-lang.org/{$krate}/ptr/index.html#provenance>"
-)]
+#[note("for more information, visit <https://doc.rust-lang.org/std/ptr/index.html#provenance>")]
 pub(crate) struct ImplicitProvenanceCastsInt2Ptr<'tcx> {
     pub expr_ty: Ty<'tcx>,
     pub cast_ty: Ty<'tcx>,
-    /// Either `std` or `core`.
-    pub krate: &'static str,
     #[subdiagnostic]
     pub sugg: Option<Int2PtrSuggestion>,
 }
@@ -3111,14 +3163,10 @@ pub(crate) struct Int2PtrSuggestion {
 #[derive(Diagnostic)]
 #[diag("cast from `{$cast_from_ty}` to `{$cast_to_ty}` implicitly exposes pointer provenance")]
 #[help("if conforming to strict provenance is not possible, use `.expose_provenance()`")]
-#[note(
-    "for more information, visit <https://doc.rust-lang.org/{$krate}/ptr/index.html#provenance>"
-)]
+#[note("for more information, visit <https://doc.rust-lang.org/std/ptr/index.html#provenance>")]
 pub(crate) struct ImplicitProvenanceCastsPtr2Int<'tcx> {
     pub cast_from_ty: Ty<'tcx>,
     pub cast_to_ty: Ty<'tcx>,
-    /// Either `std` or `core`, used to link to the matching documentation.
-    pub krate: &'static str,
     #[subdiagnostic]
     pub sugg: Option<Ptr2IntSuggestion<'tcx>>,
 }
@@ -3186,32 +3234,9 @@ pub(crate) enum RawBorrowViaReferenceSuggestion<'a> {
         #[suggestion_part(code = "&raw {mutbl} ")]
         left: Span,
         #[suggestion_part(code = "")]
-        right: Option<Span>,
+        right: Span,
         mutbl: &'a str,
     },
     #[help("consider using `&raw {$mutbl}` for a safer and more explicit raw pointer")]
     Spanless { mutbl: &'a str },
-}
-
-#[derive(Diagnostic)]
-#[diag("missing `#[derive(GenericTypeVisitable)]` on a type which implements `TypeVisitable`")]
-#[note_once(
-    "`GenericTypeVisitable` is rust-analyzer's version of `TypeVisitable`; it should be implemented whenever the latter is"
-)]
-#[help("mark the type with `#[derive(GenericTypeVisitable)]`")]
-#[help(
-    "or, if `GenericTypeVisitable` is derived, check whether all fields implement `GenericTypeVisitable`"
-)]
-pub(crate) struct MissingGenericTypeVisitableDeriveDiag;
-
-#[derive(Diagnostic)]
-#[diag("unchecked type alias lacks attribute `#[rustc_unchecked_type_alias]`")]
-pub(crate) struct UnmarkedUncheckedTypeAlias {
-    #[suggestion(
-        "annotate the type alias with `#[rustc_unchecked_type_alias]`",
-        code = "{padding}#[rustc_unchecked_type_alias]\n",
-        applicability = "machine-applicable"
-    )]
-    pub sugg: Span,
-    pub padding: String,
 }

@@ -508,7 +508,7 @@ impl<'hir, Unambig> ConstArg<'hir, Unambig> {
 #[derive(Clone, Copy, Debug, StableHash)]
 #[repr(u8, C)]
 pub enum ConstArgKind<'hir, Unambig = ()> {
-    Tup(&'hir [ConstArg<'hir>]),
+    Tup(&'hir [&'hir ConstArg<'hir>]),
     /// **Note:** Currently this is only used for bare const params
     /// (`N` where `fn foo<const N: usize>(...)`),
     /// not paths to any const (`N` where `const N: usize = ...`).
@@ -517,9 +517,9 @@ pub enum ConstArgKind<'hir, Unambig = ()> {
     Path(QPath<'hir>),
     Anon(&'hir AnonConst),
     /// Represents construction of struct/struct variants
-    Struct(QPath<'hir>, &'hir [ConstArgExprField<'hir>]),
+    Struct(QPath<'hir>, &'hir [&'hir ConstArgExprField<'hir>]),
     /// Tuple constructor variant
-    TupleCall(QPath<'hir>, &'hir [ConstArg<'hir>]),
+    TupleCall(QPath<'hir>, &'hir [&'hir ConstArg<'hir>]),
     /// Array literal argument
     Array(&'hir ConstArgArrayExpr<'hir>),
     /// Error const
@@ -544,7 +544,7 @@ pub struct ConstArgExprField<'hir> {
 #[derive(Clone, Copy, Debug, StableHash)]
 pub struct ConstArgArrayExpr<'hir> {
     pub span: Span,
-    pub elems: &'hir [ConstArg<'hir>],
+    pub elems: &'hir [&'hir ConstArg<'hir>],
 }
 
 /// Tracks what a [GenericArg::Infer] can be inferred to based on its syntax.
@@ -848,9 +848,6 @@ pub enum GenericParamKind<'hir> {
         ty: &'hir Ty<'hir>,
         /// Optional default value for the const generic param
         default: Option<&'hir ConstArg<'hir>>,
-        /// Position of the const parameter in the function's argument list,
-        /// used by `function_arg_const_generics`.
-        arg_pos: Option<u16>,
     },
 }
 
@@ -1278,6 +1275,13 @@ impl<'hir> WhereRegionPredicate<'hir> {
     fn is_param_bound(&self, param_def_id: LocalDefId) -> bool {
         self.lifetime.kind == LifetimeKind::Param(param_def_id)
     }
+}
+
+/// An equality predicate (e.g., `T = int`); currently unsupported.
+#[derive(Debug, Clone, Copy, StableHash)]
+pub struct WhereEqPredicate<'hir> {
+    pub lhs_ty: &'hir Ty<'hir>,
+    pub rhs_ty: &'hir Ty<'hir>,
 }
 
 /// HIR node coupled with its parent's id in the same HIR owner.
@@ -2266,7 +2270,6 @@ impl Expr<'_> {
             | ExprKind::Match(..)
             | ExprKind::MethodCall(..)
             | ExprKind::OffsetOf(..)
-            | ExprKind::RawHandle(..)
             | ExprKind::Path(..)
             | ExprKind::Repeat(..)
             | ExprKind::Struct(..)
@@ -2339,7 +2342,6 @@ impl Expr<'_> {
             | ExprKind::Assign(..)
             | ExprKind::InlineAsm(..)
             | ExprKind::OffsetOf(..)
-            | ExprKind::RawHandle(..)
             | ExprKind::AssignOp(..)
             | ExprKind::Lit(_)
             | ExprKind::ConstBlock(..)
@@ -2431,7 +2433,6 @@ impl Expr<'_> {
             | ExprKind::Become(_)
             | ExprKind::InlineAsm(_)
             | ExprKind::OffsetOf(..)
-            | ExprKind::RawHandle(..)
             | ExprKind::Struct(..)
             | ExprKind::Repeat(..)
             | ExprKind::Yield(..)
@@ -2489,11 +2490,9 @@ impl Expr<'_> {
 
     pub fn can_have_side_effects(&self) -> bool {
         match self.peel_drop_temps().kind {
-            ExprKind::Path(_)
-            | ExprKind::Lit(_)
-            | ExprKind::OffsetOf(..)
-            | ExprKind::RawHandle(..)
-            | ExprKind::Use(..) => false,
+            ExprKind::Path(_) | ExprKind::Lit(_) | ExprKind::OffsetOf(..) | ExprKind::Use(..) => {
+                false
+            }
             ExprKind::Type(base, _)
             | ExprKind::Unary(_, base)
             | ExprKind::Field(base, _)
@@ -2660,20 +2659,6 @@ pub fn expr_needs_parens(expr: &Expr<'_>) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, StableHash)]
-pub struct PlaceExpr<'hir> {
-    pub path: QPath<'hir>,
-    pub path_span: Span,
-    /// Projections applied from innermost (directly on `path`) to outermost.
-    pub projections: &'hir [PlaceExprKind],
-}
-
-#[derive(Debug, Clone, Copy, StableHash)]
-pub enum PlaceExprKind {
-    Field(Ident, Span),
-    Deref(Span),
-}
-
-#[derive(Debug, Clone, Copy, StableHash)]
 pub enum ExprKind<'hir> {
     /// Allow anonymous constants from an inline `const` block
     ConstBlock(ConstBlock),
@@ -2788,9 +2773,6 @@ pub enum ExprKind<'hir> {
 
     /// Field offset (`offset_of!`)
     OffsetOf(&'hir Ty<'hir>, &'hir [Ident]),
-
-    /// Raw place handle (`raw_handle!`)
-    RawHandle(&'hir PlaceExpr<'hir>),
 
     /// A struct or struct-like variant literal expression.
     ///
@@ -3001,6 +2983,14 @@ impl fmt::Display for YieldSource {
     }
 }
 
+// N.B., if you change this, you'll probably want to change the corresponding
+// type structure in middle/ty.rs as well.
+#[derive(Debug, Clone, Copy, StableHash)]
+pub struct MutTy<'hir> {
+    pub ty: &'hir Ty<'hir>,
+    pub mutbl: Mutability,
+}
+
 /// Represents a function's signature in a trait declaration,
 /// trait implementation, or a free function.
 #[derive(Debug, Clone, Copy, StableHash)]
@@ -3096,7 +3086,7 @@ impl<'hir> TraitItem<'hir> {
 #[derive(Debug, Clone, Copy, StableHash)]
 pub enum TraitFn<'hir> {
     /// No default body in the trait, just a signature.
-    Required(&'hir [Param<'hir>]),
+    Required(&'hir [Option<Ident>]),
 
     /// Both signature and body are provided in the trait.
     Provided(BodyId),
@@ -3164,13 +3154,6 @@ impl<'hir> ImplItem<'hir> {
 
     pub fn impl_item_id(&self) -> ImplItemId {
         ImplItemId { owner_id: self.owner_id }
-    }
-
-    /// Returns whether this is an anonymous associated constant in an inherent impl.
-    pub fn is_anon_const(&self) -> bool {
-        matches!(self.impl_kind, ImplItemImplKind::Inherent { .. })
-            && matches!(self.kind, ImplItemKind::Const(..))
-            && self.ident.name == kw::Underscore
     }
 
     pub fn vis_span(&self) -> Option<Span> {
@@ -3338,7 +3321,7 @@ impl<'hir> Ty<'hir> {
 impl<'hir> Ty<'hir, AmbigArg> {
     pub fn peel_refs(&self) -> &Ty<'hir> {
         let mut final_ty = self.as_unambig_ty();
-        while let TyKind::Ref(_, ty, _) = &final_ty.kind {
+        while let TyKind::Ref(_, MutTy { ty, .. }) = &final_ty.kind {
             final_ty = ty;
         }
         final_ty
@@ -3348,7 +3331,7 @@ impl<'hir> Ty<'hir, AmbigArg> {
 impl<'hir> Ty<'hir> {
     pub fn peel_refs(&self) -> &Self {
         let mut final_ty = self;
-        while let TyKind::Ref(_, ty, _) = &final_ty.kind {
+        while let TyKind::Ref(_, MutTy { ty, .. }) = &final_ty.kind {
             final_ty = ty;
         }
         final_ty
@@ -3412,7 +3395,7 @@ impl<'hir> Ty<'hir> {
                 ty.is_suggestable_infer_ty() || matches!(length.kind, ConstArgKind::Infer(..))
             }
             TyKind::Tup(tys) => tys.iter().any(Self::is_suggestable_infer_ty),
-            TyKind::Ptr(ty, _) | TyKind::Ref(_, ty, _) => ty.is_suggestable_infer_ty(),
+            TyKind::Ptr(mut_ty) | TyKind::Ref(_, mut_ty) => mut_ty.ty.is_suggestable_infer_ty(),
             TyKind::Path(QPath::TypeRelative(ty, segment)) => {
                 ty.is_suggestable_infer_ty() || are_suggestable_generic_args(segment.args().args)
             }
@@ -3681,9 +3664,9 @@ pub enum TyKind<'hir, Unambig = ()> {
     /// A fixed length array (i.e., `[T; n]`).
     Array(&'hir Ty<'hir>, &'hir ConstArg<'hir>),
     /// A raw pointer (i.e., `*const T` or `*mut T`).
-    Ptr(&'hir Ty<'hir>, Mutability),
+    Ptr(MutTy<'hir>),
     /// A reference (i.e., `&'a T` or `&'a mut T`).
-    Ref(&'hir Lifetime, &'hir Ty<'hir>, Mutability),
+    Ref(&'hir Lifetime, MutTy<'hir>),
     /// A function pointer (e.g., `fn(usize) -> bool`).
     FnPtr(&'hir FnPtrTy<'hir>),
     /// An unsafe binder type (e.g. `unsafe<'a> Foo<'a>`).
@@ -4639,26 +4622,18 @@ impl FnHeader {
 
 #[derive(Debug, Clone, Copy, StableHash)]
 pub struct TestBinderBody<'hir> {
-    pub span: Span,
-    pub items: &'hir [TestBinderItem<'hir>],
+    pub foralls: &'hir [TestBinderForall<'hir>],
+    pub exists: &'hir [TestBinderExists<'hir>],
+    /// Constraints to be inserted directly into constraint storage to be proven
+    pub constraints: TestBinderConstraint<'hir>,
+    /// Constraints declared using `where` syntax, used via `register_obligation`
+    pub predicates: &'hir [WherePredicate<'hir>],
 }
 
 #[derive(Debug, Clone, Copy, StableHash)]
-pub enum TestBinderItem<'hir> {
-    Forall(TestBinderForall<'hir>),
-    Exists(TestBinderExists<'hir>),
-    RegionEquality {
-        lhs: &'hir Lifetime,
-        rhs: &'hir Lifetime,
-    },
-    /// Constraints to be inserted directly into constraint storage to be proven
-    Constraint(TestBinderConstraint<'hir>),
-    /// Constraints declared using `where` syntax, used via `register_obligation`
-    Predicate(WherePredicate<'hir>),
-}
-#[derive(Debug, Clone, Copy, StableHash)]
 pub struct TestBinderForall<'hir> {
     pub span: Span,
+    pub hir_id: HirId,
     pub generics: &'hir Generics<'hir>,
     pub body: &'hir TestBinderBody<'hir>,
     pub assert_on_exit: Option<&'hir TestBinderConstraint<'hir>>,
@@ -4667,6 +4642,7 @@ pub struct TestBinderForall<'hir> {
 #[derive(Debug, Clone, Copy, StableHash)]
 pub struct TestBinderExists<'hir> {
     pub span: Span,
+    pub hir_id: HirId,
     pub params: &'hir [GenericParam<'hir>],
     pub body: &'hir TestBinderBody<'hir>,
 }
@@ -4675,7 +4651,6 @@ pub struct TestBinderExists<'hir> {
 pub enum TestBinderConstraint<'hir> {
     And { items: &'hir [TestBinderConstraint<'hir>] },
     Or { items: &'hir [TestBinderConstraint<'hir>] },
-    Ambiguity { span: Span },
     Lifetime { lhs: &'hir Lifetime, rhs: &'hir Lifetime },
     PlaceholderOutlives { lhs: &'hir Ty<'hir>, rhs: &'hir Lifetime },
     AliasOutlives { bound_type_constraint: &'hir TestBinderBoundTypeConstraint<'hir> },
@@ -4896,7 +4871,12 @@ impl ForeignItem<'_> {
 #[derive(Debug, Clone, Copy, StableHash)]
 pub enum ForeignItemKind<'hir> {
     /// A foreign function.
-    Fn(FnSig<'hir>, &'hir [Param<'hir>], &'hir Generics<'hir>),
+    ///
+    /// All argument idents are actually always present (i.e. `Some`), but
+    /// `&[Option<Ident>]` is used because of code paths shared with `TraitFn`
+    /// and `FnPtrTy`. The sharing is due to all of these cases not allowing
+    /// arbitrary patterns for parameters.
+    Fn(FnSig<'hir>, &'hir [Option<Ident>], &'hir Generics<'hir>),
     /// A foreign static item (`static ext: u8`).
     Static(&'hir Ty<'hir>, Mutability, Safety),
     /// A foreign type.
@@ -5099,6 +5079,8 @@ pub enum Node<'hir> {
     Infer(&'hir InferArg),
     WherePredicate(&'hir WherePredicate<'hir>),
     PreciseCapturingNonLifetimeArg(&'hir PreciseCapturingNonLifetimeArg),
+    TestBinderForall(&'hir TestBinderForall<'hir>),
+    TestBinderExists(&'hir TestBinderExists<'hir>),
     TestBinderBoundTypeConstraint(&'hir TestBinderBoundTypeConstraint<'hir>),
     // Created by query feeding
     Synthetic,
@@ -5157,6 +5139,8 @@ impl<'hir> Node<'hir> {
             | Node::NestedUseTree(_)
             | Node::Infer(..)
             | Node::WherePredicate(..)
+            | Node::TestBinderForall(..)
+            | Node::TestBinderExists(..)
             | Node::TestBinderBoundTypeConstraint(..)
             | Node::Synthetic
             | Node::Err(..) => None,
@@ -5339,10 +5323,7 @@ impl<'hir> Node<'hir> {
     pub fn path(self) -> Option<&'hir QPath<'hir>> {
         match self {
             Node::Ty(Ty { kind: TyKind::Path(path), .. })
-            | Node::Expr(Expr {
-                kind: ExprKind::Path(path) | ExprKind::RawHandle(PlaceExpr { path, .. }),
-                ..
-            })
+            | Node::Expr(Expr { kind: ExprKind::Path(path), .. })
             | Node::PatExpr(PatExpr { kind: PatExprKind::Path(path), .. }) => Some(path),
             _ => None,
         }
@@ -5408,8 +5389,6 @@ mod size_asserts {
     static_assert_size!(PatKind<'_>, 56);
     static_assert_size!(Path<'_>, 40);
     static_assert_size!(PathSegment<'_>, 48);
-    static_assert_size!(PlaceExpr<'_>, 48);
-    static_assert_size!(PlaceExprKind, 20);
     static_assert_size!(QPath<'_>, 24);
     static_assert_size!(Res, 12);
     static_assert_size!(Stmt<'_>, 32);

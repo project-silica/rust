@@ -1,7 +1,7 @@
 #[cfg(feature = "master")]
 use gccjit::{FnAttribute, Visibility};
 use gccjit::{Function, FunctionType};
-use rustc_middle::ty::layout::FnAbiOf;
+use rustc_middle::ty::layout::{FnAbiOf, HasTyCtxt};
 use rustc_middle::ty::{self, Instance, TypeVisitableExt};
 
 use crate::attributes;
@@ -15,10 +15,12 @@ use crate::context::CodegenCx;
 /// - `cx`: the crate context
 /// - `instance`: the instance to be instantiated
 pub fn get_fn<'gcc, 'tcx>(cx: &CodegenCx<'gcc, 'tcx>, instance: Instance<'tcx>) -> Function<'gcc> {
+    let tcx = cx.tcx();
+
     assert!(!instance.args.has_infer());
     assert!(!instance.args.has_escaping_bound_vars());
 
-    let sym = cx.symbol_name(instance);
+    let sym = tcx.symbol_name(instance).name;
 
     if let Some(&func) = cx.function_instances.borrow().get(&instance) {
         return func;
@@ -103,8 +105,8 @@ pub fn get_fn<'gcc, 'tcx>(cx: &CodegenCx<'gcc, 'tcx>, instance: Instance<'tcx>) 
             let is_hidden = if is_generic {
                 // This is a monomorphization of a generic function.
                 if !(cx.tcx.sess.opts.share_generics()
-                    || cx.tcx.codegen_instance_attrs(instance.def).inline
-                        == rustc_attr_ir::InlineAttr::Never)
+                    || tcx.codegen_instance_attrs(instance.def).inline
+                        == rustc_hir::attrs::InlineAttr::Never)
                 {
                     // When not sharing generics, all instances are in the same
                     // crate and have hidden visibility.
@@ -123,7 +125,7 @@ pub fn get_fn<'gcc, 'tcx>(cx: &CodegenCx<'gcc, 'tcx>, instance: Instance<'tcx>) 
                     // defined in an upstream crate. It is hidden if:
                     // - it is instantiated in this crate, and
                     // - the current crate does not re-export generics
-                    instance.upstream_monomorphization(cx.tcx).is_none()
+                    instance.upstream_monomorphization(tcx).is_none()
                         && !cx.tcx.local_crate_exports_generics()
                 }
             } else {

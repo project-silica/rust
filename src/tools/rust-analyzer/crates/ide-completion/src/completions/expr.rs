@@ -70,7 +70,6 @@ pub(crate) fn complete_expr_path<'db>(
         ref innermost_breakable_ty,
         ref impl_,
         in_match_guard,
-        at_optional_block,
         ..
     } = expr_ctx;
 
@@ -185,7 +184,7 @@ pub(crate) fn complete_expr_path<'db>(
                     };
                     // Note: this is not *required* here, we do it to also find methods that require
                     // the type to be instantiated with specific types.
-                    let ty = ty.instantiate_with_errors(ctx.db);
+                    let ty = ty.instantiate_with_errors();
 
                     if let Some(hir::Adt::Enum(e)) = ty.as_adt() {
                         cov_mark::hit!(completes_variant_through_alias);
@@ -245,29 +244,31 @@ pub(crate) fn complete_expr_path<'db>(
         Qualified::No => {
             acc.add_nameref_keywords_with_colon(ctx);
             if let Some(adt) =
-                ctx.expected.ty.as_ref().and_then(|ty| ty.strip_references().as_adt())
+                ctx.expected_type.as_ref().and_then(|ty| ty.strip_references().as_adt())
             {
                 let self_ty = (|| ctx.sema.to_def(impl_.as_ref()?)?.self_ty(ctx.db).as_adt())();
                 let complete_self = self_ty == Some(adt);
 
                 match adt {
                     hir::Adt::Struct(strukt) => {
-                        let path = ctx.module.find_path(
-                            ctx.db,
-                            hir::ModuleDef::from(strukt),
-                            ctx.config.find_path_config(ctx.is_nightly),
-                        );
+                        let path = ctx
+                            .module
+                            .find_path(
+                                ctx.db,
+                                hir::ModuleDef::from(strukt),
+                                ctx.config.find_path_config(ctx.is_nightly),
+                            )
+                            .filter(|it| it.len() > 1);
 
-                        if let Some(path) = path {
-                            acc.add_struct_literal(ctx, path_ctx, strukt, path);
-                        }
+                        acc.add_struct_literal(ctx, path_ctx, strukt, path, None);
 
                         if complete_self {
                             acc.add_struct_literal(
                                 ctx,
                                 path_ctx,
                                 strukt,
-                                Name::new_symbol_root(sym::Self_).into(),
+                                None,
+                                Some(Name::new_symbol_root(sym::Self_)),
                             );
                         }
                     }
@@ -382,10 +383,9 @@ pub(crate) fn complete_expr_path<'db>(
                     if in_condition {
                         add_keyword("letm", "let mut $1 = $0");
                         add_keyword("let", "let $1 = $0");
-                    } else if at_optional_block {
-                        add_keyword("letm", "{\n    let mut $1 = $0;\n}");
-                        add_keyword("let", "{\n    let $1 = $0;\n}");
-                    } else if in_block_expr {
+                    }
+
+                    if in_block_expr {
                         add_keyword("letm", "let mut $1 = $0;");
                         add_keyword("let", "let $1 = $0;");
                     }
@@ -473,7 +473,7 @@ pub(crate) fn complete_expr(
         return;
     }
 
-    if let Some(ty) = &ctx.expected.ty {
+    if let Some(ty) = &ctx.expected_type {
         // Ignore unit types as they are not very interesting
         if ty.is_unit() || ty.is_unknown() {
             return;

@@ -11,7 +11,7 @@ struct Foo {
     nested: &'static Bar<dyn std::fmt::Debug>,
     //~^ ERROR the size for values
     //~| ERROR the size for values
-    //~| ERROR cannot compare `&Bar<dyn Debug>`
+    //~| ERROR binary operation `==` cannot
     //~| ERROR the trait bound `dyn Debug: Eq`
     //~| ERROR the size for values
 }

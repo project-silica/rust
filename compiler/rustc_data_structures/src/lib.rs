@@ -10,11 +10,11 @@
 #![allow(internal_features)]
 #![allow(rustc::default_hash_types)]
 #![allow(rustc::potential_query_instability)]
-#![cfg_attr(bootstrap, feature(pattern_type_macro))]
-#![cfg_attr(bootstrap, feature(ptr_alignment_type))]
+#![cfg_attr(bootstrap, feature(allocator_api))]
+#![cfg_attr(bootstrap, feature(never_type))]
+#![cfg_attr(not(bootstrap), feature(allocator_ext))]
 #![cfg_attr(test, feature(test))]
 #![deny(unsafe_op_in_unsafe_fn)]
-#![feature(allocator_ext)]
 #![feature(ascii_char)]
 #![feature(ascii_char_variants)]
 #![feature(auto_traits)]
@@ -27,15 +27,15 @@
 #![feature(min_specialization)]
 #![feature(negative_impls)]
 #![feature(nonzero_internals)]
+#![feature(pattern_type_macro)]
 #![feature(pattern_types)]
-#![feature(register_tool)]
+#![feature(ptr_alignment_type)]
 #![feature(rustc_attrs)]
 #![feature(sized_hierarchy)]
 #![feature(thread_id_value)]
-#![feature(trait_alias)]
 #![feature(trusted_len)]
 #![feature(type_alias_impl_trait)]
-#![register_tool(lint)]
+#![feature(unwrap_infallible)]
 // tidy-alphabetical-end
 
 // This allows derive macros to reference this crate
@@ -54,6 +54,7 @@ pub use rustc_index::static_assert_size;
 pub use {either, indexmap, smallvec, thin_vec};
 pub mod aligned;
 pub mod base_n;
+pub mod binary_search_util;
 pub mod fingerprint;
 pub mod flat_map_in_place;
 pub mod flock;

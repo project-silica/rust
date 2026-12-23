@@ -13,19 +13,17 @@ use rustc_codegen_ssa::back::write::{
     CodegenContext, FatLtoInput, SharedEmitter, TargetMachineFactoryFn, ThinLtoInput,
 };
 use rustc_codegen_ssa::traits::*;
-use rustc_codegen_ssa::{CachedModuleCodegen, CompiledModule, ModuleCodegen, ModuleKind};
+use rustc_codegen_ssa::{CompiledModule, ModuleCodegen, ModuleKind};
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::memmap::Mmap;
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::{DiagCtxt, DiagCtxtHandle};
-use rustc_incremental::load_work_product_index;
-use rustc_middle::dep_graph::{IncrCompSession, WorkProductId, WorkProductMap};
-use rustc_session::{Session, config};
+use rustc_middle::dep_graph::WorkProduct;
+use rustc_session::config;
 use rustc_span::bug;
 use rustc_structures::SanitizerSet;
 use tracing::{debug, info};
 
-use crate::back::llvm_backend::ModuleRefs;
 use crate::back::write::{
     self, CodegenDiagnosticsStage, DiagnosticHandlers, bitcode_section_name, codegen,
     save_temp_bitcode,
@@ -84,7 +82,7 @@ fn prepare_lto(
     symbols_below_threshold.push(c"__llvm_profile_counter_bias".to_owned());
 
     // LTO seems to discard this otherwise under certain circumstances.
-    symbols_below_threshold.push(CString::new(cgcx.rust_eh_personality_symbol.clone()).unwrap());
+    symbols_below_threshold.push(c"rust_eh_personality".to_owned());
 
     // If we're performing LTO for the entire crate graph, then for each of our
     // upstream dependencies, find the corresponding rlib and load the bitcode
@@ -95,12 +93,11 @@ fn prepare_lto(
     let mut upstream_modules = Vec::new();
     for path in each_linked_rlib_for_lto {
         let archive_data = unsafe {
-            Mmap::map(std::fs::File::open(path).expect("couldn't open rlib"))
+            Mmap::map(std::fs::File::open(&path).expect("couldn't open rlib"))
                 .expect("couldn't map rlib")
         };
         let archive = ArchiveFile::parse(&*archive_data).expect("wanted an rlib");
-        let metadata_link =
-            rmeta_link::read(&archive, &archive_data, path, cgcx.target_is_like_aix).unwrap();
+        let metadata_link = rmeta_link::read(&archive, &archive_data, &path).unwrap();
         let obj_files = archive
             .members()
             .filter_map(|child| {
@@ -185,15 +182,15 @@ pub(crate) fn run_fat(
 /// lists, one of the modules that need optimization and another for modules that
 /// can simply be copied over from the incr. comp. cache.
 pub(crate) fn run_thin(
-    sess: &Session,
     cgcx: &CodegenContext,
-    incr_comp_session: Option<&IncrCompSession>,
+    prof: &SelfProfilerRef,
+    dcx: DiagCtxtHandle<'_>,
     exported_symbols_for_lto: &[String],
     each_linked_rlib_for_lto: &[PathBuf],
     modules: Vec<ThinLtoInput<LlvmCodegenBackend>>,
-) -> (Vec<ThinModule<LlvmCodegenBackend>>, Vec<CachedModuleCodegen>) {
+) -> (Vec<ThinModule<LlvmCodegenBackend>>, Vec<WorkProduct>) {
     let (symbols_below_threshold, upstream_modules) =
-        prepare_lto(cgcx, exported_symbols_for_lto, each_linked_rlib_for_lto, sess.dcx());
+        prepare_lto(cgcx, exported_symbols_for_lto, each_linked_rlib_for_lto, dcx);
     let symbols_below_threshold =
         symbols_below_threshold.iter().map(|c| c.as_ptr()).collect::<Vec<_>>();
     if cgcx.use_linker_plugin_lto {
@@ -202,7 +199,7 @@ pub(crate) fn run_thin(
                       is deferred to the linker"
         );
     }
-    thin_lto(sess, incr_comp_session, modules, upstream_modules, &symbols_below_threshold)
+    thin_lto(cgcx, prof, dcx, modules, upstream_modules, &symbols_below_threshold)
 }
 
 fn fat_lto(
@@ -252,9 +249,7 @@ fn fat_lto(
         .enumerate()
         .filter(|&(_, module)| module.kind == ModuleKind::Regular)
         .map(|(i, module)| {
-            let cost = module.module_llvm.with_module_refs(|ModuleRefs { llmod, .. }| unsafe {
-                llvm::LLVMRustModuleCost(llmod)
-            });
+            let cost = unsafe { llvm::LLVMRustModuleCost(module.module_llvm.llmod()) };
             (cost, i)
         })
         .max();
@@ -274,7 +269,11 @@ fn fat_lto(
             ModuleCodegen::new_regular(name.into_string().unwrap(), llvm_module)
         }
     };
-    module.module_llvm.with_module_refs(|ModuleRefs { llcx, llmod, .. }| {
+    {
+        let (llcx, llmod) = {
+            let llvm = &module.module_llvm;
+            (&llvm.llcx, llvm.llmod())
+        };
         info!("using {:?} as a base module", module.name);
 
         // The linking steps below may produce errors and diagnostics within LLVM
@@ -294,9 +293,7 @@ fn fat_lto(
         // way we know of to do that is to serialize them to a string and them parse
         // them later. Not great but hey, that's why it's "fat" LTO, right?
         for module in in_memory {
-            let buffer = module
-                .module_llvm
-                .with_module_refs(|ModuleRefs { llmod, .. }| ModuleBuffer::new(llmod, false));
+            let buffer = ModuleBuffer::new(module.module_llvm.llmod(), false);
             let llmod_id = CString::new(&module.name[..]).unwrap();
             serialized_modules.push((SerializedModule::Local(buffer), llmod_id));
         }
@@ -315,7 +312,11 @@ fn fat_lto(
             let data = bc_decoded.data();
 
             unsafe {
-                if !llvm::LLVMRustLinkerAdd(linker, data.as_ptr(), data.len()) {
+                if !llvm::LLVMRustLinkerAdd(
+                    linker,
+                    data.as_ptr() as *const libc::c_char,
+                    data.len(),
+                ) {
                     llvm::LLVMRustLinkerFree(linker);
                     write::llvm_err(dcx, LlvmError::LoadBitcode { name })
                 }
@@ -326,14 +327,15 @@ fn fat_lto(
 
         // Internalize everything below threshold to help strip out more modules and such.
         unsafe {
+            let ptr = symbols_below_threshold.as_ptr();
             llvm::LLVMRustRunRestrictionPass(
                 llmod,
-                symbols_below_threshold.as_ptr(),
+                ptr as *const *const libc::c_char,
                 symbols_below_threshold.len() as libc::size_t,
             );
         }
         save_temp_bitcode(cgcx, &module, "lto.after-restriction");
-    });
+    }
 
     module
 }
@@ -369,35 +371,22 @@ fn fat_lto(
 /// all of the `LtoModuleCodegen` units returned below and destroyed once
 /// they all go out of scope.
 fn thin_lto(
-    sess: &Session,
-    incr_comp_session: Option<&IncrCompSession>,
+    cgcx: &CodegenContext,
+    prof: &SelfProfilerRef,
+    dcx: DiagCtxtHandle<'_>,
     modules: Vec<ThinLtoInput<LlvmCodegenBackend>>,
     serialized_modules: Vec<(SerializedModule<ModuleBuffer>, CString)>,
     symbols_below_threshold: &[*const libc::c_char],
-) -> (Vec<ThinModule<LlvmCodegenBackend>>, Vec<CachedModuleCodegen>) {
-    let _timer = sess.prof.generic_activity("LLVM_thin_lto_global_analysis");
+) -> (Vec<ThinModule<LlvmCodegenBackend>>, Vec<WorkProduct>) {
+    let _timer = prof.generic_activity("LLVM_thin_lto_global_analysis");
     unsafe {
         info!("going for that thin, thin LTO");
-
-        // Try to load the previous session's dep graph and work products.
-        let prev_work_products = incr_comp_session.map(|incr_comp_session| {
-            load_work_product_index(sess, &incr_comp_session)
-                .unwrap_or_else(|()| WorkProductMap::default())
-        });
 
         let green_modules: FxHashMap<_, _> = modules
             .iter()
             .filter_map(|module| {
-                if let ThinLtoInput::Green { name, .. } = module {
-                    Some((
-                        name.clone(),
-                        CachedModuleCodegen {
-                            name: name.clone(),
-                            source: prev_work_products.as_ref().unwrap()
-                                [&WorkProductId::from_cgu_name(name)]
-                                .clone(),
-                        },
-                    ))
+                if let ThinLtoInput::Green { wp, .. } = module {
+                    Some((wp.cgu_name.clone(), wp.clone()))
                 } else {
                     None
                 }
@@ -411,9 +400,9 @@ fn thin_lto(
 
         for (i, module) in modules.into_iter().enumerate() {
             let (name, buffer) = match module {
-                ThinLtoInput::Red { name, path: _, buffer } => (name, buffer),
-                ThinLtoInput::Green { name: cgu_name, bitcode_path } => {
-                    (cgu_name, SerializedModule::from_file(&bitcode_path))
+                ThinLtoInput::Red { name, buffer } => (name, buffer),
+                ThinLtoInput::Green { wp, bitcode_path } => {
+                    (wp.cgu_name, SerializedModule::from_file(&bitcode_path))
                 }
             };
             info!("local module: {} - {}", i, name);
@@ -468,18 +457,19 @@ fn thin_lto(
             symbols_below_threshold.as_ptr(),
             symbols_below_threshold.len(),
         )
-        .unwrap_or_else(|| write::llvm_err(sess.dcx(), LlvmError::PrepareThinLtoContext));
+        .unwrap_or_else(|| write::llvm_err(dcx, LlvmError::PrepareThinLtoContext));
 
         let data = ThinData(data);
 
         info!("thin LTO data created");
 
-        let new_key_map_path = incr_comp_session.map(|incr_comp_session| {
-            incr_comp_session.new_session_directory.join(THIN_LTO_KEYS_INCR_COMP_FILE_NAME)
-        });
+        let new_key_map_path = cgcx
+            .new_incr_comp_session_dir
+            .as_ref()
+            .map(|dir| dir.join(THIN_LTO_KEYS_INCR_COMP_FILE_NAME));
 
-        let prev_key_map = if let Some(old_incr_comp_session_dir) = incr_comp_session
-            .and_then(|incr_comp_session| incr_comp_session.old_session_directory.as_deref())
+        let prev_key_map = if let Some(ref old_incr_comp_session_dir) =
+            cgcx.old_incr_comp_session_dir
         {
             let old_path = old_incr_comp_session_dir.join(THIN_LTO_KEYS_INCR_COMP_FILE_NAME);
 
@@ -491,7 +481,7 @@ fn thin_lto(
             assert!(green_modules.is_empty());
             None
         };
-        let curr_key_map = if incr_comp_session.is_some() {
+        let curr_key_map = if cgcx.new_incr_comp_session_dir.is_some() {
             ThinLTOKeysMap::from_thin_lto_modules(&data, &thin_modules, &module_names)
         } else {
             assert!(green_modules.is_empty());
@@ -516,12 +506,14 @@ fn thin_lto(
             if let (Some(prev_key_map), true) =
                 (prev_key_map.as_ref(), green_modules.contains_key(module_name))
             {
-                assert!(incr_comp_session.unwrap().old_session_directory.is_some());
+                assert!(cgcx.old_incr_comp_session_dir.is_some());
+                assert!(cgcx.new_incr_comp_session_dir.is_some());
 
                 // If a module exists in both the current and the previous session,
                 // and has the same LTO cache key in both sessions, then we can re-use it
                 if prev_key_map.keys.get(module_name) == curr_key_map.keys.get(module_name) {
-                    copy_jobs.push(green_modules[module_name].clone());
+                    let work_product = green_modules[module_name].clone();
+                    copy_jobs.push(work_product);
                     info!(" - {}: re-used", module_name);
                     continue;
                 }
@@ -536,7 +528,7 @@ fn thin_lto(
         if let Some(path) = new_key_map_path
             && let Err(err) = curr_key_map.save_to_file(&path)
         {
-            write::llvm_err(sess.dcx(), LlvmError::WriteThinLtoKey { err });
+            write::llvm_err(dcx, LlvmError::WriteThinLtoKey { err });
         }
 
         (opt_jobs, copy_jobs)
@@ -560,7 +552,7 @@ pub(crate) fn enable_autodiff_settings(ad: &[config::AutoDiff]) {
             }
             config::AutoDiff::PrintTAFn(fun) => {
                 enzyme.set_print_type(true); // Enable general type printing
-                enzyme.set_print_type_fun(fun); // Set specific function to analyze
+                enzyme.set_print_type_fun(&fun); // Set specific function to analyze
             }
             config::AutoDiff::Inline => {
                 enzyme.set_inline(true);
@@ -597,7 +589,7 @@ pub(crate) fn run_pass_manager(
     cgcx: &CodegenContext,
     prof: &SelfProfilerRef,
     dcx: DiagCtxtHandle<'_>,
-    module: &ModuleCodegen<ModuleLlvm>,
+    module: &mut ModuleCodegen<ModuleLlvm>,
     thin: bool,
 ) {
     let _timer = prof.generic_activity_with_arg("LLVM_lto_optimize", &*module.name);
@@ -625,24 +617,11 @@ pub(crate) fn run_pass_manager(
         if enable_ad { write::AutodiffStage::DuringAD } else { write::AutodiffStage::PostAD }
     };
 
-    let llvm_optimize = |opt_stage, stage| {
-        module.module_llvm.with_module_refs(|module_refs| unsafe {
-            write::llvm_optimize(
-                cgcx,
-                prof,
-                dcx,
-                module_refs,
-                None,
-                None,
-                config,
-                opt_level,
-                opt_stage,
-                stage,
-            )
-        });
-    };
-
-    llvm_optimize(opt_stage, stage);
+    unsafe {
+        write::llvm_optimize(
+            cgcx, prof, dcx, module, None, None, config, opt_level, opt_stage, stage,
+        );
+    }
 
     if enable_ad && !thin {
         let opt_stage = llvm::OptStage::FatLTO;
@@ -650,15 +629,17 @@ pub(crate) fn run_pass_manager(
         if !config.autodiff.contains(&config::AutoDiff::NoPostopt)
             && config.autodiff_post_passes.as_deref() != Some("")
         {
-            llvm_optimize(opt_stage, stage);
+            unsafe {
+                write::llvm_optimize(
+                    cgcx, prof, dcx, module, None, None, config, opt_level, opt_stage, stage,
+                );
+            }
         }
 
         // This is the final IR, so people should be able to inspect the optimized autodiff output,
         // for manual inspection.
         if config.autodiff.contains(&config::AutoDiff::PrintModFinal) {
-            module.module_llvm.with_module_refs(|ModuleRefs { llmod, .. }| unsafe {
-                llvm::LLVMDumpModule(llmod)
-            });
+            unsafe { llvm::LLVMDumpModule(module.module_llvm.llmod()) };
         }
     }
 
@@ -707,7 +688,7 @@ pub struct ModuleBuffer {
 }
 
 impl ModuleBuffer {
-    pub(crate) fn new<'ll>(m: llvm::Module<'ll>, is_thin: bool) -> ModuleBuffer {
+    pub(crate) fn new(m: &llvm::Module, is_thin: bool) -> ModuleBuffer {
         unsafe {
             let buffer = llvm::LLVMRustModuleSerialize(m, is_thin);
             ModuleBuffer { data: Buffer(buffer) }
@@ -739,16 +720,14 @@ pub(crate) fn optimize_and_codegen_thin_module(
     // crates but for locally codegened modules we may be able to reuse
     // that LLVM Context and Module.
     let module_llvm = ModuleLlvm::parse(cgcx, tm_factory, module_name, thin_module.data(), dcx);
-    let module = ModuleCodegen::new_regular(thin_module.name(), module_llvm);
+    let mut module = ModuleCodegen::new_regular(thin_module.name(), module_llvm);
     // Given that the newly created module lacks a thinlto buffer for embedding, we need to re-add it here.
     if cgcx.module_config.embed_bitcode() {
-        module
-            .module_llvm
-            .thin_lto_buffer
-            .set(thin_module.data().to_vec())
-            .expect("thin_lto_buffer should be unset");
+        module.thin_lto_buffer = Some(thin_module.data().to_vec());
     }
-    module.module_llvm.with_module_refs(|ModuleRefs { llmod, tm, .. }| {
+    {
+        let target = &*module.module_llvm.tm;
+        let llmod = module.module_llvm.llmod();
         save_temp_bitcode(cgcx, &module, "thin-lto-input");
 
         // Up next comes the per-module local analyses that we do for Thin LTO.
@@ -761,7 +740,9 @@ pub(crate) fn optimize_and_codegen_thin_module(
         // bindings we've got (currently `PassWrapper.cpp`)
         {
             let _timer = prof.generic_activity_with_arg("LLVM_thin_lto_rename", thin_module.name());
-            unsafe { llvm::LLVMRustPrepareThinLTORename(thin_module.shared.data.0, llmod, tm) };
+            unsafe {
+                llvm::LLVMRustPrepareThinLTORename(thin_module.shared.data.0, llmod, target.raw())
+            };
             save_temp_bitcode(cgcx, &module, "thin-lto-after-rename");
         }
 
@@ -787,8 +768,9 @@ pub(crate) fn optimize_and_codegen_thin_module(
 
         {
             let _timer = prof.generic_activity_with_arg("LLVM_thin_lto_import", thin_module.name());
-            if unsafe { !llvm::LLVMRustPrepareThinLTOImport(thin_module.shared.data.0, llmod, tm) }
-            {
+            if unsafe {
+                !llvm::LLVMRustPrepareThinLTOImport(thin_module.shared.data.0, llmod, target.raw())
+            } {
                 write::llvm_err(dcx, LlvmError::PrepareThinLtoModule);
             }
             save_temp_bitcode(cgcx, &module, "thin-lto-after-import");
@@ -801,10 +783,10 @@ pub(crate) fn optimize_and_codegen_thin_module(
         // little differently.
         {
             info!("running thin lto passes over {}", module.name);
-            run_pass_manager(cgcx, prof, dcx, &module, true);
+            run_pass_manager(cgcx, prof, dcx, &mut module, true);
             save_temp_bitcode(cgcx, &module, "thin-lto-after-pm");
         }
-    });
+    }
     codegen(cgcx, prof, shared_emitter, module, &cgcx.module_config)
 }
 
@@ -866,14 +848,14 @@ fn module_name_to_str(c_str: &CStr) -> &str {
     })
 }
 
-pub(crate) fn parse_module<'ll>(
-    llcx: llvm::Context<'ll>,
+pub(crate) fn parse_module<'a>(
+    cx: &'a llvm::Context,
     name: &CStr,
     data: &[u8],
     dcx: DiagCtxtHandle<'_>,
-) -> llvm::Module<'ll> {
+) -> &'a llvm::Module {
     unsafe {
-        llvm::LLVMRustParseBitcodeForLTO(llcx, data.as_ptr(), data.len(), name.as_ptr())
+        llvm::LLVMRustParseBitcodeForLTO(cx, data.as_ptr(), data.len(), name.as_ptr())
             .unwrap_or_else(|| write::llvm_err(dcx, LlvmError::ParseBitcode))
     }
 }

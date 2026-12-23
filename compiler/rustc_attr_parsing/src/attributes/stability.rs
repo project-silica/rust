@@ -2,9 +2,10 @@ use std::num::NonZero;
 
 use rustc_attr_ir::target::{AssocCtxt, MethodKind, Target};
 use rustc_attr_ir::{
-    AttrErrorGuaranteed, DefaultBodyStability, PartialConstStability, Stability, StabilityLevel,
-    StableSince, UnstableReason, UnstableRemovedFeature, VERSION_PLACEHOLDER,
+    DefaultBodyStability, PartialConstStability, Stability, StabilityLevel, StableSince,
+    UnstableReason, UnstableRemovedFeature, VERSION_PLACEHOLDER,
 };
+use rustc_errors::ErrorGuaranteed;
 use rustc_feature::{ACCEPTED_LANG_FEATURES, AttributeStability};
 
 use super::prelude::*;
@@ -207,6 +208,7 @@ impl AttributeParser for BodyStabilityParser {
 pub(crate) struct RustcConstStableIndirectParser;
 impl NoArgsAttributeParser for RustcConstStableIndirectParser {
     const PATH: &[Symbol] = &[sym::rustc_const_stable_indirect];
+    const ON_DUPLICATE: OnDuplicate = OnDuplicate::Ignore;
     const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
         Allow(Target::Fn),
         Allow(Target::Method(MethodKind::Inherent)),
@@ -382,7 +384,7 @@ pub(crate) fn parse_stability(
             let level = StabilityLevel::Stable { since, allowed_through_unstable_modules: None };
             Some((feature, level))
         }
-        Err(AttrErrorGuaranteed { .. }) => None,
+        Err(ErrorGuaranteed { .. }) => None,
     }
 }
 
@@ -481,7 +483,7 @@ pub(crate) fn parse_unstability(
             };
             Some((feature, level))
         }
-        (Err(AttrErrorGuaranteed { .. }), _) | (_, Err(AttrErrorGuaranteed { .. })) => None,
+        (Err(ErrorGuaranteed { .. }), _) | (_, Err(ErrorGuaranteed { .. })) => None,
     }
 }
 

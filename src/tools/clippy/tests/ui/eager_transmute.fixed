@@ -1,4 +1,4 @@
-#![feature(rustc_attrs, pattern_types)]
+#![feature(rustc_attrs, pattern_types, pattern_type_macro)]
 #![warn(clippy::eager_transmute)]
 #![expect(clippy::missing_transmute_annotations, clippy::transmute_int_to_non_zero)]
 

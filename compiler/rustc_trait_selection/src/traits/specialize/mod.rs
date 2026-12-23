@@ -14,15 +14,16 @@ pub mod specialization_graph;
 use rustc_data_structures::fx::FxIndexSet;
 use rustc_errors::Diag;
 use rustc_errors::codes::*;
-use rustc_hir::def_id::{DefId, DefIdMap, LocalDefId};
+use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_infer::traits::Obligation;
 use rustc_lint_defs::builtin::COHERENCE_LEAK_CHECK;
 use rustc_middle::query::LocalCrate;
 use rustc_middle::traits::query::NoSolution;
 use rustc_middle::ty::fast_reject::{self, TreatParams};
 use rustc_middle::ty::print::PrintTraitRefExt as _;
-use rustc_middle::ty::trait_def::TRIVIALLY_GROUND_THRESHOLD;
-use rustc_middle::ty::{self, GenericArgs, Ty, TyCtxt, TypeVisitableExt, TypingMode, Unnormalized};
+use rustc_middle::ty::{
+    self, GenericArgsRef, Ty, TyCtxt, TypeVisitableExt, TypingMode, Unnormalized,
+};
 use rustc_span::{DUMMY_SP, ErrorGuaranteed, Span, bug, sym};
 use specialization_graph::GraphExt;
 use tracing::{debug, instrument};
@@ -86,9 +87,9 @@ pub fn translate_args<'tcx>(
     infcx: &InferCtxt<'tcx>,
     param_env: ty::ParamEnv<'tcx>,
     source_impl: DefId,
-    source_args: GenericArgs<'tcx>,
+    source_args: GenericArgsRef<'tcx>,
     target_node: specialization_graph::Node,
-) -> GenericArgs<'tcx> {
+) -> GenericArgsRef<'tcx> {
     translate_args_with_cause(
         infcx,
         param_env,
@@ -109,10 +110,10 @@ pub fn translate_args_with_cause<'tcx>(
     infcx: &InferCtxt<'tcx>,
     param_env: ty::ParamEnv<'tcx>,
     source_impl: DefId,
-    source_args: GenericArgs<'tcx>,
+    source_args: GenericArgsRef<'tcx>,
     target_node: specialization_graph::Node,
     cause: &ObligationCause<'tcx>,
-) -> GenericArgs<'tcx> {
+) -> GenericArgsRef<'tcx> {
     debug!(
         "translate_args({:?}, {:?}, {:?}, {:?})",
         param_env, source_impl, source_args, target_node
@@ -156,7 +157,7 @@ fn fulfill_implication<'tcx>(
     source_impl: DefId,
     target_impl: DefId,
     cause: &ObligationCause<'tcx>,
-) -> Result<GenericArgs<'tcx>, NoSolution> {
+) -> Result<GenericArgsRef<'tcx>, NoSolution> {
     debug!(
         "fulfill_implication({:?}, trait_ref={:?} |- {:?} applies)",
         param_env, source_trait_ref, target_impl
@@ -400,25 +401,9 @@ pub(super) fn specialization_graph_provider(
     let mut trait_impls: Vec<DefId> = all_impls.blanket_impls().to_vec();
     let has_local_blanket_impl =
         all_impls.blanket_impls().iter().any(|impl_def_id| impl_def_id.is_local());
-
-    // Record any trivially ground self tys from large buckets in advance. This is an optimization
-    // for ADTs like `Foo<N>` instantiated with many values of `N`.
-    let mut trivially_ground_self_tys_map = DefIdMap::default();
-
     for (&simplified_self, bucket) in all_impls.non_blanket_impls() {
         if has_local_blanket_impl || bucket.iter().any(|impl_def_id| impl_def_id.is_local()) {
             trait_impls.extend(bucket.iter().copied());
-
-            if bucket.len() >= TRIVIALLY_GROUND_THRESHOLD {
-                let trivially_ground_self_tys =
-                    tcx.trait_impl_trivially_ground_self_tys((trait_id, simplified_self));
-                assert_eq!(bucket.len(), trivially_ground_self_tys.len());
-                for &(impl_def_id, trivially_ground_self_ty) in trivially_ground_self_tys {
-                    if let Some(trivially_ground_self_ty) = trivially_ground_self_ty {
-                        trivially_ground_self_tys_map.insert(impl_def_id, trivially_ground_self_ty);
-                    }
-                }
-            }
         } else if cfg!(debug_assertions) {
             // Assert metadata-derived key matches what the overlap checker recomputes.
             for &impl_def_id in bucket {
@@ -445,12 +430,7 @@ pub(super) fn specialization_graph_provider(
     for impl_def_id in trait_impls {
         if let Some(impl_def_id) = impl_def_id.as_local() {
             // This is where impl overlap checking happens:
-            let insert_result = sg.insert(
-                tcx,
-                impl_def_id.to_def_id(),
-                overlap_mode,
-                &trivially_ground_self_tys_map,
-            );
+            let insert_result = sg.insert(tcx, impl_def_id.to_def_id(), overlap_mode);
             // Report error if there was one.
             let (overlap, used_to_be_allowed) = match insert_result {
                 Err(overlap) => (Some(overlap), None),

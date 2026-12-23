@@ -1,6 +1,8 @@
 //@ compile-flags: --crate-type=lib
 //@ revisions: current next
 //@ ignore-compare-mode-next-solver (explicit revisions)
+//@[current] check-fail
+//@[next] check-pass
 //@[next] compile-flags: -Znext-solver
 
 use std::marker::PhantomData;
@@ -13,9 +15,8 @@ impl<T: ParseTokens + ?Sized> ParseTokens for Box<T> {
 }
 
 struct Element(<Box<Box<Element>> as ParseTokens>::Output);
-//~^ ERROR: overflow
-//[next]~| ERROR: overflow
+//[current]~^ ERROR: overflow
 impl ParseTokens for Element {
-//~^ ERROR: overflow
+//[current]~^ ERROR: overflow
     type Output = ();
 }

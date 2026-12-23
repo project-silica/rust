@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use rustc_abi::{FieldIdx, Integer, Size, VariantIdx};
 use rustc_ast::{AsmMacro, InlineAsmOptions, InlineAsmTemplatePiece, Mutability};
-use rustc_attr_ir::UnrollAttr;
+use rustc_attr_ir::AttributeKind;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_data_structures::thin_vec::ThinVec;
 use rustc_hir as hir;
@@ -35,8 +35,8 @@ use crate::thir::visit::for_each_immediate_subpat;
 use crate::ty::adjustment::PointerCoercion;
 use crate::ty::layout::IntegerExt;
 use crate::ty::{
-    self, AdtDef, CanonicalUserType, CanonicalUserTypeAnnotation, FnSig, GenericArgs, Ty, TyCtxt,
-    UpvarArgs,
+    self, AdtDef, CanonicalUserType, CanonicalUserTypeAnnotation, FnSig, GenericArgsRef, Ty,
+    TyCtxt, UpvarArgs,
 };
 
 pub mod visit;
@@ -62,7 +62,7 @@ macro_rules! thir_with_elements {
         #[derive(Debug, StableHash, Clone)]
         pub struct Thir<'tcx> {
             pub body_type: BodyTy<'tcx>,
-            pub loop_hint_attrs: FxIndexMap<ExprId, ThinVec<UnrollAttr>>,
+            pub attributes: FxIndexMap<ExprId, ThinVec<AttributeKind>>,
             $(
                 pub $name: IndexVec<$id, $value>,
             )*
@@ -72,7 +72,7 @@ macro_rules! thir_with_elements {
             pub fn new(body_type: BodyTy<'tcx>) -> Thir<'tcx> {
                 Thir {
                     body_type,
-                    loop_hint_attrs: FxIndexMap::default(),
+                    attributes: FxIndexMap::default(),
                     $(
                         $name: IndexVec::new(),
                     )*
@@ -147,7 +147,7 @@ pub struct AdtExpr<'tcx> {
     pub adt_def: AdtDef<'tcx>,
     /// The variant of the ADT.
     pub variant_index: VariantIdx,
-    pub args: GenericArgs<'tcx>,
+    pub args: GenericArgsRef<'tcx>,
 
     /// Optional user-given args: for something like `let x =
     /// Bar::<T> { ... }`.
@@ -466,7 +466,7 @@ pub enum ExprKind<'tcx> {
     /// An inline `const` block, e.g. `const {}`.
     ConstBlock {
         did: DefId,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
     },
     /// An array literal constructed from one repeated element, e.g. `[1; 5]`.
     Repeat {
@@ -529,7 +529,7 @@ pub enum ExprKind<'tcx> {
     /// Associated constants and named constants
     NamedConst {
         def_id: DefId,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
         user_ty: UserTy<'tcx>,
     },
     ConstParam {
@@ -663,13 +663,6 @@ pub struct PatExtra<'tcx> {
     /// the pattern node back to the `DefId` of its original constant.
     pub expanded_const: Option<ty::AliasConstKind<'tcx>>,
 
-    /// If present, the original constant value that this array or slice
-    /// pattern node was expanded from by `const_to_pat`.
-    ///
-    /// Match lowering uses this to compare the scrutinee against the original
-    /// constant as a whole, rather than element by element.
-    pub expanded_const_value: Option<ty::Value<'tcx>>,
-
     /// User-written types that must be preserved into MIR so that they can be
     /// checked.
     pub ascriptions: Vec<Ascription<'tcx>>,
@@ -802,7 +795,7 @@ pub enum PatKind<'tcx> {
     /// multiple variants.
     Variant {
         adt_def: AdtDef<'tcx>,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
         variant_index: VariantIdx,
         subpatterns: Vec<FieldPat<'tcx>>,
     },
@@ -912,7 +905,7 @@ impl<'tcx> PatRange<'tcx> {
     /// Whether this range covers the full extent of possible values (best-effort, we ignore floats).
     #[inline]
     pub fn is_full_range(&self, tcx: TyCtxt<'tcx>) -> Option<bool> {
-        let (min, max, size, bias) = match self.ty.kind() {
+        let (min, max, size, bias) = match *self.ty.kind() {
             ty::Char => (0, std::char::MAX as u128, Size::from_bits(32), 0),
             ty::Int(ity) => {
                 let size = Integer::from_int_ty(&tcx, ity).size();
@@ -1109,7 +1102,7 @@ impl<'tcx> PatRangeBoundary<'tcx> {
                 a.partial_cmp(&b)
             }
             ty::Int(ity) => {
-                let size = rustc_abi::Integer::from_int_ty(&tcx, ity).size();
+                let size = rustc_abi::Integer::from_int_ty(&tcx, *ity).size();
                 let a = size.sign_extend(a) as i128;
                 let b = size.sign_extend(b) as i128;
                 Some(a.cmp(&b))

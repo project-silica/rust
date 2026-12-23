@@ -140,6 +140,7 @@
 //! }
 //! ```
 
+#![allow(missing_docs)]
 #![stable(feature = "rust1", since = "1.0.0")]
 
 use core::alloc::Allocator;
@@ -978,8 +979,6 @@ impl<T: Ord, A: Allocator> BinaryHeap<T, A> {
 
     /// Moves all the elements of `other` into `self`, leaving `other` empty.
     ///
-    /// For performance, `self` and `other` may be swapped before appending.
-    ///
     /// # Examples
     ///
     /// Basic usage:
@@ -1440,8 +1439,7 @@ impl<T, A: Allocator> BinaryHeap<T, A> {
     #[must_use]
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_confusables("length", "size")]
-    #[rustc_const_stable(feature = "const_binary_heap_len", since = "1.101.0")]
-    pub const fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.data.len()
     }
 
@@ -1465,8 +1463,7 @@ impl<T, A: Allocator> BinaryHeap<T, A> {
     /// ```
     #[must_use]
     #[stable(feature = "rust1", since = "1.0.0")]
-    #[rustc_const_stable(feature = "const_binary_heap_len", since = "1.101.0")]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -1796,7 +1793,6 @@ unsafe impl<I> AsVecIntoIter for IntoIter<I> {
     }
 }
 
-/// Iterator which retrieves elements in heap order.
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 #[unstable(feature = "binary_heap_into_iter_sorted", issue = "59278")]
 #[derive(Clone, Debug)]

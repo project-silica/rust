@@ -1,13 +1,11 @@
 use hir::HirId;
 use rustc_abi::Primitive::Pointer;
 use rustc_abi::VariantIdx;
-use rustc_data_structures::fx::FxHashSet;
 use rustc_errors::codes::*;
 use rustc_errors::struct_span_code_err;
 use rustc_hir as hir;
 use rustc_index::Idx;
 use rustc_middle::ty::layout::{LayoutError, SizeSkeleton};
-use rustc_middle::ty::offload_meta::is_region_ty;
 use rustc_middle::ty::{self, Ty, TyCtxt, Unnormalized};
 use rustc_span::def_id::LocalDefId;
 use rustc_span::{ErrorGuaranteed, bug};
@@ -16,7 +14,7 @@ use tracing::trace;
 /// If the type is `Option<T>`, it will return `T`, otherwise
 /// the type itself. Works on most `Option`-like types.
 fn unpack_option_like<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
-    let ty::Adt(def, args) = ty.kind() else { return ty };
+    let ty::Adt(def, args) = *ty.kind() else { return ty };
 
     if def.variants().len() == 2 && !def.repr().c() && def.repr().int.is_none() {
         let data_idx;
@@ -56,13 +54,6 @@ fn skeleton_string<'tcx>(
                 // otherwise we have a bug somewhere
                 bug!("{:?} overflow for u128", size)
             }
-        }
-        Ok(SizeSkeleton::Array { base, const_lens, .. }) => {
-            let base_bits = u128::from(base.bytes())
-                .checked_mul(8)
-                .unwrap_or_else(|| bug!("{:?} overflow for u128", base));
-            let lens = const_lens.iter().map(|l| format!("({l})")).collect::<Vec<_>>().join(" * ");
-            format!("{base_bits} * {lens} bits")
         }
         Err(LayoutError::TooGeneric(bad)) => {
             if *bad == ty {
@@ -104,10 +95,10 @@ fn check_transmute<'tcx>(
     trace!(?sk_from, ?sk_to);
 
     // Check for same size using the skeletons.
-    if let Ok(sk_from) = &sk_from
-        && let Ok(sk_to) = &sk_to
+    if let Ok(sk_from) = sk_from
+        && let Ok(sk_to) = sk_to
     {
-        if sk_from.same_size(&sk_to) {
+        if sk_from.same_size(sk_to) {
             return Ok(());
         }
 
@@ -116,7 +107,7 @@ fn check_transmute<'tcx>(
         let from = unpack_option_like(tcx, from);
         if let ty::FnDef(..) = from.kind()
             && let SizeSkeleton::Known(size_to, _) = sk_to
-            && *size_to == Pointer(tcx.data_layout.instruction_address_space).size(&tcx)
+            && size_to == Pointer(tcx.data_layout.instruction_address_space).size(&tcx)
         {
             struct_span_code_err!(tcx.sess.dcx(), span, E0591, "can't transmute zero-sized type")
                 .with_note(format!("source type: {from}"))
@@ -143,28 +134,6 @@ fn check_transmute<'tcx>(
     }
 }
 
-fn contains_nested_offload_region<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    let mut visited = FxHashSet::default();
-    let mut stack = vec![ty];
-    let mut is_root = true;
-
-    while let Some(ty) = stack.pop() {
-        if !is_root && is_region_ty(tcx, ty) {
-            return true;
-        }
-        is_root = false;
-
-        if let ty::Adt(def, args) = ty.kind()
-            && visited.insert(def.did())
-        {
-            stack.extend(def.all_fields().map(|field| field.ty(tcx, args).skip_norm_wip()));
-        }
-        stack.extend(ty.walk().skip(1).filter_map(|arg| arg.as_type()));
-    }
-
-    false
-}
-
 fn check_offload<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: ty::TypingEnv<'tcx>,
@@ -174,7 +143,7 @@ fn check_offload<'tcx>(
     hir_id: HirId,
 ) -> Result<(), ErrorGuaranteed> {
     let span = tcx.hir_span(hir_id);
-    let ty::FnDef(kernel_def_id, kernel_args) = kernel_ty.kind() else {
+    let ty::FnDef(kernel_def_id, kernel_args) = *kernel_ty.kind() else {
         let guar = tcx
             .sess
             .dcx()
@@ -190,7 +159,7 @@ fn check_offload<'tcx>(
         tcx.fn_sig(kernel_def_id).instantiate(tcx, kernel_args.skip_binder()).skip_norm_wip();
     let kernel_sig = tcx.instantiate_bound_regions_with_erased(kernel_sig);
 
-    let ty::Tuple(tuple_fields) = args_ty.kind() else {
+    let ty::Tuple(tuple_fields) = *args_ty.kind() else {
         let guar = tcx
             .sess
             .dcx()
@@ -236,23 +205,7 @@ fn check_offload<'tcx>(
     {
         let norm_input_ty = normalize(input_ty);
         let norm_arg_ty = normalize(arg_ty);
-
-        if contains_nested_offload_region(tcx, norm_input_ty)
-            || contains_nested_offload_region(tcx, norm_arg_ty)
-        {
-            let guar = tcx
-                .sess
-                .dcx()
-                .struct_span_err(
-                    span,
-                    format!(
-                        "offload kernel argument {i} contains a `Region` nested inside another \
-                        type. Pass the `Region` by value so it can be mapped like a slice"
-                    ),
-                )
-                .emit_err();
-            result = Err(guar);
-        } else if norm_input_ty != norm_arg_ty {
+        if norm_input_ty != norm_arg_ty {
             let guar = tcx
                 .sess
                 .dcx()

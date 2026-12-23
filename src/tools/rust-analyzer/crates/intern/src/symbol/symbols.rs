@@ -475,7 +475,6 @@ define_symbols! {
     panic,
     Param,
     parse,
-    partial_eq,
     partial_ord,
     PartialEq,
     PartialOrd,
@@ -687,7 +686,4 @@ define_symbols! {
     RangeMin,
     RangeMax,
     RangeSub,
-    AsyncGenReady,
-    gca_const_items,
-    gca_min_const_items,
 }

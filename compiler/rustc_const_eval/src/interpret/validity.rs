@@ -16,7 +16,6 @@ use rustc_abi::{
     WrappingRange,
 };
 use rustc_ast::Mutability;
-use rustc_attr_ir::LangItem;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_hir as hir;
 use rustc_middle::mir::interpret::{
@@ -596,7 +595,7 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValidityVisitor<'rt, 'tcx, M> {
             // for the purpose of validity, consider foreign types to have
             // alignment and size determined by the layout (size will be 0,
             // alignment should take attributes into account).
-            .unwrap_or_else(|| (place.layout.size, place.layout.align));
+            .unwrap_or_else(|| (place.layout.size, place.layout.align.abi));
 
         // If we're not allow to dangle, make sure this is dereferenceable and retag it for
         // the aliasing model.
@@ -656,10 +655,9 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValidityVisitor<'rt, 'tcx, M> {
                 // Try to compute the end address. Cannot use `Size` addition as that also applies
                 // the "max obj size" bound.
                 let addr = Size::from_bytes(addr.to_target_usize(*self.ecx.tcx)).bytes();
-                // addr + size must fit into usize, i.e., `sum <= usize::MAX`.
-                if !addr
+                if addr
                     .checked_add(size.bytes())
-                    .is_some_and(|result| result <= self.ecx.target_usize_max())
+                    .is_none_or(|result| result >= self.ecx.target_usize_max())
                 {
                     throw_validation_failure!(
                         self.path,
@@ -729,7 +727,9 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValidityVisitor<'rt, 'tcx, M> {
             if let Some(ctfe_mode) = self.ctfe_mode {
                 let mut skip_recursive_check = false;
                 // CTFE imposes restrictions on what references can point to.
-                if let Ok((alloc_id, _offset, _prov)) = self.ecx.ptr_try_get_alloc_id(place.ptr()) {
+                if let Ok((alloc_id, _offset, _prov)) =
+                    self.ecx.ptr_try_get_alloc_id(place.ptr(), 0)
+                {
                     // Everything should be already interned.
                     let Some(global_alloc) = self.ecx.tcx.try_get_global_alloc(alloc_id) else {
                         if self.ecx.memory.alloc_map.contains_key(&alloc_id) {
@@ -901,17 +901,6 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValidityVisitor<'rt, 'tcx, M> {
                 }
                 interp_ok(true)
             }
-            ty::Adt(adt_def, _)
-                if self.ecx.tcx.is_lang_item(adt_def.did(), LangItem::X87F80Raw) =>
-            {
-                // The x87_f80_raw lang item is effectively a primitive.
-                self.read_scalar(value, ExpectedKind::Float)?;
-                if self.reset_provenance_and_padding {
-                    self.ecx.clear_provenance(value)?;
-                    self.add_data_range_place(value);
-                }
-                interp_ok(true)
-            }
             ty::RawPtr(pointee, ..) => {
                 let ptr = self.read_immediate(value, ExpectedKind::RawPtr)?;
                 if self.reset_provenance_and_padding {
@@ -931,7 +920,7 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValidityVisitor<'rt, 'tcx, M> {
                 interp_ok(true)
             }
             ty::Ref(_, _ty, mutbl) => {
-                self.check_safe_pointer(value, ty, PtrKind::Ref(mutbl))?;
+                self.check_safe_pointer(value, ty, PtrKind::Ref(*mutbl))?;
                 interp_ok(true)
             }
             ty::FnPtr(..) => {
@@ -1004,9 +993,6 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValidityVisitor<'rt, 'tcx, M> {
             | ty::Param(..)
             | ty::Alias(..)
             | ty::CoroutineWitness(..) => bug!("Encountered invalid type {:?}", ty),
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1133,7 +1119,7 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValidityVisitor<'rt, 'tcx, M> {
         let (size, _align) = self
             .ecx
             .size_and_align_of_val(&mplace)?
-            .unwrap_or((mplace.layout.size, mplace.layout.align));
+            .unwrap_or((mplace.layout.size, mplace.layout.align.abi));
         // If there is no padding at all, we can skip the rest: check for
         // a single data range covering the entire value.
         if data_bytes.0 == &[(start_offset, size)] {
@@ -1417,7 +1403,7 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValueVisitor<'tcx, M> for ValidityVisitor<'rt,
                 // This is the length of the array/slice.
                 let len = val.len(self.ecx)?;
                 // This is the element type size.
-                let layout = self.ecx.layout_of(tys)?;
+                let layout = self.ecx.layout_of(*tys)?;
                 // This is the size in bytes of the whole array. (This checks for overflow.)
                 let size = layout.size * len;
                 // If the size is 0, there is nothing to check.
@@ -1486,7 +1472,7 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValueVisitor<'tcx, M> for ValidityVisitor<'rt,
             // Fast path for arrays and slices of ZSTs. We only need to check a single ZST element
             // of an array and not all of them, because there's only a single value of a specific
             // ZST type, so either validation fails for all elements or none.
-            ty::Array(tys, ..) | ty::Slice(tys) if self.ecx.layout_of(tys)?.is_zst() => {
+            ty::Array(tys, ..) | ty::Slice(tys) if self.ecx.layout_of(*tys)?.is_zst() => {
                 // Validate just the first element (if any).
                 if val.len(self.ecx)? > 0 {
                     self.visit_field(val, 0, &self.ecx.project_index(val, 0)?)?;
@@ -1494,10 +1480,10 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValueVisitor<'tcx, M> for ValidityVisitor<'rt,
             }
             ty::Pat(base, pat) => {
                 // First check that the base type is valid
-                self.visit_value(&val.transmute(self.ecx.layout_of(base)?, self.ecx)?)?;
+                self.visit_value(&val.transmute(self.ecx.layout_of(*base)?, self.ecx)?)?;
                 // When you extend this match, make sure to also add tests to
                 // tests/ui/type/pattern_types/validity.rs
-                match *pat {
+                match **pat {
                     // Range and non-null patterns are precisely reflected into `valid_range` and thus
                     // handled fully by `visit_scalar` (called below).
                     ty::PatternKind::Range { .. } => {},

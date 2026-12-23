@@ -1,7 +1,8 @@
 //! Regression test for <https://github.com/rust-lang/rust/issues/150354>
 //@ edition: 2024
 
-#![feature(gca_adts, gca_min_const_items, gca_macroless_args, adt_const_params)]
+#![allow(incomplete_features)]
+#![feature(gca_min_const_items, gca_macroless_args, adt_const_params)]
 
 #[derive(Eq, PartialEq, core::marker::ConstParamTy)]
 struct Foo;

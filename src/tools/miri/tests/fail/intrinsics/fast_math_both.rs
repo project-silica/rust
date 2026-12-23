@@ -1,5 +1,4 @@
 #![feature(core_intrinsics)]
-#![expect(deprecated)]
 
 fn main() {
     unsafe {

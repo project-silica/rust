@@ -1,3 +1,5 @@
+// cSpell:ignoreRegExp [afkspqvwy]reg
+
 use std::borrow::Cow;
 use std::fmt::Write;
 
@@ -10,7 +12,6 @@ use rustc_codegen_ssa::traits::{
     AsmBuilderMethods, AsmCodegenMethods, BaseTypeCodegenMethods, BuilderMethods,
     GlobalAsmOperandRef, InlineAsmOperandRef,
 };
-use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::mir::interpret::{GlobalAlloc, PointerArithmetic, Scalar};
 use rustc_middle::ty::Instance;
 use rustc_middle::ty::layout::LayoutOf;
@@ -145,8 +146,8 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
         // Clobbers collected from `out("explicit register") _` and `inout("explicit_reg") var => _`
         let mut clobbers = vec![];
 
-        // Symbol names to insert in the template for the const ptr operands, by operand index.
-        let mut const_syms = FxHashMap::default();
+        // Symbols name that needs to be inserted to asm const ptr template string.
+        let mut const_syms = vec![];
 
         // We're trying to preallocate space for the template
         let mut constants_len = 0;
@@ -318,7 +319,8 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                 InlineAsmOperandRef::SymThreadLocalStatic { def_id } => {
                     // FIXME(@Amanieu): Additional mangling is needed on
                     // some targets to add a leading underscore (Mach-O).
-                    constants_len += self.symbol_name(Instance::mono(self.tcx, def_id)).len();
+                    constants_len +=
+                        self.tcx.symbol_name(Instance::mono(self.tcx, def_id)).name.len();
                 }
 
                 InlineAsmOperandRef::Label { label } => {
@@ -416,7 +418,7 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                         let (prov, _) = ptr.prov_and_relative_offset();
                         let global_alloc = self.tcx.global_alloc(prov.alloc_id());
                         let (val, sym) = self.cx.alloc_to_backend(global_alloc, true).unwrap();
-                        const_syms.insert(rust_idx, sym.unwrap());
+                        const_syms.push(sym.unwrap());
                         inputs.push(AsmInOperand { constraint: "X".into(), rust_idx, val });
                     }
                 },
@@ -424,7 +426,8 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                 InlineAsmOperandRef::SymThreadLocalStatic { def_id } => {
                     // FIXME(@Amanieu): Additional mangling is needed on
                     // some targets to add a leading underscore (MachO).
-                    constants_len += self.symbol_name(Instance::mono(self.tcx, def_id)).len();
+                    constants_len +=
+                        self.tcx.symbol_name(Instance::mono(self.tcx, def_id)).name.len();
                 }
 
                 InlineAsmOperandRef::Label { .. } => {
@@ -505,6 +508,7 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                                 Scalar::Int(int) => {
                                     // Const operands get injected directly into the template
                                     let string = rustc_codegen_ssa::common::asm_const_to_str(
+                                        self.tcx,
                                         span,
                                         int,
                                         self.layout_of(ty),
@@ -514,11 +518,11 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
 
                                 Scalar::Ptr(ptr, _) => {
                                     let (_, offset) = ptr.prov_and_relative_offset();
-                                    let sym = const_syms[&operand_idx];
+                                    let sym = const_syms.remove(0);
                                     // FIXME(@Amanieu): Additional mangling is needed on
                                     // some targets to add a leading underscore (Mach-O)
                                     // or byte count suffixes (x86 Windows).
-                                    template_str.push_str(sym);
+                                    template_str.push_str(sym.name);
 
                                     if offset != Size::ZERO {
                                         let offset =
@@ -533,7 +537,7 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                             // FIXME(@Amanieu): Additional mangling is needed on
                             // some targets to add a leading underscore (Mach-O).
                             let instance = Instance::mono(self.tcx, def_id);
-                            let name = self.symbol_name(instance);
+                            let name = self.tcx.symbol_name(instance).name;
                             template_str.push_str(name);
                         }
 
@@ -693,7 +697,6 @@ fn explicit_reg_to_gcc(reg: InlineAsmReg) -> &'static str {
         InlineAsmReg::Arm(reg) => reg.name(),
         InlineAsmReg::AArch64(reg) => reg.name(),
         InlineAsmReg::M68k(reg) => reg.name(),
-        InlineAsmReg::Mips(reg) => reg.name(),
         _ => unimplemented!(),
     }
 }
@@ -984,6 +987,7 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
                                     // template. Note that we don't need to escape %
                                     // here unlike normal inline assembly.
                                     let string = rustc_codegen_ssa::common::asm_const_to_str(
+                                        self.tcx,
                                         span,
                                         int,
                                         self.layout_of(ty),
@@ -1001,7 +1005,7 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
                                             // FIXME(@Amanieu): Additional mangling is needed on
                                             // some targets to add a leading underscore (Mach-O)
                                             // or byte count suffixes (x86 Windows).
-                                            self.symbol_name(instance)
+                                            self.tcx.symbol_name(instance)
                                         }
                                         _ => {
                                             let (_, syms) =
@@ -1012,7 +1016,7 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
                                             syms.unwrap()
                                         }
                                     };
-                                    template_str.push_str(symbol_name);
+                                    template_str.push_str(symbol_name.name);
 
                                     if offset != Size::ZERO {
                                         let offset =
@@ -1027,7 +1031,7 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
                             // FIXME(@Amanieu): Additional mangling is needed on
                             // some targets to add a leading underscore (Mach-O).
                             let instance = Instance::mono(self.tcx, def_id);
-                            let name = self.symbol_name(instance);
+                            let name = self.tcx.symbol_name(instance).name;
                             template_str.push_str(name);
                         }
                     }
@@ -1054,7 +1058,7 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
         // FIXME(@Amanieu): Additional mangling is needed on
         // some targets to add a leading underscore (Mach-O)
         // or byte count suffixes (x86 Windows).
-        self.symbol_name(instance).to_string()
+        self.tcx.symbol_name(instance).name.to_string()
     }
 }
 

@@ -208,8 +208,6 @@ mod int_to_float {
 
 // Conversions from unsigned integers to floats.
 intrinsics! {
-    /* u32 -> fN */
-
     #[arm_aeabi_alias = __aeabi_ui2f]
     pub extern "C" fn __floatunsisf(i: u32) -> f32 {
         f32::from_bits(int_to_float::u32_to_f32_bits(i))
@@ -220,14 +218,6 @@ intrinsics! {
         f64::from_bits(int_to_float::u32_to_f64_bits(i))
     }
 
-    #[ppc_name = __floatunsikf]
-    #[cfg(f128_enabled)]
-    pub extern "C" fn __floatunsitf(i: u32) -> f128 {
-        f128::from_bits(int_to_float::u32_to_f128_bits(i))
-    }
-
-    /* u64 -> fN */
-
     #[arm_aeabi_alias = __aeabi_ul2f]
     pub extern "C" fn __floatundisf(i: u64) -> f32 {
         f32::from_bits(int_to_float::u64_to_f32_bits(i))
@@ -237,14 +227,6 @@ intrinsics! {
     pub extern "C" fn __floatundidf(i: u64) -> f64 {
         f64::from_bits(int_to_float::u64_to_f64_bits(i))
     }
-
-    #[ppc_name = __floatundikf]
-    #[cfg(f128_enabled)]
-    pub extern "C" fn __floatunditf(i: u64) -> f128 {
-        f128::from_bits(int_to_float::u64_to_f128_bits(i))
-    }
-
-    /* u128 -> fN */
 
     #[cfg(not(all(target_os = "uefi", target_arch = "x86_64")))]
     pub extern "C" fn __floatuntisf(i: u128) -> f32 {
@@ -266,6 +248,18 @@ intrinsics! {
         f64::from_bits(int_to_float::u128_to_f64_bits((u128::from(hi) << 64) | u128::from(lo)))
     }
 
+    #[ppc_name = __floatunsikf]
+    #[cfg(f128_enabled)]
+    pub extern "C" fn __floatunsitf(i: u32) -> f128 {
+        f128::from_bits(int_to_float::u32_to_f128_bits(i))
+    }
+
+    #[ppc_name = __floatundikf]
+    #[cfg(f128_enabled)]
+    pub extern "C" fn __floatunditf(i: u64) -> f128 {
+        f128::from_bits(int_to_float::u64_to_f128_bits(i))
+    }
+
     #[ppc_name = __floatuntikf]
     #[cfg(f128_enabled)]
     pub extern "C" fn __floatuntitf(i: u128) -> f128 {
@@ -275,8 +269,6 @@ intrinsics! {
 
 // Conversions from signed integers to floats.
 intrinsics! {
-    /* i32 -> fN */
-
     #[arm_aeabi_alias = __aeabi_i2f]
     pub extern "C" fn __floatsisf(i: i32) -> f32 {
         int_to_float::signed(i, int_to_float::u32_to_f32_bits)
@@ -287,14 +279,6 @@ intrinsics! {
         int_to_float::signed(i, int_to_float::u32_to_f64_bits)
     }
 
-    #[ppc_name = __floatsikf]
-    #[cfg(f128_enabled)]
-    pub extern "C" fn __floatsitf(i: i32) -> f128 {
-        int_to_float::signed(i, int_to_float::u32_to_f128_bits)
-    }
-
-    /* i64 -> fN */
-
     #[arm_aeabi_alias = __aeabi_l2f]
     pub extern "C" fn __floatdisf(i: i64) -> f32 {
         int_to_float::signed(i, int_to_float::u64_to_f32_bits)
@@ -304,14 +288,6 @@ intrinsics! {
     pub extern "C" fn __floatdidf(i: i64) -> f64 {
         int_to_float::signed(i, int_to_float::u64_to_f64_bits)
     }
-
-    #[ppc_name = __floatdikf]
-    #[cfg(f128_enabled)]
-    pub extern "C" fn __floatditf(i: i64) -> f128 {
-        int_to_float::signed(i, int_to_float::u64_to_f128_bits)
-    }
-
-    /* i128 -> fN */
 
     #[cfg(not(all(target_os = "uefi", target_arch = "x86_64")))]
     pub extern "C" fn __floattisf(i: i128) -> f32 {
@@ -331,6 +307,18 @@ intrinsics! {
     #[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
     pub extern "C" fn __floattidf(lo: u64, hi: u64) -> f64 {
         int_to_float::signed((i128::from(hi) << 64) | i128::from(lo), int_to_float::u128_to_f64_bits)
+    }
+
+    #[ppc_name = __floatsikf]
+    #[cfg(f128_enabled)]
+    pub extern "C" fn __floatsitf(i: i32) -> f128 {
+        int_to_float::signed(i, int_to_float::u32_to_f128_bits)
+    }
+
+    #[ppc_name = __floatdikf]
+    #[cfg(f128_enabled)]
+    pub extern "C" fn __floatditf(i: i64) -> f128 {
+        int_to_float::signed(i, int_to_float::u64_to_f128_bits)
     }
 
     #[ppc_name = __floattikf]
@@ -423,8 +411,6 @@ where
 
 // Conversions from floats to unsigned integers.
 intrinsics! {
-    /* f32 -> uN */
-
     #[arm_aeabi_alias = __aeabi_f2uiz]
     pub extern "C" fn __fixunssfsi(f: f32) -> u32 {
         float_to_unsigned_int(f)
@@ -439,8 +425,6 @@ intrinsics! {
         float_to_unsigned_int(f)
     }
 
-    /* f64 -> uN */
-
     #[arm_aeabi_alias = __aeabi_d2uiz]
     pub extern "C" fn __fixunsdfsi(f: f64) -> u32 {
         float_to_unsigned_int(f)
@@ -454,8 +438,6 @@ intrinsics! {
     pub extern "C" fn __fixunsdfti(f: f64) -> u128 {
         float_to_unsigned_int(f)
     }
-
-    /* f128 -> uN */
 
     #[ppc_name = __fixunskfsi]
     #[cfg(f128_enabled)]
@@ -478,8 +460,6 @@ intrinsics! {
 
 // Conversions from floats to signed integers.
 intrinsics! {
-    /* f32 -> iN */
-
     #[arm_aeabi_alias = __aeabi_f2iz]
     pub extern "C" fn __fixsfsi(f: f32) -> i32 {
         float_to_signed_int(f)
@@ -494,8 +474,6 @@ intrinsics! {
         float_to_signed_int(f)
     }
 
-    /* f64 -> iN */
-
     #[arm_aeabi_alias = __aeabi_d2iz]
     pub extern "C" fn __fixdfsi(f: f64) -> i32 {
         float_to_signed_int(f)
@@ -509,8 +487,6 @@ intrinsics! {
     pub extern "C" fn __fixdfti(f: f64) -> i128 {
         float_to_signed_int(f)
     }
-
-    /* f128 -> iN */
 
     #[ppc_name = __fixkfsi]
     #[cfg(f128_enabled)]

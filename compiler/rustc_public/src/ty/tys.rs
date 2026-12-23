@@ -1374,15 +1374,9 @@ pub enum AssocTypeData {
     Rpitit(ImplTraitInTraitData),
 }
 
-#[derive(Clone, PartialEq, Debug, Eq, Serialize)]
-pub enum AssocConstData {
-    Named(Symbol),
-    Anonymous,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum AssocKind {
-    Const { data: AssocConstData },
+    Const { name: Symbol },
     Fn { name: Symbol, has_self: bool },
     Type { data: AssocTypeData },
 }

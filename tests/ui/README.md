@@ -141,6 +141,14 @@ Tests for automatic referencing and dereferencing behavior, such as automaticall
 
 Runtime panics and error handling generate backtraces to assist in debugging and diagnostics.
 
+## `tests/ui/bench/`: Benchmarks and performance
+
+This directory was originally meant to contain tests related to time complexity and benchmarking.
+
+However, only a single test was ever added to this category: <https://github.com/rust-lang/rust/pull/32062>
+
+**FIXME**: It is also unclear what would happen were this test to "fail" - would it cause the test suite to remain stuck on this test for a much greater duration than normal?
+
 ## `tests/ui/binding/`: Pattern Binding
 
 Tests for pattern binding in match expressions, let statements, and other binding contexts. E.g. binding modes and refutability. See [Patterns | Reference](https://doc.rust-lang.org/reference/patterns.html).
@@ -207,7 +215,7 @@ Tests for the `--check-cfg` compiler mechanism  for checking cfg configurations,
 
 See [Checking conditional configurations | The rustc book](https://doc.rust-lang.org/rustc/check-cfg.html).
 
-## `tests/ui/checked-type-aliases/`
+## `tests/ui/checked-type-alias/`
 
 Tests for `#![feature(checked_type_aliases)]`. See [Tracking issue for checked type aliases](https://github.com/rust-lang/rust/issues/112792).
 
@@ -274,6 +282,8 @@ See [`std::collections`](https://doc.rust-lang.org/std/collections/index.html)
 ## `tests/ui/command/`: `std::process::Command`
 
 This directory is actually for the standard library [`std::process::Command`](https://doc.rust-lang.org/std/process/struct.Command.html) type, where some tests are too difficult or inconvenient to write as unit tests or integration tests within the standard library itself.
+
+**FIXME**: the test `command-line-diagnostics` seems to have been misplaced in this category.
 
 ## `tests/ui/compare-method/`: Trait implementation and definition comparisons
 
@@ -412,6 +422,10 @@ Tests for quality of diagnostics involving suppression of cascading errors in so
 ## `tests/ui/derives/`: Derive Macro
 
 Tests for built-in derive macros (`Debug`, `Clone`, etc.) when used in conjunction with built-in `#[derive(..)]` attributes.
+
+## `tests/ui/dest-prop/` Destination Propagation
+
+**FIXME**: Contains a single test for the `DestProp` mir-opt, should probably be rehomed.
 
 ## `tests/ui/destructuring-assignment/`
 
@@ -833,10 +847,6 @@ See:
 
 - [Lints | The rustc book](https://doc.rust-lang.org/rustc/lints/index.html)
 - [Lint reasons | Reference](https://doc.rust-lang.org/reference/attributes/diagnostics.html#lint-reasons)
-
-## `tests/ui/lint_helper_namespace/`
-
-Tests for lint helper attributes such as `#[lint::as_ptr]`.
 
 ## `tests/ui/liveness/`
 
@@ -1378,10 +1388,6 @@ Tests for [RFC 3716: Target Modifiers](https://github.com/rust-lang/rfcs/pull/37
 
 See [Tracking Issue for target modifiers #136966](https://github.com/rust-lang/rust/issues/136966).
 
-## `tests/ui/temporary_rescoping/`
-
-`#![feature(temporary_rescoping)]`. See [Tracking issue for `temporary_rescoping` operators](https://github.com/rust-lang/rust/issues/167166).
-
 ## `tests/ui/test-attrs/`
 
 Exercises the [`#[test]` attribute](https://doc.rust-lang.org/reference/attributes/testing.html#testing-attributes).
@@ -1403,10 +1409,6 @@ Broad category for parallelism and multi-threaded tests, including attempting to
 ## `tests/ui/tool-attributes/`: External tool attributes
 
 Exercises [tool attributes](https://doc.rust-lang.org/reference/attributes.html#tool-attributes).
-
-## `tests/ui/tpde`
-
-Exercises the experimental TPDE-LLVM codegen backend.
 
 ## `tests/ui/track-diagnostics/`
 

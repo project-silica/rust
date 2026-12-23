@@ -4,13 +4,14 @@ use rustc_hashes::Hash64;
 use rustc_index::{Idx, IndexVec};
 
 use crate::{
-    Align, BackendRepr, FieldsShape, HasDataLayout, LayoutData, Niche, Primitive, Scalar, Size,
+    AbiAlign, BackendRepr, FieldsShape, HasDataLayout, LayoutData, Niche, Primitive, Scalar, Size,
     Variants,
 };
 
 /// "Simple" layout constructors that cannot fail.
 impl<FieldIdx: Idx, VariantIdx: Idx> LayoutData<FieldIdx, VariantIdx> {
-    pub fn unit(sized: bool) -> Self {
+    pub fn unit<C: HasDataLayout>(cx: &C, sized: bool) -> Self {
+        let dl = cx.data_layout();
         LayoutData {
             variants: Variants::Single { index: VariantIdx::new(0) },
             fields: FieldsShape::Arbitrary {
@@ -20,16 +21,16 @@ impl<FieldIdx: Idx, VariantIdx: Idx> LayoutData<FieldIdx, VariantIdx> {
             backend_repr: BackendRepr::Memory { sized },
             largest_niche: None,
             uninhabited: false,
-            align: Align::ONE,
+            align: AbiAlign::new(dl.i8_align),
             size: Size::ZERO,
             max_repr_align: None,
-            unadjusted_abi_align: Align::ONE,
-            trivial_abi: sized,
+            unadjusted_abi_align: dl.i8_align,
             randomization_seed: Hash64::new(0),
         }
     }
 
-    pub fn never_type() -> Self {
+    pub fn never_type<C: HasDataLayout>(cx: &C) -> Self {
+        let dl = cx.data_layout();
         // This is also used for uninhabited enums, so we use `Variants::Empty`.
         LayoutData {
             variants: Variants::Empty,
@@ -37,11 +38,10 @@ impl<FieldIdx: Idx, VariantIdx: Idx> LayoutData<FieldIdx, VariantIdx> {
             backend_repr: BackendRepr::Memory { sized: true },
             largest_niche: None,
             uninhabited: true,
-            align: Align::ONE,
+            align: AbiAlign::new(dl.i8_align),
             size: Size::ZERO,
             max_repr_align: None,
-            unadjusted_abi_align: Align::ONE,
-            trivial_abi: true,
+            unadjusted_abi_align: dl.i8_align,
             randomization_seed: Hash64::ZERO,
         }
     }
@@ -67,12 +67,11 @@ impl<FieldIdx: Idx, VariantIdx: Idx> LayoutData<FieldIdx, VariantIdx> {
                     Primitive::Int(_, false) => 2,
                     Primitive::Float(_) => 3,
                     Primitive::Pointer(_) => 4,
-                    Primitive::Bool => 5,
                 } << 32,
             )
             // distinguishes references from pointers
             .wrapping_add((range.start as u64).rotate_right(16))
-            // distinguishes char from u32 (and mixes bool up a bit too, even though it shouldn't be needed)
+            // distinguishes char from u32 and bool from u8
             .wrapping_add((range.end as u64).rotate_right(16));
 
         LayoutData {
@@ -84,16 +83,15 @@ impl<FieldIdx: Idx, VariantIdx: Idx> LayoutData<FieldIdx, VariantIdx> {
             size,
             align,
             max_repr_align: None,
-            unadjusted_abi_align: align,
-            trivial_abi: false,
+            unadjusted_abi_align: align.abi,
             randomization_seed: Hash64::new(randomization_seed),
         }
     }
 
     pub fn scalar_pair<C: HasDataLayout>(cx: &C, a: Scalar, b: Scalar) -> Self {
         let dl = cx.data_layout();
-        let b_align = b.default_align(dl);
-        let align = a.default_align(dl).max(b_align);
+        let b_align = b.default_align(dl).abi;
+        let align = a.default_align(dl).abi.max(b_align).max(dl.aggregate_align);
         let b_offset = a.size(dl).align_to(b_align);
         let size = (b_offset + b.size(dl)).align_to(align);
 
@@ -115,11 +113,10 @@ impl<FieldIdx: Idx, VariantIdx: Idx> LayoutData<FieldIdx, VariantIdx> {
             backend_repr: BackendRepr::ScalarPair { a, b, b_offset },
             largest_niche,
             uninhabited: false,
-            align,
+            align: AbiAlign::new(align),
             size,
             max_repr_align: None,
             unadjusted_abi_align: align,
-            trivial_abi: false,
             randomization_seed: Hash64::new(combined_seed),
         }
     }
@@ -128,7 +125,8 @@ impl<FieldIdx: Idx, VariantIdx: Idx> LayoutData<FieldIdx, VariantIdx> {
     ///
     /// Uninhabited variants get pruned as part of the layout calculation,
     /// so this can be used after the fact to reconstitute a layout.
-    pub fn uninhabited_variant(index: VariantIdx, fields: usize) -> Self {
+    pub fn uninhabited_variant<C: HasDataLayout>(cx: &C, index: VariantIdx, fields: usize) -> Self {
+        let dl = cx.data_layout();
         LayoutData {
             variants: Variants::Single { index },
             fields: match NonZero::new(fields) {
@@ -141,11 +139,10 @@ impl<FieldIdx: Idx, VariantIdx: Idx> LayoutData<FieldIdx, VariantIdx> {
             backend_repr: BackendRepr::Memory { sized: true },
             largest_niche: None,
             uninhabited: true,
-            align: Align::ONE,
+            align: AbiAlign::new(dl.i8_align),
             size: Size::ZERO,
             max_repr_align: None,
-            unadjusted_abi_align: Align::ONE,
-            trivial_abi: true,
+            unadjusted_abi_align: dl.i8_align,
             // Variant layouts never flow back into actual layout computations,
             // so dummy values are fine here.
             randomization_seed: Hash64::ZERO,
@@ -172,7 +169,6 @@ impl<FieldIdx: Idx, VariantIdx: Idx> LayoutData<FieldIdx, VariantIdx> {
             align: parent.align,
             max_repr_align: parent.max_repr_align,
             unadjusted_abi_align: parent.unadjusted_abi_align,
-            trivial_abi: parent.trivial_abi,
             // Variant layouts never flow back into actual layout computations,
             // so dummy values are fine here.
             randomization_seed: Hash64::ZERO,

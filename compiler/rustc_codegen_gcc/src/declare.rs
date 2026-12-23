@@ -2,63 +2,54 @@
 use gccjit::{FnAttribute, ToRValue, VarAttribute};
 use gccjit::{Function, FunctionType, GlobalKind, LValue, RValue, Type};
 use rustc_codegen_ssa::traits::BaseTypeCodegenMethods;
-use rustc_middle::ty::{Instance, Ty};
-use rustc_span::{Symbol, bug};
+use rustc_middle::ty::Ty;
+use rustc_span::Symbol;
 use rustc_target::callconv::FnAbi;
-use rustc_target::spec::Arch;
 
 use crate::abi::FnAbiGccExt;
 use crate::context::CodegenCx;
 
-/// The global declared under a symbol name in this codegen unit.
-#[derive(Clone, Copy)]
-pub struct NamedGlobal<'gcc> {
-    pub global: LValue<'gcc>,
-    pub is_definition: bool,
-}
-
 impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
-    /// The symbol name of `instance`, as GCC must spell it.
-    #[expect(clippy::disallowed_methods)]
-    pub fn symbol_name(&self, instance: Instance<'tcx>) -> &'tcx str {
-        self.gcc_symbol_name(self.tcx.symbol_name(instance).name)
-    }
-
-    /// Removes the leading `\x01` with which rustc, like LLVM, marks a symbol name to emit
-    /// verbatim. Every name rustc hands over goes through here, so the backend never sees it.
-    pub fn gcc_symbol_name<'name>(&self, name: &'name str) -> &'name str {
-        let Some(verbatim_name) = name.strip_prefix('\x01') else {
-            return name;
-        };
-        // GCC adds a `_` to every symbol on these targets and libgccjit cannot opt out of it.
-        let target = &self.tcx.sess.target;
-        if target.is_like_darwin || (target.is_like_windows && target.arch == Arch::X86) {
-            self.tcx.dcx().fatal(format!(
-                "the GCC backend cannot emit the symbol `{verbatim_name}` verbatim on this target"
-            ));
+    pub fn get_or_insert_global(
+        &self,
+        name: &str,
+        ty: Type<'gcc>,
+        global_kind: GlobalKind,
+        is_tls: bool,
+        link_section: Option<Symbol>,
+    ) -> LValue<'gcc> {
+        if self.globals.borrow().contains_key(name) {
+            let typ = self.globals.borrow()[name].get_type();
+            let global = self.context.new_global(None, GlobalKind::Imported, typ, name);
+            if is_tls {
+                global.set_tls_model(self.tls_model);
+            }
+            if let Some(link_section) = link_section {
+                #[cfg(feature = "master")]
+                global.add_attribute(VarAttribute::Section(link_section.as_str()));
+                #[cfg(not(feature = "master"))]
+                global.set_link_section(link_section.as_str());
+            }
+            global
+        } else {
+            self.declare_global(name, ty, global_kind, is_tls, link_section)
         }
-        verbatim_name
     }
 
-    #[expect(clippy::disallowed_methods)]
     pub fn declare_unnamed_global(&self, ty: Type<'gcc>) -> LValue<'gcc> {
         let name = self.generate_local_symbol_name("global");
         self.context.new_global(None, GlobalKind::Internal, ty, name)
     }
 
-    #[expect(clippy::disallowed_methods)]
     pub fn declare_global_with_linkage(
         &self,
         name: &str,
         ty: Type<'gcc>,
         linkage: GlobalKind,
     ) -> LValue<'gcc> {
-        if let Some(named) = self.globals.borrow().get(name) {
-            return named.global;
-        }
         let global = self.context.new_global(None, linkage, ty, name);
-        let is_definition = !matches!(linkage, GlobalKind::Imported);
-        self.globals.borrow_mut().insert(name.to_string(), NamedGlobal { global, is_definition });
+        let global_address = global.get_address(None);
+        self.globals.borrow_mut().insert(name.to_string(), global_address);
         global
     }
 
@@ -73,9 +64,6 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         declare_raw_fn(self, name, None, return_type, params, variadic)
     }
 
-    /// Returns the global already declared as `name`, if any: two GCC declarations of one symbol
-    /// would be two objects to the optimizer.
-    #[expect(clippy::disallowed_methods)]
     pub fn declare_global(
         &self,
         name: &str,
@@ -84,10 +72,6 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         is_tls: bool,
         link_section: Option<Symbol>,
     ) -> LValue<'gcc> {
-        if let Some(named) = self.globals.borrow().get(name) {
-            return named.global;
-        }
-        let is_definition = !matches!(global_kind, GlobalKind::Imported);
         let global = self.context.new_global(None, global_kind, ty, name);
         if is_tls {
             global.set_tls_model(self.tls_model);
@@ -98,15 +82,15 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
             #[cfg(not(feature = "master"))]
             global.set_link_section(link_section.as_str());
         }
-        self.globals.borrow_mut().insert(name.to_string(), NamedGlobal { global, is_definition });
+        let global_address = global.get_address(None);
+        self.globals.borrow_mut().insert(name.to_string(), global_address);
         global
     }
 
-    #[expect(clippy::disallowed_methods)]
     pub fn declare_private_global(&self, name: &str, ty: Type<'gcc>) -> LValue<'gcc> {
         let global = self.context.new_global(None, GlobalKind::Internal, ty, name);
-        let named = NamedGlobal { global, is_definition: true };
-        self.globals.borrow_mut().insert(name.to_string(), named);
+        let global_address = global.get_address(None);
+        self.globals.borrow_mut().insert(name.to_string(), global_address);
         global
     }
 
@@ -148,29 +132,12 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         );
         self.on_stack_function_params.borrow_mut().insert(func, fn_abi_gcc.on_stack_param_indices);
         #[cfg(feature = "master")]
-        if fn_abi_gcc.has_indirect_return {
-            // Return in memory even where the target ABI would use registers, as cg_llvm does for
-            // `PassMode::Indirect`.
-            func.set_indirect_return();
-            // `get_param(0)` hands out this local's address and `ret_void` returns it. As the named
-            // return value, it lives in the caller's return slot instead of being copied there.
-            if self.linkage.get() != FunctionType::Extern {
-                self.functions_with_indirect_return.borrow_mut().entry(func).or_insert_with(|| {
-                    let return_value =
-                        func.new_local(None, fn_abi_gcc.return_type, "indirectReturn");
-                    func.set_named_return_value(return_value);
-                    return_value
-                });
-            }
-        }
-        #[cfg(feature = "master")]
         for fn_attr in fn_abi_gcc.fn_attributes {
             func.add_attribute(fn_attr);
         }
         func
     }
 
-    /// Returns `None` if the symbol `name` is already defined in this codegen unit.
     pub fn define_global(
         &self,
         name: &str,
@@ -178,20 +145,13 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         global_kind: GlobalKind,
         is_tls: bool,
         link_section: Option<Symbol>,
-    ) -> Option<LValue<'gcc>> {
-        if let Some(named) = self.globals.borrow().get(name) {
-            if named.is_definition {
-                return None;
-            }
-            // libgccjit cannot turn an imported global into a definition.
-            bug!("the symbol `{name}` is defined after a declaration of it");
-        }
-        Some(self.declare_global(name, ty, global_kind, is_tls, link_section))
+    ) -> LValue<'gcc> {
+        self.get_or_insert_global(name, ty, global_kind, is_tls, link_section)
     }
 
     pub fn get_declared_value(&self, name: &str) -> Option<RValue<'gcc>> {
         // FIXME(antoyo): use a different field than globals, because this seems to return a function?
-        self.globals.borrow().get(name).map(|named| named.global.get_address(None))
+        self.globals.borrow().get(name).cloned()
     }
 }
 
@@ -227,7 +187,7 @@ fn declare_raw_fn<'gcc>(
         cx.functions.borrow_mut().insert(name.to_string(), func);
 
         #[cfg(feature = "master")]
-        if name.ends_with("rust_eh_personality") {
+        if name == "rust_eh_personality" {
             // NOTE: GCC will sometimes change the personality function set on a function from
             // rust_eh_personality to __gcc_personality_v0 as an optimization.
             // As such, we need to create a weak alias from __gcc_personality_v0 to

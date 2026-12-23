@@ -1,7 +1,7 @@
 #[deprecated = "AAA"]
 //~^ NOTE also specified here
 #[deprecated = "BBB"]
-//~^ ERROR duplicate `deprecated` attributes
+//~^ ERROR multiple `deprecated` attributes
 fn deprecated() { }
 
 fn main() {

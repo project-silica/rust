@@ -24,18 +24,6 @@
 //! waits until the process terminates, while [`spawn`] will return a [`Child`]
 //! that represents the spawned child process.
 //!
-//! Spawning a command may return an error if:
-//! - The command does not exist, or is not in the platform-specific PATH search list.
-//! - A platform-specific limit on memory, number of processes, or number of threads is reached.
-//! - The current process doesn't have enough permissions to spawn the command.
-//! - A dynamic library required by the command could not be found.
-//!
-//! This list is not exhaustive. Other errors may occur depending on the platform.
-//!
-//! Note that the function will error only while attempting to spawn the child. If the child is
-//! successfully spawned, any error that happens afterwards will be reported through
-//! its [`ExitStatus`].
-//!
 //! # Handling I/O
 //!
 //! The [`stdout`], [`stdin`], and [`stderr`] of a child process can be
@@ -173,8 +161,6 @@
     ))
 ))]
 mod tests;
-
-use core::intrinsics;
 
 use crate::ffi::OsStr;
 use crate::io::prelude::*;
@@ -550,7 +536,7 @@ impl fmt::Debug for ChildStderr {
 /// to be changed (for example, by adding arguments) prior to spawning:
 ///
 /// ```
-/// # if cfg!(all(not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
+/// # if cfg!(not(all(target_vendor = "apple", not(target_os = "macos")))) {
 /// use std::process::Command;
 ///
 /// let output = if cfg!(target_os = "windows") {
@@ -1188,7 +1174,10 @@ impl Command {
     /// ```
     #[stable(feature = "process", since = "1.0.0")]
     pub fn status(&mut self) -> io::Result<ExitStatus> {
-        imp::status(&mut self.inner).map(ExitStatus)
+        self.inner
+            .spawn(imp::Stdio::Inherit, true)
+            .map(Child::from_inner)
+            .and_then(|mut p| p.wait())
     }
 
     /// Returns the path to the program that was given to [`Command::new`].
@@ -1249,7 +1238,6 @@ impl Command {
     /// # Examples
     ///
     /// ```
-    /// # if cfg!(all(windows, skip_unsupported_miri_tests)) { return; }
     /// use std::ffi::OsStr;
     /// use std::process::Command;
     ///
@@ -1284,7 +1272,6 @@ impl Command {
     ///
     /// ```
     /// #![feature(command_resolved_envs)]
-    /// # if cfg!(all(windows, skip_unsupported_miri_tests)) { return; }
     /// use std::process::Command;
     /// use std::ffi::{OsString, OsStr};
     /// use std::env;
@@ -1352,8 +1339,8 @@ impl Command {
 #[stable(feature = "rust1", since = "1.0.0")]
 impl fmt::Debug for Command {
     /// Format the program and arguments of a Command for display. Any
-    /// non-utf8 data is either escaped or lossily converted using the
-    /// [utf8 replacement character].
+    /// non-utf8 data is lossily converted using the utf8 replacement
+    /// character.
     ///
     /// The default format approximates a shell invocation of the program along with its
     /// arguments. It does not include most of the other command properties. The output is not guaranteed to work
@@ -1363,7 +1350,6 @@ impl fmt::Debug for Command {
     /// Note that the debug implementation is platform-specific.
     ///
     /// [the alternate syntax]: fmt#sign0
-    /// [utf8 replacement character]: char::REPLACEMENT_CHARACTER
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.inner.fmt(f)
     }
@@ -1511,7 +1497,7 @@ impl Output {
     /// ```
     /// # #![allow(unused_features)]
     /// #![feature(exit_status_error)]
-    /// # #[cfg(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests)))] {
+    /// # #[cfg(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos")))))] {
     /// use std::process::Command;
     /// assert!(Command::new("false").output().unwrap().exit_ok().is_err());
     /// # }
@@ -1858,7 +1844,7 @@ impl From<io::Stdout> for Stdio {
     /// # Ok(())
     /// # }
     /// #
-    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
+    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))))) {
     /// #     test().unwrap();
     /// # }
     /// ```
@@ -1887,7 +1873,7 @@ impl From<io::Stderr> for Stdio {
     /// # Ok(())
     /// # }
     /// #
-    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
+    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))))) {
     /// #     test().unwrap();
     /// # }
     /// ```
@@ -1959,7 +1945,7 @@ impl ExitStatus {
     ///
     /// ```
     /// #![feature(exit_status_error)]
-    /// # if cfg!(all(unix, not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
+    /// # if cfg!(all(unix, not(all(target_vendor = "apple", not(target_os = "macos"))))) {
     /// use std::process::Command;
     ///
     /// let status = Command::new("ls")
@@ -2062,7 +2048,7 @@ impl fmt::Display for ExitStatus {
 ///
 /// ```
 /// #![feature(exit_status_error)]
-/// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
+/// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))))) {
 /// use std::process::{Command, ExitStatusError};
 ///
 /// fn run(cmd: &str) -> Result<(), ExitStatusError> {
@@ -2106,7 +2092,7 @@ impl ExitStatusError {
     ///
     /// ```
     /// #![feature(exit_status_error)]
-    /// # #[cfg(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests)))] {
+    /// # #[cfg(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos")))))] {
     /// use std::process::Command;
     ///
     /// let bad = Command::new("false").status().unwrap().exit_ok().unwrap_err();
@@ -2131,7 +2117,7 @@ impl ExitStatusError {
     /// ```
     /// #![feature(exit_status_error)]
     ///
-    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
+    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))))) {
     /// use std::num::NonZero;
     /// use std::process::Command;
     ///
@@ -2634,23 +2620,16 @@ pub fn exit(code: i32) -> ! {
 ///
 /// [panic hook]: crate::panic::set_hook
 #[stable(feature = "process_abort", since = "1.17.0")]
-#[rustc_const_unstable(feature = "const_abort", issue = "166193")]
 #[cold]
 #[cfg_attr(not(test), rustc_diagnostic_item = "process_abort")]
 #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
-pub const fn abort() -> ! {
-    // Some code uses `abort` as a non-unwinding alternative to `panic`. That
-    // should work in const, but `sys` code invokes native host functions. So we
-    // invoke `intrinsics::crash` instead to safely hard-abort execution.
-    intrinsics::const_eval_select((), crash, crate::sys::abort_internal)
+pub fn abort() -> ! {
+    crate::sys::abort_internal();
 }
 
 #[doc(inline)]
 #[unstable(feature = "abort_immediate", issue = "154601")]
-pub use core::process::crash;
-#[doc(inline)]
-#[unstable(feature = "breakpoint", issue = "133724")]
-pub use core::process::resumable_breakpoint;
+pub use core::process::abort_immediate;
 
 /// Returns the OS-assigned process identifier associated with this process.
 ///
@@ -2685,23 +2664,11 @@ pub fn id() -> u32 {
 #[rustc_on_unimplemented(on(
     cause = "MainFunctionType",
     message = "`main` has invalid return type `{Self}`",
-    label = "`main` can only return types that implement `{this}`"
+    label = "`main` can only return types that implement `{This}`"
 ))]
 pub trait Termination {
-    /// Converts `self` to an [`ExitCode`] which can be interpreted by the operating system. In the
-    /// case of `Result`, this includes "reporting" any errors to the user, ie. writing the
-    /// debug-formatted `Err` case to stderr.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::process::{ExitCode, Termination};
-    ///
-    /// let result: Result<(), &'static str> = Err("uh oh!");
-    ///
-    /// // Will also print 'Error: "uh oh!"' (including double quotes) to stderr
-    /// assert_eq!(ExitCode::FAILURE, result.report());
-    /// ```
+    /// Is called to get the representation of the value as status code.
+    /// This status code is returned to the operating system.
     #[stable(feature = "termination_trait_lib", since = "1.61.0")]
     fn report(self) -> ExitCode;
 }

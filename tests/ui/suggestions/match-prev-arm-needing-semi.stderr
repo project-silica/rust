@@ -52,10 +52,12 @@ help: consider `await`ing on the `Future`
    |
 LL |         false => async_dummy2().await,
    |                                ++++++
-help: consider removing this semicolon
+help: consider removing this semicolon and boxing the expressions
    |
-LL -             async_dummy();
-LL +             async_dummy()
+LL ~             Box::new(async_dummy())
+LL |
+LL |         }
+LL ~         false => Box::new(async_dummy2()),
    |
 
 error[E0308]: `match` arms have incompatible types

@@ -11,8 +11,8 @@ pub struct Foo {
 
 #[derive(Default)]
 pub enum Bar {
-    #[default] //~ ERROR the `#[default]` attribute may only be used on unit enum variants
-    Foo {
+    #[default]
+    Foo { //~ ERROR the `#[default]` attribute may only be used on unit enum variants
         bar: S = S, //~ ERROR default values on fields are experimental
         baz: i32 = 42 + 3, //~ ERROR default values on fields are experimental
     }
@@ -51,8 +51,8 @@ pub struct Opt {
 
 #[derive(Default)]
 pub enum OptEnum {
-    #[default] //~ ERROR the `#[default]` attribute may only be used on unit enum variants
-    Variant {
+    #[default]
+    Variant { //~ ERROR the `#[default]` attribute may only be used on unit enum variants
         mandatory: Option<()>,
         optional: () = (), //~ ERROR default values on fields are experimental
     }

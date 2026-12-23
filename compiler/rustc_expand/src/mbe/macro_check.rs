@@ -397,8 +397,7 @@ fn check_nested_occurrences(
             (
                 NestedMacroState::Empty,
                 &TokenTree::Token(Token {
-                    kind: TokenKind::Ident(name, IdentKind::Normal | IdentKind::ForcedKeyword),
-                    ..
+                    kind: TokenKind::Ident(name, IdentKind::Normal), ..
                 }),
             ) => {
                 if name == kw::MacroRules {

@@ -1,10 +1,8 @@
 error: the constant `N` is not of type `usize`
-  --> $DIR/bad-subst-const-kind.rs:8:31
+  --> $DIR/bad-subst-const-kind.rs:8:26
    |
 LL | impl<const N: u64> Q for [u8; N] {
-   |      ------------             ^ array length expected `usize`, found `u64`
-   |      |
-   |      `N` defined here
+   |                          ^^^^^^^ expected `usize`, found `u64`
    |
    = note: the length of array `[u8; N]` must be type `usize`
 

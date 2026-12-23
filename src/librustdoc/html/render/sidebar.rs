@@ -5,11 +5,12 @@ use std::fmt;
 use askama::Template;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def::CtorKind;
-use rustc_hir::def_id::{DefId, DefIdMap, DefIdSet};
+use rustc_hir::def_id::{DefIdMap, DefIdSet};
+use rustc_middle::ty::TyCtxt;
 use tracing::debug;
 
 use super::{Context, ItemSection, impl_trait_key, item_ty_to_section};
-use crate::clean::{self, ItemKind};
+use crate::clean;
 use crate::formats::Impl;
 use crate::formats::item_type::ItemType;
 use crate::html::format::{print_path, print_type};
@@ -147,16 +148,16 @@ pub(super) fn print_sidebar(
     let mut blocks: Vec<LinkBlock<'_>> = docblock_toc(cx, it, &mut ids).into_iter().collect();
     let deref_id_map = cx.deref_id_map.borrow();
     match it.kind {
-        ItemKind::Struct(ref s) => sidebar_struct(cx, it, s, &mut blocks, &deref_id_map),
-        ItemKind::Trait(ref t) => sidebar_trait(cx, it, t, &mut blocks, &deref_id_map),
-        ItemKind::PrimitiveType(_) => sidebar_primitive(cx, it, &mut blocks, &deref_id_map),
-        ItemKind::Union(ref u) => sidebar_union(cx, it, u, &mut blocks, &deref_id_map),
-        ItemKind::Enum(ref e) => sidebar_enum(cx, it, e, &mut blocks, &deref_id_map),
-        ItemKind::TypeAlias(ref t) => sidebar_type_alias(cx, it, t, &mut blocks, &deref_id_map),
-        ItemKind::Module(ref m) => {
+        clean::StructItem(ref s) => sidebar_struct(cx, it, s, &mut blocks, &deref_id_map),
+        clean::TraitItem(ref t) => sidebar_trait(cx, it, t, &mut blocks, &deref_id_map),
+        clean::PrimitiveItem(_) => sidebar_primitive(cx, it, &mut blocks, &deref_id_map),
+        clean::UnionItem(ref u) => sidebar_union(cx, it, u, &mut blocks, &deref_id_map),
+        clean::EnumItem(ref e) => sidebar_enum(cx, it, e, &mut blocks, &deref_id_map),
+        clean::TypeAliasItem(ref t) => sidebar_type_alias(cx, it, t, &mut blocks, &deref_id_map),
+        clean::ModuleItem(ref m) => {
             blocks.push(sidebar_module(&m.items, &mut ids, ModuleLike::from(it)))
         }
-        ItemKind::ForeignType => sidebar_foreign_type(cx, it, &mut blocks, &deref_id_map),
+        clean::ForeignTypeItem => sidebar_foreign_type(cx, it, &mut blocks, &deref_id_map),
         _ => {}
     }
     // The sidebar is designed to display sibling functions, modules and
@@ -171,7 +172,7 @@ pub(super) fn print_sidebar(
     let (title_prefix, title) = if !blocks.is_empty() && !it.is_crate() {
         (
             match it.kind {
-                ItemKind::Module(..) => "Module ",
+                clean::ModuleItem(..) => "Module ",
                 _ => "",
             },
             it.name.as_ref().unwrap().as_str(),
@@ -209,7 +210,7 @@ pub(super) fn print_sidebar(
 fn get_struct_fields_name<'a>(fields: &'a [clean::Item]) -> Vec<Link<'a>> {
     let mut fields = fields
         .iter()
-        .filter(|f| matches!(f.kind, ItemKind::StructField(..)))
+        .filter(|f| matches!(f.kind, clean::StructFieldItem(..)))
         .filter_map(|f| {
             f.name.as_ref().map(|name| Link::new(format!("structfield.{name}"), name.as_str()))
         })
@@ -227,9 +228,9 @@ fn docblock_toc<'a>(
         content: &it.doc_value(),
         links: &it.links(cx),
         ids,
-        error_codes: cx.codes,
-        edition: cx.edition(),
-        playground: &cx.playground,
+        error_codes: cx.shared.codes,
+        edition: cx.shared.edition(),
+        playground: &cx.shared.playground,
     }
     .into_parts();
     let links: Vec<Link<'_>> = toc
@@ -284,7 +285,7 @@ fn sidebar_struct<'a>(
     if let Some(name) = field_name {
         items.push(LinkBlock::new(Link::new("fields", name), "structfield", fields));
     }
-    sidebar_assoc_items(cx, it.item_id.expect_def_id(), items, deref_id_map);
+    sidebar_assoc_items(cx, it, items, deref_id_map);
 }
 
 fn sidebar_trait<'a>(
@@ -310,17 +311,16 @@ fn sidebar_trait<'a>(
         res
     }
 
-    let req_assoc_tys = filter_items(&t.items, |m| m.is_assoc_ty_without_body(), "associatedtype");
-    let prov_assoc_tys = filter_items(&t.items, |m| m.is_assoc_ty_with_body(), "associatedtype");
-    let req_assoc_consts =
-        filter_items(&t.items, |m| m.is_assoc_const_without_body(), "associatedconstant");
-    let prov_assoc_consts =
-        filter_items(&t.items, |m| m.is_assoc_const_with_body(), "associatedconstant");
-    let req_assoc_fns = filter_items(&t.items, |m| m.is_assoc_fn_without_body(), "tymethod");
-    let prov_assoc_fns = filter_items(&t.items, |m| m.is_assoc_fn_with_body(), "method");
-
+    let req_assoc = filter_items(&t.items, |m| m.is_required_associated_type(), "associatedtype");
+    let prov_assoc = filter_items(&t.items, |m| m.is_associated_type(), "associatedtype");
+    let req_assoc_const =
+        filter_items(&t.items, |m| m.is_required_associated_const(), "associatedconstant");
+    let prov_assoc_const =
+        filter_items(&t.items, |m| m.is_associated_const(), "associatedconstant");
+    let req_method = filter_items(&t.items, |m| m.is_ty_method(), "tymethod");
+    let prov_method = filter_items(&t.items, |m| m.is_method(), "method");
     let mut foreign_impls = vec![];
-    if let Some(implementors) = cx.cache.implementors.get(&it.item_id.expect_def_id()) {
+    if let Some(implementors) = cx.cache().implementors.get(&it.item_id.expect_def_id()) {
         foreign_impls.extend(
             implementors
                 .iter()
@@ -333,45 +333,34 @@ fn sidebar_trait<'a>(
 
     blocks.extend(
         [
-            ("required-associated-consts", "Required Associated Constants", req_assoc_consts),
-            ("provided-associated-consts", "Provided Associated Constants", prov_assoc_consts),
-            ("required-associated-types", "Required Associated Types", req_assoc_tys),
-            ("provided-associated-types", "Provided Associated Types", prov_assoc_tys),
+            ("required-associated-consts", "Required Associated Constants", req_assoc_const),
+            ("provided-associated-consts", "Provided Associated Constants", prov_assoc_const),
+            ("required-associated-types", "Required Associated Types", req_assoc),
+            ("provided-associated-types", "Provided Associated Types", prov_assoc),
+            ("required-methods", "Required Methods", req_method),
+            ("provided-methods", "Provided Methods", prov_method),
+            ("foreign-impls", "Implementations on Foreign Types", foreign_impls),
         ]
         .into_iter()
         .map(|(id, title, items)| LinkBlock::new(Link::new(id, title), "", items)),
     );
+    sidebar_assoc_items(cx, it, blocks, deref_id_map);
 
-    let tcx = cx.tcx;
-    // Because of `rustc_must_implement_one_of`, we might have a trait with no "required" assoc fns
-    // but still want the link in the sidebar, so we handle it on its own.
-    let mut req_assoc_fns_link =
-        LinkBlock::new(Link::new("required-methods", "Required Methods"), "", req_assoc_fns);
-    let rustc_middle::ty::TraitDef { must_implement_one_of, .. } = tcx.trait_def(t.def_id);
-    req_assoc_fns_link.force_render = must_implement_one_of.is_some();
-    blocks.push(req_assoc_fns_link);
-
-    blocks.push(LinkBlock::new(
-        Link::new("provided-methods", "Provided Methods"),
-        "",
-        prov_assoc_fns,
-    ));
-
-    sidebar_assoc_items(cx, it.item_id.expect_def_id(), blocks, deref_id_map);
-
-    blocks.push(LinkBlock::forced(
-        Link::new("dyn-compatibility", "Dyn Compatibility"),
-        "dyn-compatibility-note",
-    ));
-
-    blocks.push(LinkBlock::new(
-        Link::new("foreign-impls", "Implementations on Foreign Types"),
-        "",
-        foreign_impls,
-    ));
+    // Move the foreign impls block after dyn compatibility note to match the order of the headings
+    // in the main content.
+    let foreign_impls_block = blocks.pop_if(|b| b.heading.href == "foreign-impls");
+    if !t.is_dyn_compatible(cx.tcx()) {
+        blocks.push(LinkBlock::forced(
+            Link::new("dyn-compatibility", "Dyn Compatibility"),
+            "dyn-compatibility-note",
+        ));
+    }
+    if let Some(foreign_impls_block) = foreign_impls_block {
+        blocks.push(foreign_impls_block);
+    }
 
     blocks.push(LinkBlock::forced(Link::new("implementors", "Implementors"), "impl"));
-    if t.is_auto(tcx) {
+    if t.is_auto(cx.tcx()) {
         blocks.push(LinkBlock::forced(
             Link::new("synthetic-implementors", "Auto Implementors"),
             "impl-auto",
@@ -386,9 +375,10 @@ fn sidebar_primitive<'a>(
     deref_id_map: &'a DefIdMap<String>,
 ) {
     if it.name.map(|n| n.as_str() != "reference").unwrap_or(false) {
-        sidebar_assoc_items(cx, it.item_id.expect_def_id(), items, deref_id_map);
+        sidebar_assoc_items(cx, it, items, deref_id_map);
     } else {
-        let (concrete, synthetic, blanket_impl) = super::get_filtered_impls_for_reference(cx, it);
+        let (concrete, synthetic, blanket_impl) =
+            super::get_filtered_impls_for_reference(&cx.shared, it);
 
         sidebar_render_assoc_items(cx, &mut IdMap::new(), concrete, synthetic, blanket_impl, items);
     }
@@ -422,17 +412,7 @@ fn sidebar_type_alias<'a>(
             }
         }
     }
-    let alias_def_id = it.item_id.expect_def_id();
-    let aliased_type = t.inner_type.as_ref().and_then(|_| {
-        cx.tcx.type_of(alias_def_id).instantiate_identity().skip_norm_wip().ty_adt_def()
-    });
-    sidebar_assoc_items_with_aliased_type(
-        cx,
-        alias_def_id,
-        items,
-        deref_id_map,
-        aliased_type.map(|adt| adt.did()),
-    );
+    sidebar_assoc_items(cx, it, items, deref_id_map);
 }
 
 fn sidebar_union<'a>(
@@ -444,123 +424,122 @@ fn sidebar_union<'a>(
 ) {
     let fields = get_struct_fields_name(&u.fields);
     items.push(LinkBlock::new(Link::new("fields", "Fields"), "structfield", fields));
-    sidebar_assoc_items(cx, it.item_id.expect_def_id(), items, deref_id_map);
+    sidebar_assoc_items(cx, it, items, deref_id_map);
 }
 
 /// Adds trait implementations into the blocks of links
 fn sidebar_assoc_items<'a>(
     cx: &'a Context<'_>,
-    item_def_id: DefId,
+    it: &'a clean::Item,
     links: &mut Vec<LinkBlock<'a>>,
     deref_id_map: &'a DefIdMap<String>,
 ) {
-    sidebar_assoc_items_with_aliased_type(cx, item_def_id, links, deref_id_map, None)
-}
+    let did = it.item_id.expect_def_id();
+    let cache = cx.cache();
 
-fn sidebar_assoc_items_with_aliased_type<'a>(
-    cx: &'a Context<'_>,
-    item_def_id: DefId,
-    links: &mut Vec<LinkBlock<'a>>,
-    deref_id_map: &'a DefIdMap<String>,
-    aliased_type: Option<DefId>,
-) {
-    let cache = &cx.cache;
-
-    let v = match cache.impls.get(&item_def_id) {
-        Some(impls) => impls.as_slice(),
-        None if aliased_type.is_some() => &[],
-        None => return,
-    };
     let mut assoc_consts = Vec::new();
     let mut assoc_types = Vec::new();
     let mut assoc_fns = Vec::new();
     let mut methods = Vec::new();
-    let mut used_links = UsedLinks::default();
-    let mut id_map = IdMap::new();
+    if let Some(v) = cache.impls.get(&did) {
+        let mut used_links = UsedLinks::default();
+        let mut id_map = IdMap::new();
 
-    {
-        let used_links_bor = &mut used_links;
-        for impl_ in v.iter().map(|i| i.inner_impl()).filter(|i| i.trait_.is_none()) {
-            assoc_consts.extend(get_associated_constants(impl_, used_links_bor));
-            assoc_types.extend(get_associated_types(impl_, used_links_bor));
-            methods.extend(get_methods(
-                impl_,
-                GetMethodsMode::AlsoCollectAssocFns { assoc_fns: &mut assoc_fns },
-                used_links_bor,
-                cx,
-            ));
+        {
+            let used_links_bor = &mut used_links;
+            for impl_ in v.iter().map(|i| i.inner_impl()).filter(|i| i.trait_.is_none()) {
+                assoc_consts.extend(get_associated_constants(impl_, used_links_bor));
+                assoc_types.extend(get_associated_types(impl_, used_links_bor));
+                methods.extend(get_methods(
+                    impl_,
+                    GetMethodsMode::AlsoCollectAssocFns { assoc_fns: &mut assoc_fns },
+                    used_links_bor,
+                    cx.tcx(),
+                ));
+            }
+            // We want links' order to be reproducible so we don't use unstable sort.
+            assoc_consts.sort();
+            assoc_types.sort();
+            methods.sort();
         }
-        // We want links' order to be reproducible so we don't use unstable sort.
-        assoc_consts.sort();
-        assoc_types.sort();
-        postprocess_method_list(&mut assoc_fns);
-        postprocess_method_list(&mut methods);
+
+        let mut blocks = vec![
+            LinkBlock::new(
+                Link::new("implementations", "Associated Constants"),
+                "associatedconstant",
+                assoc_consts,
+            ),
+            LinkBlock::new(
+                Link::new("implementations", "Associated Types"),
+                "associatedtype",
+                assoc_types,
+            ),
+            LinkBlock::new(
+                Link::new("implementations", "Associated Functions"),
+                "method",
+                assoc_fns,
+            ),
+            LinkBlock::new(Link::new("implementations", "Methods"), "method", methods),
+        ];
+
+        if v.iter().any(|i| i.inner_impl().trait_.is_some()) {
+            if let Some(impl_) = v.iter().find(|i| {
+                i.trait_did() == cx.tcx().lang_items().deref_trait() && !i.is_negative_trait_impl()
+            }) {
+                let mut derefs = DefIdSet::default();
+                derefs.insert(did);
+                sidebar_deref_methods(
+                    cx,
+                    &mut blocks,
+                    impl_,
+                    v,
+                    &mut derefs,
+                    &mut used_links,
+                    deref_id_map,
+                );
+            }
+
+            let (synthetic, concrete): (Vec<&Impl>, Vec<&Impl>) =
+                v.iter().partition::<Vec<_>, _>(|i| i.inner_impl().kind.is_auto());
+            let (blanket_impl, concrete): (Vec<&Impl>, Vec<&Impl>) =
+                concrete.into_iter().partition::<Vec<_>, _>(|i| i.inner_impl().kind.is_blanket());
+
+            sidebar_render_assoc_items(
+                cx,
+                &mut id_map,
+                concrete,
+                synthetic,
+                blanket_impl,
+                &mut blocks,
+            );
+        }
+
+        links.append(&mut blocks);
     }
-
-    let mut blocks = vec![
-        LinkBlock::new(
-            Link::new("implementations", "Associated Constants"),
-            "associatedconstant",
-            assoc_consts,
-        ),
-        LinkBlock::new(
-            Link::new("implementations", "Associated Types"),
-            "associatedtype",
-            assoc_types,
-        ),
-        LinkBlock::new(Link::new("implementations", "Associated Functions"), "method", assoc_fns),
-        LinkBlock::new(Link::new("implementations", "Methods"), "method", methods),
-    ];
-
-    if let Some((impl_, deref_mut)) = super::get_deref_impls(cx, v, item_def_id, aliased_type) {
-        let mut derefs = DefIdSet::default();
-        derefs.insert(item_def_id);
-        derefs.extend(aliased_type);
-        sidebar_deref_methods(
-            cx,
-            &mut blocks,
-            impl_,
-            deref_mut,
-            &mut derefs,
-            &mut used_links,
-            deref_id_map,
-        );
-    }
-
-    if v.iter().any(|i| i.inner_impl().trait_.is_some()) {
-        let (synthetic, concrete): (Vec<&Impl>, Vec<&Impl>) =
-            v.iter().partition::<Vec<_>, _>(|i| i.inner_impl().kind.is_auto());
-        let (blanket_impl, concrete): (Vec<&Impl>, Vec<&Impl>) =
-            concrete.into_iter().partition::<Vec<_>, _>(|i| i.inner_impl().kind.is_blanket());
-
-        sidebar_render_assoc_items(cx, &mut id_map, concrete, synthetic, blanket_impl, &mut blocks);
-    }
-
-    links.append(&mut blocks);
 }
 
 fn sidebar_deref_methods<'a>(
     cx: &'a Context<'_>,
     out: &mut Vec<LinkBlock<'a>>,
     impl_: &Impl,
-    deref_mut: bool,
+    v: &[Impl],
     derefs: &mut DefIdSet,
     used_links: &mut UsedLinks,
     deref_id_map: &'a DefIdMap<String>,
 ) {
-    let c = &cx.cache;
+    let c = cx.cache();
 
     debug!("found Deref: {impl_:?}");
     if let Some((target, real_target)) =
-        impl_.inner_impl().items.iter().find_map(|item| match &item.kind {
-            ItemKind::AssocType(clean::AssocType { type_: Some(type_), .. }) => {
-                Some((type_.middle_type.as_ref().unwrap_or(&type_.type_), &type_.type_))
-            }
+        impl_.inner_impl().items.iter().find_map(|item| match item.kind {
+            clean::AssocTypeItem(ref t, _) => Some(match *t {
+                clean::TypeAlias { item_type: Some(ref type_), .. } => (type_, &t.type_),
+                _ => (&t.type_, &t.type_),
+            }),
             _ => None,
         })
     {
         debug!("found target, real_target: {target:?} {real_target:?}");
-
         if let Some(did) = target.def_id(c) &&
             let Some(type_did) = impl_.inner_impl().for_.def_id(c) &&
             // `impl Deref<Target = S> for S`
@@ -569,7 +548,7 @@ fn sidebar_deref_methods<'a>(
             // Avoid infinite cycles
             return;
         }
-        let tcx = cx.tcx;
+        let deref_mut = v.iter().any(|i| i.trait_did() == cx.tcx().lang_items().deref_mut_trait());
         let inner_impl = target
             .def_id(c)
             .or_else(|| {
@@ -578,20 +557,18 @@ fn sidebar_deref_methods<'a>(
             .and_then(|did| c.impls.get(&did));
         if let Some(impls) = inner_impl {
             debug!("found inner_impl: {impls:?}");
-            let is_deref_target_copy =
-                super::compute_if_deref_target_implements_copy(tcx, impl_.def_id());
             let mut ret = impls
                 .iter()
                 .filter(|i| {
                     i.inner_impl().trait_.is_none()
-                        && target.is_doc_subtype_of(&i.inner_impl().for_, cx)
+                        && real_target.is_doc_subtype_of(&i.inner_impl().for_, c)
                 })
                 .flat_map(|i| {
                     get_methods(
                         i.inner_impl(),
-                        GetMethodsMode::Deref { deref_mut, is_deref_target_copy },
+                        GetMethodsMode::Deref { deref_mut },
                         used_links,
-                        cx,
+                        cx.tcx(),
                     )
                     .collect::<Vec<_>>()
                 })
@@ -612,8 +589,8 @@ fn sidebar_deref_methods<'a>(
                     print_path(impl_.inner_impl().trait_.as_ref().unwrap(), cx),
                     print_type(real_target, cx),
                 );
-
-                postprocess_method_list(&mut ret);
+                // We want links' order to be reproducible so we don't use unstable sort.
+                ret.sort();
                 out.push(LinkBlock::new(Link::new(id, title), "deref-methods", ret));
             }
         }
@@ -622,7 +599,11 @@ fn sidebar_deref_methods<'a>(
         if let Some(target_did) = target.def_id(c)
             && let Some(target_impls) = c.impls.get(&target_did)
             && let Some(target_deref_impl) = target_impls.iter().find(|i| {
-                i.inner_impl().trait_.as_ref().map(|t| t.is_deref_trait(tcx)).unwrap_or(false)
+                i.inner_impl()
+                    .trait_
+                    .as_ref()
+                    .map(|t| Some(t.def_id()) == cx.tcx().lang_items().deref_trait())
+                    .unwrap_or(false)
                     && !i.is_negative_trait_impl()
             })
         {
@@ -630,7 +611,7 @@ fn sidebar_deref_methods<'a>(
                 cx,
                 out,
                 target_deref_impl,
-                deref_mut,
+                target_impls,
                 derefs,
                 used_links,
                 deref_id_map,
@@ -654,7 +635,7 @@ fn sidebar_enum<'a>(
     variants.sort_unstable();
 
     items.push(LinkBlock::new(Link::new("variants", "Variants"), "variant", variants));
-    sidebar_assoc_items(cx, it.item_id.expect_def_id(), items, deref_id_map);
+    sidebar_assoc_items(cx, it, items, deref_id_map);
 }
 
 pub(crate) fn sidebar_module_like(
@@ -691,7 +672,7 @@ fn sidebar_module(
             && it
                 .name
                 .or_else(|| {
-                    if let ItemKind::Import(ref i) = it.kind
+                    if let clean::ImportItem(ref i) = it.kind
                         && let clean::ImportKind::Simple(s) = i.kind
                     {
                         Some(s)
@@ -715,7 +696,7 @@ fn sidebar_foreign_type<'a>(
     items: &mut Vec<LinkBlock<'a>>,
     deref_id_map: &'a DefIdMap<String>,
 ) {
-    sidebar_assoc_items(cx, it.item_id.expect_def_id(), items, deref_id_map);
+    sidebar_assoc_items(cx, it, items, deref_id_map);
 }
 
 /// Renders the trait implementations for this type
@@ -733,7 +714,7 @@ fn sidebar_render_assoc_items(
         let mut ret = impls
             .iter()
             .filter_map(|i| {
-                let encoded = id_map.derive(super::get_id_for_impl(cx.tcx, i.impl_item.item_id));
+                let encoded = id_map.derive(super::get_id_for_impl(cx.tcx(), i.impl_item.item_id));
                 let generated = Link::new(encoded, impl_trait_key(cx, i)?);
                 if links.insert(generated.clone()) { Some(generated) } else { None }
             })
@@ -775,7 +756,7 @@ fn get_next_url(used_links: &mut UsedLinks, url: String) -> String {
 }
 
 enum GetMethodsMode<'r, 'l> {
-    Deref { deref_mut: bool, is_deref_target_copy: bool },
+    Deref { deref_mut: bool },
     AlsoCollectAssocFns { assoc_fns: &'r mut Vec<Link<'l>> },
 }
 
@@ -783,29 +764,21 @@ fn get_methods<'a>(
     i: &'a clean::Impl,
     mut mode: GetMethodsMode<'_, 'a>,
     used_links: &mut UsedLinks,
-    cx: &Context<'_>,
+    tcx: TyCtxt<'_>,
 ) -> impl Iterator<Item = Link<'a>> {
     i.items.iter().filter_map(move |item| {
         if let Some(ref name) = item.name
-            && item.is_assoc_fn_with_body()
+            && item.is_method()
         {
             let mut build_link = || {
                 Link::new(
-                    get_next_url(
-                        used_links,
-                        format!("{typ}.{name}", typ = ItemType::AssocFnWithBody),
-                    ),
-                    format!("{} ({:#})", name.as_str(), print_type(&i.for_, cx)),
+                    get_next_url(used_links, format!("{typ}.{name}", typ = ItemType::Method)),
+                    name.as_str(),
                 )
             };
             match &mut mode {
-                &mut GetMethodsMode::Deref { deref_mut, is_deref_target_copy } => {
-                    if super::should_render_item_for_deref(
-                        item,
-                        deref_mut,
-                        cx.tcx,
-                        is_deref_target_copy,
-                    ) {
+                &mut GetMethodsMode::Deref { deref_mut } => {
+                    if super::should_render_item(item, deref_mut, tcx) {
                         Some(build_link())
                     } else {
                         None
@@ -826,34 +799,13 @@ fn get_methods<'a>(
     })
 }
 
-fn postprocess_method_list(methods: &mut [Link<'_>]) {
-    // We want links' order to be reproducible so we don't use unstable sort.
-    methods.sort();
-    let trunc_to = |dst: &mut Cow<'_, str>, len: usize| match dst {
-        Cow::Borrowed(s) => *s = &s[..len],
-        Cow::Owned(s) => s.truncate(len),
-    };
-    fn get_short_name<'a>(itm: Option<&'a Link<'a>>) -> Option<&'a str> {
-        Some(itm?.name.split_once(' ')?.0)
-    }
-    for i in 0..methods.len() {
-        let short_name = get_short_name(methods.get(i));
-        if get_short_name(methods.get(i.wrapping_sub(1))) != short_name
-            && short_name != get_short_name(methods.get(i + 1))
-        {
-            let shortened_len = short_name.unwrap().len();
-            trunc_to(&mut methods[i].name, shortened_len);
-        }
-    }
-}
-
 fn get_associated_constants<'a>(
     i: &'a clean::Impl,
     used_links: &mut UsedLinks,
 ) -> impl Iterator<Item = Link<'a>> {
     i.items.iter().filter_map(|item| {
         if let Some(ref name) = item.name
-            && item.is_assoc_const_with_body()
+            && item.is_associated_const()
         {
             Some(Link::new(
                 get_next_url(used_links, format!("{typ}.{name}", typ = ItemType::AssocConst)),
@@ -871,7 +823,7 @@ fn get_associated_types<'a>(
 ) -> impl Iterator<Item = Link<'a>> {
     i.items.iter().filter_map(|item| {
         if let Some(ref name) = item.name
-            && item.is_assoc_ty_with_body()
+            && item.is_associated_type()
         {
             Some(Link::new(
                 get_next_url(used_links, format!("{typ}.{name}", typ = ItemType::AssocType)),

@@ -1,4 +1,4 @@
-//@ only-wasm32
+//@ only-wasm32-wasip1
 //@ compile-flags: -Ctarget-feature=-simd128 --crate-type=lib
 //@ build-pass
 

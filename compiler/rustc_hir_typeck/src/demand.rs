@@ -1,8 +1,7 @@
-use rustc_attr_ir::find_attr;
 use rustc_errors::{Applicability, Diag, MultiSpan, listify, pluralize};
-use rustc_hir as hir;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::intravisit::Visitor;
+use rustc_hir::{self as hir, find_attr};
 use rustc_infer::infer::DefineOpaqueTypes;
 use rustc_middle::ty::adjustment::AllowTwoPhase;
 use rustc_middle::ty::error::{ExpectedFound, TypeError};
@@ -13,7 +12,7 @@ use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_trait_selection::traits::ObligationCause;
 use tracing::instrument;
 
-use super::method::{MethodCallee, probe};
+use super::method::probe;
 use crate::FnCtxt;
 
 impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
@@ -118,7 +117,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             return;
         };
 
-        if found_expr.span.ctxt() != expected_expr.span.ctxt() {
+        if !found_expr.span.eq_ctxt(expected_expr.span) {
             return;
         }
 
@@ -190,7 +189,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         expected: Ty<'tcx>,
         actual: Ty<'tcx>,
     ) -> Result<(), Diag<'a>> {
-        self.sup_raw(cause, self.param_env, DefineOpaqueTypes::Yes, expected, actual)
+        self.at(cause, self.param_env)
+            .sup(DefineOpaqueTypes::Yes, expected, actual)
             .map(|infer_ok| self.register_infer_ok_obligations(infer_ok))
             .map_err(|e| {
                 self.err_ctxt().report_mismatched_types(cause, self.param_env, expected, actual, e)
@@ -218,7 +218,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         expected: Ty<'tcx>,
         actual: Ty<'tcx>,
     ) -> Result<(), Diag<'a>> {
-        self.eq_raw(cause, self.param_env, DefineOpaqueTypes::Yes, expected, actual)
+        self.at(cause, self.param_env)
+            .eq(DefineOpaqueTypes::Yes, expected, actual)
             .map(|infer_ok| self.register_infer_ok_obligations(infer_ok))
             .map_err(|e| {
                 self.err_ctxt().report_mismatched_types(cause, self.param_env, expected, actual, e)
@@ -281,30 +282,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         self.emit_coerce_suggestions(&mut err, expr, expr_ty, expected, expected_ty_expr, Some(e));
 
         Err(err)
-    }
-
-    fn method_call_arg_formal_ty(
-        &self,
-        method: MethodCallee<'tcx>,
-        arg_idx: usize,
-    ) -> Option<Ty<'tcx>> {
-        let param_pos = arg_idx + 1;
-        let generics = self.tcx.generics_of(method.def_id);
-        if !generics.has_arg_pos_consts {
-            return method.sig.inputs().get(param_pos).copied();
-        }
-
-        let mut sig_idx = param_pos;
-        for (param, pos) in generics.own_arg_pos_consts() {
-            let pos = pos as usize;
-            if pos == param_pos {
-                let ty = self.tcx.type_of(param.def_id).instantiate(self.tcx, method.args);
-                return Some(ty.skip_norm_wip());
-            } else if pos < param_pos {
-                sig_idx -= 1;
-            }
-        }
-        method.sig.inputs().get(sig_idx).copied()
     }
 
     /// Notes the point at which a variable is constrained to some type incompatible
@@ -424,7 +401,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     // Unify the method signature with our incompatible arg, to
                     // do inference in the *opposite* direction and to find out
                     // what our ideal rcvr ty would look like.
-                    let Some(input_arg) = self.method_call_arg_formal_ty(method, idx) else {
+                    let Some(input_arg) = method.sig.inputs().get(idx + 1) else {
                         if method.sig.splatted().is_some() {
                             // FIXME(splat): when the arg is splatted, adjust its index, to handle the type mismatch properly
                             return None;
@@ -438,13 +415,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         }
                     };
                     let _ = self
-                        .eq_raw(
-                            &ObligationCause::dummy(),
-                            self.param_env,
-                            DefineOpaqueTypes::Yes,
-                            input_arg,
-                            arg_ty,
-                        )
+                        .at(&ObligationCause::dummy(), self.param_env)
+                        .eq(DefineOpaqueTypes::Yes, *input_arg, arg_ty)
                         .ok()?;
                     self.select_obligations_where_possible(|errs| {
                         // Yeet the errors, we're already reporting errors.
@@ -525,28 +497,23 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     .ok()
                     .and_then(|method| {
                         let _ = self
-                            .eq_raw(
-                                &ObligationCause::dummy(),
-                                self.param_env,
-                                DefineOpaqueTypes::Yes,
-                                ideal_rcvr_ty,
-                                expected_ty,
-                            )
+                            .at(&ObligationCause::dummy(), self.param_env)
+                            .eq(DefineOpaqueTypes::Yes, ideal_rcvr_ty, expected_ty)
                             .ok()?;
                         Some(method)
                     });
 
                 // Find what argument caused our rcvr to become incompatible
                 // with the expected ty.
-                for (idx, arg_expr) in args.iter().enumerate() {
-                    let Some(expected_arg_ty) = self.method_call_arg_formal_ty(method, idx) else {
-                        continue;
-                    };
+                for (idx, (expected_arg_ty, arg_expr)) in
+                    std::iter::zip(&method.sig.inputs()[1..], args).enumerate()
+                {
                     let Some(arg_ty) = self.node_ty_opt(arg_expr.hir_id) else {
                         continue;
                     };
                     let arg_ty = arg_ty.fold_with(&mut fudger);
-                    let _ = self.coerce(arg_expr, arg_ty, expected_arg_ty, AllowTwoPhase::No, None);
+                    let _ =
+                        self.coerce(arg_expr, arg_ty, *expected_arg_ty, AllowTwoPhase::No, None);
                     self.select_obligations_where_possible(|errs| {
                         // Yeet the errors, we're already reporting errors.
                         errs.clear();
@@ -577,9 +544,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                                 .typeck_results
                                 .borrow()
                                 .type_dependent_def_id(parent_expr.hir_id)
-                        && let Some(ideal_arg_ty) =
-                            self.method_call_arg_formal_ty(ideal_method, idx)
-                        && let ideal_arg_ty = self.deeply_resolve_ignoring_regions(ideal_arg_ty)
+                        && let ideal_arg_ty =
+                            self.deeply_resolve_ignoring_regions(ideal_method.sig.inputs()[idx + 1])
                         && !ideal_arg_ty.has_non_region_infer()
                     {
                         self.emit_type_mismatch_suggestions(
@@ -768,7 +734,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         match (parent, error) {
             (hir::Node::LetStmt(hir::LetStmt { ty: Some(ty), init: Some(init), .. }), _)
-                if init.hir_id == current_hir_id && ty.span.lo_hi() != init.span.lo_hi() =>
+                if init.hir_id == current_hir_id && !ty.span.source_equal(init.span) =>
             {
                 // Point at `let` assignment type.
                 err.span_label(ty.span, "expected due to this");
@@ -898,7 +864,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             && let ty::Ref(_, inner, hir::Mutability::Not) = expected.kind()
 
             // The difference between the expected and found values is one level of borrowing.
-            && self.can_eq(self.param_env, inner, expr_ty)
+            && self.can_eq(self.param_env, *inner, expr_ty)
 
             // We have an `ident = expr;` assignment.
             && let hir::Node::Expr(hir::Expr { kind: hir::ExprKind::Assign(lhs, rhs, _), .. }) =
@@ -927,18 +893,18 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 .inputs
                 .iter()
                 .filter_map(|ty| match ty.kind {
-                    hir::TyKind::Ref(lt, inner_ty, mutbl) if ty.span == *ty_span => Some((lt, inner_ty, mutbl)),
+                    hir::TyKind::Ref(lt, mut_ty) if ty.span == *ty_span => Some((lt, mut_ty)),
                     _ => None,
                 })
                 .next()
         {
-            let mut sugg = if ty_ref.2.is_mut() {
+            let mut sugg = if ty_ref.1.mutbl.is_mut() {
                 // Leave `&'name mut Ty` and `&mut Ty` as they are (#136028).
                 vec![]
             } else {
                 // `&'name Ty` -> `&'name mut Ty` or `&Ty` -> `&mut Ty`
                 vec![(
-                    ty_ref.1.span.shrink_to_lo(),
+                    ty_ref.1.ty.span.shrink_to_lo(),
                     format!("{}mut ", if ty_ref.0.ident.span.is_empty() { "" } else { " " },),
                 )]
             };
@@ -1051,7 +1017,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 let (mutability, ty) = match rcvr_ty.kind() {
                     ty::Ref(_, ty, hir::Mutability::Mut) => ("&mut ", ty),
                     ty::Ref(_, ty, _) => ("&", ty),
-                    _ => ("", rcvr_ty),
+                    _ => ("", &rcvr_ty),
                 };
                 let path = match self.tcx.assoc_parent(m.def_id) {
                     Some((_, DefKind::Impl { of_trait: true })) => {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::{env, iter, mem, str};
 
 use find_msvc_tools;
-use rustc_attr_ir::WindowsSubsystemKind;
+use rustc_hir::attrs::WindowsSubsystemKind;
 use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_middle::middle::dependency_format::Linkage;
 use rustc_middle::middle::exported_symbols::{
@@ -28,11 +28,11 @@ use crate::back::symbol_export::allocator_shim_symbols;
 use crate::base::needs_allocator_shim_for_linking;
 use crate::{SymbolExport, diagnostics};
 
-/// Kernel profiles and raw Silica tasks supply their own entry point.
-/// The latter use the existing native-library opt-out on the built-in target.
+/// Whether this Silica program brings its own entry point and uses no C library. The startup
+/// objects and C library are the platform's self-contained parts, so the program says so with
+/// `-Clink-self-contained=no`.
 pub(super) fn silica_freestanding(sess: &Session) -> bool {
-    sess.target.os == Os::Silica
-        && (sess.target.env.desc() == "kernel" || !sess.opts.unstable_opts.link_native_libraries)
+    sess.target.os == Os::Silica && sess.opts.cg.link_self_contained.explicitly_set == Some(false)
 }
 
 #[cfg(test)]
@@ -66,8 +66,8 @@ pub(crate) fn get_linker<'a>(
 
     // If our linker looks like a batch script on Windows then to execute this
     // we'll need to spawn `cmd` explicitly. This is primarily done to handle
-    // older emscripten releases, where the linker is `emcc.bat` rather than
-    // `emcc.exe` and needs to be spawned as `cmd /c emcc.bat ...`.
+    // emscripten where the linker is `emcc.bat` and needs to be spawned as
+    // `cmd /c emcc.bat ...`.
     //
     // This worked historically but is needed manually since #42436 (regression
     // was tagged as #42791) and some more info can be found on #44443 for
@@ -414,7 +414,6 @@ impl<'a> GccLinker<'a> {
             self.link_arg(&arg);
         }
 
-        // The plugin has no distinct size setting: `s` and `z` both map to `O2`, as `More` does.
         let opt_level = match self.sess.opts.optimize {
             config::OptLevel::No => "O0",
             config::OptLevel::Less => "O1",
@@ -735,7 +734,9 @@ impl<'a> Linker for GccLinker<'a> {
 
         // GNU-style linkers support optimization with -O. GNU ld doesn't
         // need a numeric argument, but other linkers do.
-        if self.sess.optimization_objective() == config::OptimizationObjective::Speed {
+        if self.sess.opts.optimize == config::OptLevel::More
+            || self.sess.opts.optimize == config::OptLevel::Aggressive
+        {
             self.link_arg("-O1");
         }
     }
@@ -935,14 +936,7 @@ impl<'a> Linker for GccLinker<'a> {
     fn linker_plugin_lto(&mut self) {
         match self.sess.opts.cg.linker_plugin_lto {
             LinkerPluginLto::Disabled => {
-                // GCC, when used as a linker, will perform LTO even without -flto when it sees
-                // object files with the GCC IR (which can happen when using rustc_codegen_gcc).
-                // Since the std is compiled with -Cembed-bitcode=yes, any program using the std
-                // will have the linker do LTO.
-                // So, we disable this with -fno-lto when linker plugin LTO is not requested.
-                if self.is_cc() && self.codegen_backend == "gcc" {
-                    self.cc_arg("-fno-lto");
-                }
+                // Nothing to do
             }
             LinkerPluginLto::LinkerPluginAuto => {
                 self.push_linker_plugin_lto_args(None);
@@ -1056,7 +1050,7 @@ impl<'a> Linker for MsvcLinker<'a> {
         // MSVC's ICF (Identical COMDAT Folding) link optimization is
         // slow for Rust and thus we disable it by default when not in
         // optimization build.
-        if self.sess.optimization_objective() != config::OptimizationObjective::None {
+        if self.sess.opts.optimize != config::OptLevel::No {
             self.link_arg("/OPT:REF,ICF");
         } else {
             // It is necessary to specify NOICF here, because /OPT:REF

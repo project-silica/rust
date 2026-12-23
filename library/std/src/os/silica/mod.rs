@@ -10,7 +10,18 @@ pub mod fs {
 
     use crate::fs::{File, Metadata};
     use crate::io;
+    use crate::path::Path;
     use crate::sys::AsInner;
+
+    /// Renames a file or directory, and fails with [`AlreadyExists`] where
+    /// there is something by the new name already, whoever put it there and
+    /// however late.
+    ///
+    /// [`AlreadyExists`]: crate::io::ErrorKind::AlreadyExists
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub fn rename_noreplace<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
+        crate::sys::fs::rename_noreplace(from.as_ref(), to.as_ref())
+    }
 
     /// Silica-specific extensions to [`std::fs::File`].
     #[stable(feature = "rust1", since = "1.0.0")]
@@ -149,13 +160,14 @@ pub mod cap {
 }
 
 /// Explicit executable authority for native children.
-#[unstable(feature = "silica_process", issue = "none")]
+#[stable(feature = "rust1", since = "1.0.0")]
 pub mod process {
     use crate::process::Command;
     use crate::sync::Arc;
     use crate::sys::AsInnerMut;
 
     /// Silica-specific child configuration.
+    #[stable(feature = "rust1", since = "1.0.0")]
     pub trait CommandExt {
         /// Bind an immutable static ELF image and a memory grant of
         /// `2^memory_bits` bytes from the parent to this command.
@@ -176,9 +188,11 @@ pub mod process {
         /// supplied by the parent. The default input is empty and the
         /// default output goes to the log. Setting a working directory or
         /// forwarding a file descriptor is unsupported.
+        #[stable(feature = "rust1", since = "1.0.0")]
         fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self;
     }
 
+    #[stable(feature = "rust1", since = "1.0.0")]
     impl CommandExt for Command {
         fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self {
             self.as_inner_mut().set_image(executable, memory_bits);

@@ -1,6 +1,5 @@
 //@ check-pass
-//@ reference: expr.array.length-restriction
-//@ reference: paths.expr.complex-const-params
+//@ reference: items.generics.const.inferred
 
 struct Foo<const N: usize>;
 

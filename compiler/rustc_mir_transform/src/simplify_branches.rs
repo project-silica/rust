@@ -74,21 +74,21 @@ impl<'tcx> crate::MirPass<'tcx> for SimplifyConstCondition {
                 }
             }
 
-            let terminator = &block.terminator;
+            let terminator = block.terminator();
             let terminator = match terminator.kind {
                 TerminatorKind::SwitchInt { ref discr, ref targets, .. }
                     if let Some(c) = try_get_const(discr, pre_place_const.take())
                         && let Some(constant) = c.const_.try_eval_bits(tcx, typing_env) =>
                 {
                     let target = targets.target_for_value(constant);
-                    TerminatorKind::goto(target)
+                    TerminatorKind::Goto { target }
                 }
                 TerminatorKind::Assert { target, ref cond, expected, .. }
                     if let Some(c) = try_get_const(&cond, pre_place_const.take())
                         && let Some(constant) = c.const_.try_eval_bool(tcx, typing_env)
                         && constant == expected =>
                 {
-                    TerminatorKind::goto(target)
+                    TerminatorKind::Goto { target }
                 }
                 _ => continue,
             };

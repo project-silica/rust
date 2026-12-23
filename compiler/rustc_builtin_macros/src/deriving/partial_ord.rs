@@ -1,12 +1,12 @@
-use rustc_ast::{Expr, ItemKind, ast};
+use rustc_ast::{Expr, ItemKind, Safety, ast};
 use rustc_expand::base::ExtCtxt;
-use rustc_span::{Span, kw, sym};
+use rustc_span::{Ident, Span, kw, sym};
 use thin_vec::thin_vec;
 
 use crate::deriving::generic::*;
-use crate::deriving::{call_discriminant_value, path_std, pathvec};
+use crate::deriving::{call_discriminant_value, new_path, path_std, pathvec};
 
-pub(crate) fn expand_derive_partial_ord(
+pub(crate) fn expand_deriving_partial_ord(
     cx: &ExtCtxt<'_>,
     span: Span,
     item: &ast::Item,
@@ -14,17 +14,18 @@ pub(crate) fn expand_derive_partial_ord(
     is_const: bool,
 ) {
     let ordering_ty = cx.ty_path(path_std!(cx, span, cmp::Ordering));
-    let ret_ty = cx.ty_path(cx.std_path_all(
-        span,
-        pathvec!(option::Option),
-        vec![ast::GenericArg::Type(ordering_ty)],
-    ));
+    let ret_ty = cx.ty_path(new_path(cx, span, pathvec!(option::Option), vec![ordering_ty]));
 
     // Order in which to perform matching
     let discr_then_data = discr_data_order(item);
 
     let container_id = cx.current_expansion.id.expn_data().parent.expect_local();
     let has_derive_ord = cx.resolver.has_derive_ord(container_id);
+    let default_substructure =
+        combine_substructure(|cx, span, substr| cs_partial_cmp(cx, span, substr, discr_then_data));
+    let simple_substructure = combine_substructure(|cx, span, _| {
+        cs_partial_cmp_simple(cx, span, cx.expr_ident_sym(span, sym::other))
+    });
     let is_simple = match &item.kind {
         // For unit structs/zero-variant enums, the default generated code is better.
         ItemKind::Struct(.., ast::VariantData::Unit(..)) => false,
@@ -51,33 +52,28 @@ pub(crate) fn expand_derive_partial_ord(
     let partial_cmp_def = MethodDef {
         name: sym::partial_cmp,
         generics: cx.empty_generics(span),
-        args: thin_vec![cx.param_self_ref(span), cx.param(span, sym::other, cx.ty_self_ref(span))],
+        explicit_self: true,
+        nonself_args: smallvec![(cx.ty_self_ref(span), sym::other)],
+        has_other_selflike_arg: true,
         ret_ty,
-        attributes: thin_vec![cx.generated_attr(span, ast::GeneratedAttr::Inline)],
-        body: if is_simple {
-            MethodBody::Directly(partial_cmp_simple_body(cx, span, cx.expr_name(span, sym::other)))
-        } else {
-            MethodBody::SubstructureFunc {
-                body_func: Box::new(|cx, span, substr| {
-                    partial_cmp_body(cx, span, substr, discr_then_data)
-                }),
-                strategy: FieldlessVariantsStrategy::Unify,
-                has_other_selflike_arg: true,
-            }
-        },
+        attributes: thin_vec![cx.attr_word(sym::inline, span)],
+        fieldless_variants_strategy: FieldlessVariantsStrategy::Unify,
+        combine_substructure: if is_simple { simple_substructure } else { default_substructure },
     };
 
     let trait_def = TraitDef {
         span,
         path: path_std!(cx, span, cmp::PartialOrd),
+        skip_path_as_bound: false,
         needs_copy_as_bound_if_packed: true,
         additional_bounds: smallvec![],
         supports_unions: false,
         methods: smallvec![partial_cmp_def],
         is_const,
-        ..
+        safety: Safety::Default,
+        document: true,
     };
-    trait_def.expand(cx, item, push);
+    trait_def.expand_ext(cx, item, push, is_simple)
 }
 
 pub(crate) fn discr_data_order(item: &ast::Item) -> bool {
@@ -106,18 +102,14 @@ pub(crate) fn discr_data_order(item: &ast::Item) -> bool {
 // ```
 // Some(::core::cmp::Ord::cmp(self, other))
 // ```
-fn partial_cmp_simple_body(
-    cx: &ExtCtxt<'_>,
-    span: Span,
-    other_expr: Box<ast::Expr>,
-) -> BlockOrExpr {
-    let ord_cmp_path = cx.std_path(span, &[sym::cmp, sym::Ord, sym::cmp]);
+fn cs_partial_cmp_simple(cx: &ExtCtxt<'_>, span: Span, other_expr: Box<ast::Expr>) -> BlockOrExpr {
+    let ord_cmp_path = cx.std_path(&[sym::cmp, sym::Ord, sym::cmp]);
     let cmp_expr =
         cx.expr_call_global(span, ord_cmp_path, thin_vec![cx.expr_self(span), other_expr]);
     BlockOrExpr::new_expr(cx.expr_some(span, cmp_expr))
 }
 
-fn partial_cmp_body(
+fn cs_partial_cmp(
     cx: &ExtCtxt<'_>,
     span: Span,
     substr: Substructure<'_>,
@@ -149,11 +141,11 @@ pub(crate) fn cmp_body(
 ) -> Box<Expr> {
     let is_partial_ord = derive == OrdlikeDerive::PartialOrd;
     let method_path = if is_partial_ord {
-        [sym::cmp, sym::PartialOrd, sym::partial_cmp]
+        cx.std_path(&[sym::cmp, sym::PartialOrd, sym::partial_cmp])
     } else {
-        [sym::cmp, sym::Ord, sym::cmp]
+        cx.std_path(&[sym::cmp, sym::Ord, sym::cmp])
     };
-    let equal_path = cx.std_path(span, &[sym::cmp, sym::Ordering, sym::Equal]);
+    let equal_path = cx.path_global(span, cx.std_path(&[sym::cmp, sym::Ordering, sym::Equal]));
 
     // The combination of two field expressions. E.g. for `Ord::cmp` this
     // is something like `<field1 comparison> && <field2 comparison>`.
@@ -203,22 +195,22 @@ pub(crate) fn cmp_body(
                 if is_partial_ord { cx.pat_some(span, eq_pat) } else { eq_pat },
                 expr1,
             );
-            let cmp = sym::cmp;
-            let neq_arm = cx.arm(span, cx.pat_name(span, cmp), cx.expr_name(span, cmp));
+            let cmp_ident = Ident::new(sym::cmp, span);
+            let neq_arm =
+                cx.arm(span, cx.pat_ident(span, cmp_ident), cx.expr_ident(span, cmp_ident));
             cx.expr_match(span, expr2, thin_vec![eq_arm, neq_arm])
         }
     };
 
-    match substructure {
+    match substructure.fields {
         EnumMatching(.., all_fields) | Struct(_, all_fields) => {
-            let op = |old, field: FieldInfo<'_>| {
+            let op = |old, field: FieldInfo| {
                 // The basic case: a field expression for one or more selflike args. E.g.
                 // for `Ord::cmp` this is something like `Ord::cmp(&self.x, &other.x)`.
                 let other_expr =
                     field.other_selflike_expr.expect("not exactly 2 arguments in `derive`");
                 let args = thin_vec![field.self_expr, other_expr];
-                let new =
-                    cx.expr_call_global(field.span, cx.std_path(field.span, &method_path), args);
+                let new = cx.expr_call_global(field.span, method_path.clone(), args);
                 match old {
                     Some(old) => Some(combine(field.span, old, new)),
                     None => Some(new),
@@ -235,15 +227,16 @@ pub(crate) fn cmp_body(
             })
         }
         EnumDiscr(match_expr) => {
-            let self_expr = cx.expr_ref(span, call_discriminant_value(cx, span, kw::SelfLower));
-            let other_expr = cx.expr_ref(span, call_discriminant_value(cx, span, sym::other));
+            let self_expr = cx.expr_addr_of(span, call_discriminant_value(cx, span, kw::SelfLower));
+            let other_expr = cx.expr_addr_of(span, call_discriminant_value(cx, span, sym::other));
             let args = thin_vec![self_expr, other_expr];
-            let discr_check_expr = cx.expr_call_global(span, cx.std_path(span, &method_path), args);
+            let discr_check_expr = cx.expr_call_global(span, method_path, args);
             if let Some(match_expr) = match_expr {
                 combine(span, match_expr, discr_check_expr)
             } else {
                 discr_check_expr
             }
         }
+        _ => cx.dcx().span_bug(span, "unexpected substructure in `derive`"),
     }
 }

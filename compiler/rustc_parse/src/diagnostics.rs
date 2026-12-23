@@ -924,12 +924,10 @@ pub(crate) struct FoundExprWouldBeStmt {
 
 #[derive(Subdiagnostic)]
 #[multipart_suggestion(
-    "parentheses are required to parse this as {$an} {$op} expression",
+    "parentheses are required to parse this as an expression",
     applicability = "machine-applicable"
 )]
 pub(crate) struct ExprParenthesesNeeded {
-    an: &'static str,
-    op: &'static str,
     #[suggestion_part(code = "(")]
     left: Span,
     #[suggestion_part(code = ")")]
@@ -937,8 +935,8 @@ pub(crate) struct ExprParenthesesNeeded {
 }
 
 impl ExprParenthesesNeeded {
-    pub(crate) fn surrounding(s: Span, an: &'static str, op: &'static str) -> Self {
-        ExprParenthesesNeeded { an, op, left: s.shrink_to_lo(), right: s.shrink_to_hi() }
+    pub(crate) fn surrounding(s: Span) -> Self {
+        ExprParenthesesNeeded { left: s.shrink_to_lo(), right: s.shrink_to_hi() }
     }
 }
 
@@ -1714,15 +1712,6 @@ pub(crate) struct GenericParamsWithoutAngleBrackets {
     pub sugg: GenericParamsWithoutAngleBracketsSugg,
 }
 
-#[derive(Diagnostic)]
-#[diag("use `::<...>` instead of `<...>` to specify lifetime, type, or const arguments")]
-pub(crate) struct MissingTurbofishForLifetime {
-    #[primary_span]
-    pub span: Span,
-    #[suggestion("add `::`", style = "verbose", code = "::", applicability = "machine-applicable")]
-    pub suggest_turbofish: Span,
-}
-
 #[derive(Subdiagnostic)]
 #[multipart_suggestion(
     "surround the type parameters with angle brackets",
@@ -1813,6 +1802,27 @@ pub(crate) struct ParenthesesInForHeadSugg {
     #[suggestion_part(code = " ")]
     pub left: Span,
     #[suggestion_part(code = " ")]
+    pub right: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("unexpected parentheses surrounding `match` arm pattern")]
+pub(crate) struct ParenthesesInMatchPat {
+    #[primary_span]
+    pub span: Vec<Span>,
+    #[subdiagnostic]
+    pub sugg: ParenthesesInMatchPatSugg,
+}
+
+#[derive(Subdiagnostic)]
+#[multipart_suggestion(
+    "remove parentheses surrounding the pattern",
+    applicability = "machine-applicable"
+)]
+pub(crate) struct ParenthesesInMatchPatSugg {
+    #[suggestion_part(code = "")]
+    pub left: Span,
+    #[suggestion_part(code = "")]
     pub right: Span,
 }
 
@@ -2048,6 +2058,22 @@ pub(crate) struct ExpectedFnPathFoundFnKeyword {
         style = "verbose"
     )]
     pub fn_token_span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("`Trait(...)` syntax does not support c_variadic parameters")]
+pub(crate) struct PathFoundCVariadicParams {
+    #[primary_span]
+    #[suggestion("remove the `...`", applicability = "machine-applicable", code = "")]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("`Trait(...)` syntax does not support attributes in parameters")]
+pub(crate) struct PathFoundAttributeInParams {
+    #[primary_span]
+    #[suggestion("remove the attributes", applicability = "machine-applicable", code = "")]
+    pub span: Span,
 }
 
 #[derive(Diagnostic)]
@@ -3813,14 +3839,6 @@ pub(crate) struct ExpectedLabelFoundIdent {
 }
 
 #[derive(Diagnostic)]
-#[diag("expected a label, found {$token}")]
-pub(crate) struct ExpectedLabel {
-    #[primary_span]
-    pub span: Span,
-    pub token: String,
-}
-
-#[derive(Diagnostic)]
 #[diag("{$article} {$descr} cannot be `default`")]
 #[note("only associated `fn`, `const`, and `type` items can be `default`")]
 pub(crate) struct InappropriateDefault {
@@ -3904,14 +3922,32 @@ pub(crate) struct MacroNameRemoveBang {
 }
 
 #[derive(Diagnostic)]
-#[diag("can't qualify {$subject} with `{$vis}`")]
-pub(crate) struct DisallowedVisibility<'a> {
+#[diag("can't qualify macro_rules invocation with `{$vis}`")]
+pub(crate) struct MacroRulesVisibility<'a> {
     #[primary_span]
+    #[suggestion(
+        "try exporting the macro",
+        code = "#[macro_export]",
+        applicability = "maybe-incorrect",
+        style = "verbose"
+    )]
     pub span: Span,
-    pub subject: &'static str,
     pub vis: &'a str,
-    #[suggestion("remove the visibility", code = "", style = "verbose")]
-    pub suggest_removal: Option<Span>,
+}
+
+#[derive(Diagnostic)]
+#[diag("can't qualify macro invocation with `pub`")]
+#[help("try adjusting the macro to put `{$vis}` inside the invocation")]
+pub(crate) struct MacroInvocationVisibility<'a> {
+    #[primary_span]
+    #[suggestion(
+        "remove the visibility",
+        code = "",
+        applicability = "machine-applicable",
+        style = "verbose"
+    )]
+    pub span: Span,
+    pub vis: &'a str,
 }
 
 #[derive(Diagnostic)]
@@ -4048,6 +4084,21 @@ impl IntoDiagArg for Case {
         }
         .into_diag_arg(path)
     }
+}
+
+#[derive(Diagnostic)]
+#[diag("unknown `builtin #` construct `{$name}`")]
+pub(crate) struct UnknownBuiltinConstruct {
+    #[primary_span]
+    pub span: Span,
+    pub name: Ident,
+}
+
+#[derive(Diagnostic)]
+#[diag("expected identifier after `builtin #`")]
+pub(crate) struct ExpectedBuiltinIdent {
+    #[primary_span]
+    pub span: Span,
 }
 
 #[derive(Diagnostic)]

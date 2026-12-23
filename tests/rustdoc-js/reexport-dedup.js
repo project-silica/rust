@@ -4,7 +4,7 @@ const EXPECTED = [
     {
         'query': 'Subscriber',
         'others': [
-            { 'path': 'foo::fmt', 'name': 'Subscriber' },
+            { 'path': 'foo', 'name': 'Subscriber' },
         ],
     },
     {

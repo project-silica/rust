@@ -25,12 +25,12 @@ impl crate::MirPass<'_> for UnreachablePropagation {
         let mut unreachable_blocks = FxHashSet::default();
 
         for (bb, bb_data) in traversal::postorder(body) {
-            let terminator = &bb_data.terminator;
+            let terminator = bb_data.terminator();
             let is_unreachable = match &terminator.kind {
                 TerminatorKind::Unreachable => true,
                 // This will unconditionally run into an unreachable and is therefore unreachable
                 // as well.
-                TerminatorKind::Goto { target, .. } if unreachable_blocks.contains(target) => {
+                TerminatorKind::Goto { target } if unreachable_blocks.contains(target) => {
                     patch.patch_terminator(bb, TerminatorKind::Unreachable);
                     true
                 }
@@ -66,7 +66,7 @@ pub(crate) fn remove_successors_from_switch<'tcx>(
     patch: &mut MirPatch<'tcx>,
     is_unreachable_block: impl Fn(BasicBlock) -> bool,
 ) -> bool {
-    let terminator = &body.basic_blocks[bb].terminator;
+    let terminator = body.basic_blocks[bb].terminator();
     let TerminatorKind::SwitchInt { discr, targets } = &terminator.kind else { bug!() };
     let source_info = terminator.source_info;
     let location = body.terminator_loc(bb);
@@ -94,7 +94,7 @@ pub(crate) fn remove_successors_from_switch<'tcx>(
         ty::Uint(uint) => uint.normalize(tcx.sess.target.pointer_width).bit_width().unwrap(),
         ty::Int(int) => int.normalize(tcx.sess.target.pointer_width).bit_width().unwrap(),
         ty::Char => 32,
-        ty::Bool => 8,
+        ty::Bool => 1,
         other => bug!("unhandled type: {:?}", other),
     });
 
@@ -132,12 +132,12 @@ pub(crate) fn remove_successors_from_switch<'tcx>(
     let terminator = match (num_targets, otherwise_unreachable) {
         // If all targets are unreachable, we can be unreachable as well.
         (1, true) => TerminatorKind::Unreachable,
-        (1, false) => TerminatorKind::goto(otherwise),
+        (1, false) => TerminatorKind::Goto { target: otherwise },
         (2, true) => {
             // All targets are unreachable except one. Record the equality, and make it a goto.
             let (value, target) = new_targets.iter().next().unwrap();
             add_assumption(BinOp::Eq, value);
-            TerminatorKind::goto(target)
+            TerminatorKind::Goto { target }
         }
         _ if num_targets == targets.all_targets().len() => {
             // Nothing has changed.

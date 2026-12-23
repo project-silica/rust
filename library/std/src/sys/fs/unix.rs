@@ -1,53 +1,55 @@
 #![allow(nonstandard_style)]
 #![allow(unsafe_op_in_unsafe_fn)]
+// miri has some special hacks here that make things unused.
+#![cfg_attr(miri, allow(unused))]
 
 #[cfg(test)]
 mod tests;
 
-// Import the file operations under consistent names.
-cfg_select! {
-    not(any(
-        all(target_os = "linux", not(target_env = "musl")),
-        target_os = "android",
-        target_os = "hurd",
-        target_os = "l4re",
-    )) => {
-        use libc::{
-            dirent as dirent64, fstat as fstat64, ftruncate as ftruncate64, lseek as lseek64,
-            lstat as lstat64, off_t as off64_t, open as open64, stat as stat64,
-        };
-    }
-    target_os = "android" => {
-        // Android's `stat`, `dirent`, and related functions are always 64-bit LFS compatible, and
-        // `open` already implies `O_LARGEFILE`, so all those don't need to follow Linux.
-        // However, we still need off64_t, ftruncate64, and lseek64.
-        use libc::{
-            dirent as dirent64, fstat as fstat64, ftruncate64, lseek64, lstat as lstat64, off64_t,
-            open as open64, stat as stat64,
-        };
-    }
-    target_os = "l4re" => {
-        use libc::{
-            dirent64, fstat as fstat64, ftruncate as ftruncate64, lseek as lseek64,
-            lstat as lstat64, off_t as off64_t, open as open64, stat as stat64,
-        };
-    }
-    _ => {
-        use libc::{dirent64, fstat64, ftruncate64, lseek64, lstat64, off64_t, open64, stat64};
-    }
-}
-
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use libc::c_char;
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "musl")),
+    target_os = "android",
+    target_os = "fuchsia",
+    target_os = "hurd",
+    target_os = "illumos",
+    target_vendor = "apple",
+))]
+use libc::dirfd;
+#[cfg(any(target_os = "fuchsia", target_os = "illumos", target_vendor = "apple"))]
+use libc::fstatat as fstatat64;
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), target_os = "hurd"))]
+use libc::fstatat64;
 use libc::{c_int, mode_t};
+#[cfg(target_os = "android")]
+use libc::{
+    dirent as dirent64, fstat as fstat64, fstatat as fstatat64, ftruncate64, lseek64,
+    lstat as lstat64, off64_t, open as open64, stat as stat64,
+};
+#[cfg(not(any(
+    all(target_os = "linux", not(target_env = "musl")),
+    target_os = "android",
+    target_os = "hurd",
+    target_os = "l4re",
+)))]
+use libc::{
+    dirent as dirent64, fstat as fstat64, ftruncate as ftruncate64, lseek as lseek64,
+    lstat as lstat64, off_t as off64_t, open as open64, stat as stat64,
+};
+#[cfg(target_os = "l4re")]
+use libc::{
+    dirent64, fstat as fstat64, ftruncate as ftruncate64, lseek as lseek64, lstat as lstat64,
+    off_t as off64_t, open as open64, stat as stat64,
+};
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), target_os = "hurd"))]
+use libc::{dirent64, fstat64, ftruncate64, lseek64, lstat64, off64_t, open64, stat64};
 
 use crate::ffi::{CStr, OsStr, OsString};
 use crate::fmt::{self, Write as _};
 use crate::fs::TryLockError;
 use crate::io::{self, BorrowedCursor, Error, IoSlice, IoSliceMut, SeekFrom};
 use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
-#[cfg(not(target_os = "wasi"))]
-pub use crate::os::unix::fs::dirs::{ExtraHomeDirs, ExtraMediaDirs};
 #[cfg(target_family = "unix")]
 use crate::os::unix::prelude::*;
 #[cfg(target_os = "wasi")]
@@ -55,11 +57,10 @@ use crate::os::wasi::prelude::*;
 use crate::path::{Path, PathBuf};
 use crate::sync::Arc;
 use crate::sys::fd::FileDesc;
-#[cfg(target_os = "wasi")]
-pub use crate::sys::fs::common::{ExtraHomeDirs, ExtraMediaDirs};
+pub use crate::sys::fs::common::exists;
 use crate::sys::helpers::run_path_with_cstr;
 use crate::sys::time::SystemTime;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 use crate::sys::weak::syscall;
 #[cfg(target_os = "android")]
 use crate::sys::weak::weak;
@@ -427,8 +428,6 @@ pub struct OpenOptions {
     truncate: bool,
     create: bool,
     create_new: bool,
-    pub(super) nofollow: bool,
-    nonblocking: bool,
     // system-specific
     custom_flags: i32,
     mode: mode_t,
@@ -591,6 +590,7 @@ impl FileAttr {
         all(target_os = "vxworks", vxworks_lt_25_09),
         target_os = "espidf",
         target_os = "vita",
+        target_os = "rtems",
     ))]
     pub fn modified(&self) -> io::Result<SystemTime> {
         SystemTime::new(self.stat.st_mtime as i64, 0)
@@ -600,7 +600,6 @@ impl FileAttr {
         target_os = "horizon",
         target_os = "hurd",
         target_os = "nuttx",
-        target_os = "rtems",
         all(target_os = "vxworks", not(vxworks_lt_25_09))
     ))]
     pub fn modified(&self) -> io::Result<SystemTime> {
@@ -631,6 +630,7 @@ impl FileAttr {
         all(target_os = "vxworks", vxworks_lt_25_09),
         target_os = "espidf",
         target_os = "vita",
+        target_os = "rtems"
     ))]
     pub fn accessed(&self) -> io::Result<SystemTime> {
         SystemTime::new(self.stat.st_atime as i64, 0)
@@ -640,7 +640,6 @@ impl FileAttr {
         target_os = "horizon",
         target_os = "hurd",
         target_os = "nuttx",
-        target_os = "rtems",
         all(target_os = "vxworks", not(vxworks_lt_25_09))
     ))]
     pub fn accessed(&self) -> io::Result<SystemTime> {
@@ -785,40 +784,6 @@ impl fmt::Debug for FilePermissions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let FilePermissions { mode } = self;
         f.debug_struct("FilePermissions").field("mode", &Mode(*mode)).finish()
-    }
-}
-
-impl ReadDir {
-    pub fn dir(&self) -> io::Result<Dir> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-
-        cfg_select! {
-            // Some targets don't have `dirfd`. Open `Dir` based on path.
-            any(
-                target_os = "redox",
-                target_os = "espidf",
-                target_os = "horizon",
-                target_os = "vita",
-                target_os = "nto",
-                target_os = "qnx",
-                target_os = "vxworks",
-                target_os = "rtems",
-                target_os = "l4re",
-            ) => Dir::open(&self.inner.root, &options),
-            // Use `dirfd` where possible.
-            _ => {
-                let fd = unsafe { libc::dirfd(self.inner.dirp.0) };
-                // Make this FD into a directory handle. We don't actually drop it,
-                // so having an `OwnedFd` is fine.
-                let dir_handle =
-                    mem::ManuallyDrop::new(dir::Dir(unsafe { OwnedFd::from_raw_fd(fd) }));
-                // We don't want to expose `fd` or even the underlying file description
-                // as the directory stream has state attached to it. So we open a completely
-                // new file description based on this one.
-                dir_handle.open_dir(Path::new("."), &options)
-            }
-        }
     }
 }
 
@@ -1012,14 +977,17 @@ impl Drop for DirStream {
     fn drop(&mut self) {
         // dirfd isn't supported everywhere
         #[cfg(not(any(
+            miri,
             target_os = "redox",
             target_os = "nto",
             target_os = "qnx",
             target_os = "vita",
+            target_os = "hurd",
             target_os = "espidf",
             target_os = "horizon",
             target_os = "vxworks",
             target_os = "rtems",
+            target_os = "nuttx",
         )))]
         {
             let fd = unsafe { libc::dirfd(self.0) };
@@ -1048,60 +1016,89 @@ impl DirEntry {
         self.file_name_os_str().to_os_string()
     }
 
+    #[cfg(all(
+        any(
+            all(target_os = "linux", not(target_env = "musl")),
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "hurd",
+            target_os = "illumos",
+            target_vendor = "apple",
+        ),
+        not(miri) // no dirfd on Miri
+    ))]
     pub fn metadata(&self) -> io::Result<FileAttr> {
-        cfg_select! {
-            // Use directory handle where possible
-            not(any(
-                target_os = "redox",
-                target_os = "nto",
-                target_os = "qnx",
-                target_os = "vita",
-                target_os = "espidf",
-                target_os = "horizon",
-                target_os = "vxworks",
-                target_os = "rtems",
-                target_os = "l4re",
-            )) => {
-                let fd = cvt(unsafe { libc::dirfd(self.dir.dirp.0) })?;
+        let fd = cvt(unsafe { dirfd(self.dir.dirp.0) })?;
+        let name = self.name.as_ptr();
 
-                // Make this FD into a directory handle. We don't actually drop it,
-                // so having an `OwnedFd` is fine.
-                let dir_handle =
-                    mem::ManuallyDrop::new(dir::Dir(unsafe { OwnedFd::from_raw_fd(fd) }));
-
-                dir_handle.metadata_c(&self.name, /* symlink_nofollow */ true)
+        cfg_has_statx! {
+            if let Some(ret) = unsafe { try_statx(
+                fd,
+                name,
+                libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_SYNC_AS_STAT,
+                libc::STATX_BASIC_STATS | libc::STATX_BTIME,
+            ) } {
+                return ret;
             }
-
-            // Fallback based on path
-            _ => run_path_with_cstr(&self.path(), &lstat),
         }
+
+        let mut stat: stat64 = unsafe { mem::zeroed() };
+        cvt(unsafe { fstatat64(fd, name, &mut stat, libc::AT_SYMLINK_NOFOLLOW) })?;
+        Ok(FileAttr::from_stat64(stat))
     }
 
-    pub fn file_type(&self) -> io::Result<FileType> {
-        // Use `entry.d_type` if available.
-        #[cfg(not(any(
-            target_os = "solaris",
+    #[cfg(any(
+        not(any(
+            all(target_os = "linux", not(target_env = "musl")),
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "hurd",
             target_os = "illumos",
-            target_os = "haiku",
-            target_os = "vxworks",
-            target_os = "aix",
-            target_os = "nto",
-            target_os = "qnx",
-            target_os = "vita",
-        )))]
-        match self.entry.d_type {
-            libc::DT_CHR => return Ok(FileType { mode: libc::S_IFCHR }),
-            libc::DT_FIFO => return Ok(FileType { mode: libc::S_IFIFO }),
-            libc::DT_LNK => return Ok(FileType { mode: libc::S_IFLNK }),
-            libc::DT_REG => return Ok(FileType { mode: libc::S_IFREG }),
-            libc::DT_SOCK => return Ok(FileType { mode: libc::S_IFSOCK }),
-            libc::DT_DIR => return Ok(FileType { mode: libc::S_IFDIR }),
-            libc::DT_BLK => return Ok(FileType { mode: libc::S_IFBLK }),
-            _ => {}
-        }
+            target_vendor = "apple",
+        )),
+        miri // no dirfd on Miri
+    ))]
+    pub fn metadata(&self) -> io::Result<FileAttr> {
+        run_path_with_cstr(&self.path(), &lstat)
+    }
 
-        // Fall back to loading the metadata.
+    #[cfg(any(
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "haiku",
+        target_os = "vxworks",
+        target_os = "aix",
+        target_os = "nto",
+        target_os = "qnx",
+        target_os = "vita",
+        target_os = "l4re",
+    ))]
+    pub fn file_type(&self) -> io::Result<FileType> {
         self.metadata().map(|m| m.file_type())
+    }
+
+    #[cfg(not(any(
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "haiku",
+        target_os = "vxworks",
+        target_os = "aix",
+        target_os = "nto",
+        target_os = "qnx",
+        target_os = "vita",
+        target_os = "l4re",
+    )))]
+    pub fn file_type(&self) -> io::Result<FileType> {
+        match self.entry.d_type {
+            libc::DT_CHR => Ok(FileType { mode: libc::S_IFCHR }),
+            libc::DT_FIFO => Ok(FileType { mode: libc::S_IFIFO }),
+            libc::DT_LNK => Ok(FileType { mode: libc::S_IFLNK }),
+            libc::DT_REG => Ok(FileType { mode: libc::S_IFREG }),
+            libc::DT_SOCK => Ok(FileType { mode: libc::S_IFSOCK }),
+            libc::DT_DIR => Ok(FileType { mode: libc::S_IFDIR }),
+            libc::DT_BLK => Ok(FileType { mode: libc::S_IFBLK }),
+            _ => self.metadata().map(|m| m.file_type()),
+        }
     }
 
     pub fn ino(&self) -> u64 {
@@ -1123,8 +1120,6 @@ impl OpenOptions {
             truncate: false,
             create: false,
             create_new: false,
-            nofollow: false,
-            nonblocking: false,
             // system-specific
             custom_flags: 0,
             mode: 0o666,
@@ -1149,13 +1144,7 @@ impl OpenOptions {
     pub fn create_new(&mut self, create_new: bool) {
         self.create_new = create_new;
     }
-    pub fn nofollow(&mut self, nofollow: bool) {
-        self.nofollow = nofollow;
-    }
-    #[cfg(not(target_os = "wasi"))]
-    pub fn nonblocking(&mut self, nonblocking: bool) {
-        self.nonblocking = nonblocking;
-    }
+
     pub fn custom_flags(&mut self, flags: i32) {
         self.custom_flags = flags;
     }
@@ -1218,41 +1207,12 @@ impl OpenOptions {
             (_, _, true) => libc::O_CREAT | libc::O_EXCL,
         })
     }
-
-    fn get_open_flags(&self) -> io::Result<c_int> {
-        let mut flags = self.get_access_mode()?
-            | self.get_creation_mode()?
-            | (self.custom_flags as c_int & !libc::O_ACCMODE);
-
-        // ESP-IDF and Horizon do not support O_NOFOLLOW, so we skip setting it.
-        // Their filesystems do not have symbolic links, so no special handling is required.
-        #[cfg(not(any(target_os = "espidf", target_os = "horizon")))]
-        if self.nofollow {
-            flags |= libc::O_NOFOLLOW;
-        }
-
-        if self.nonblocking {
-            flags |= libc::O_NONBLOCK;
-        }
-
-        Ok(flags)
-    }
 }
 
 impl fmt::Debug for OpenOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let OpenOptions {
-            read,
-            write,
-            append,
-            truncate,
-            create,
-            create_new,
-            custom_flags,
-            nofollow,
-            nonblocking,
-            mode,
-        } = self;
+        let OpenOptions { read, write, append, truncate, create, create_new, custom_flags, mode } =
+            self;
         f.debug_struct("OpenOptions")
             .field("read", read)
             .field("write", write)
@@ -1260,8 +1220,6 @@ impl fmt::Debug for OpenOptions {
             .field("truncate", truncate)
             .field("create", create)
             .field("create_new", create_new)
-            .field("nofollow", nofollow)
-            .field("nonblocking", nonblocking)
             .field("custom_flags", custom_flags)
             .field("mode", &Mode(*mode))
             .finish()
@@ -1274,7 +1232,10 @@ impl File {
     }
 
     pub fn open_c(path: &CStr, opts: &OpenOptions) -> io::Result<File> {
-        let flags = libc::O_CLOEXEC | opts.get_open_flags()?;
+        let flags = libc::O_CLOEXEC
+            | opts.get_access_mode()?
+            | opts.get_creation_mode()?
+            | (opts.custom_flags as c_int & !libc::O_ACCMODE);
         // The third argument of `open64` is documented to have type `mode_t`. On
         // some platforms (like macOS, where `open64` is actually `open`), `mode_t` is `u16`.
         // However, since this is a variadic function, C integer promotion rules mean that on
@@ -1362,7 +1323,6 @@ impl File {
     pub fn lock(&self) -> io::Result<()> {
         cfg_select! {
             any(
-                target_os = "dragonfly",
                 target_os = "freebsd",
                 target_os = "fuchsia",
                 target_os = "hurd",
@@ -1372,7 +1332,6 @@ impl File {
                 target_os = "cygwin",
                 target_os = "illumos",
                 target_os = "aix",
-                target_os = "haiku",
                 target_os = "android",
                 target_os = "redox",
                 target_vendor = "apple",
@@ -1387,7 +1346,6 @@ impl File {
     pub fn lock_shared(&self) -> io::Result<()> {
         cfg_select! {
             any(
-                target_os = "dragonfly",
                 target_os = "freebsd",
                 target_os = "fuchsia",
                 target_os = "hurd",
@@ -1397,7 +1355,6 @@ impl File {
                 target_os = "cygwin",
                 target_os = "illumos",
                 target_os = "aix",
-                target_os = "haiku",
                 target_os = "android",
                 target_os = "redox",
                 target_vendor = "apple",
@@ -1412,7 +1369,6 @@ impl File {
     pub fn try_lock(&self) -> Result<(), TryLockError> {
         cfg_select! {
             any(
-                target_os = "dragonfly",
                 target_os = "freebsd",
                 target_os = "fuchsia",
                 target_os = "hurd",
@@ -1422,7 +1378,6 @@ impl File {
                 target_os = "cygwin",
                 target_os = "illumos",
                 target_os = "aix",
-                target_os = "haiku",
                 target_os = "android",
                 target_os = "redox",
                 target_vendor = "apple",
@@ -1449,7 +1404,6 @@ impl File {
     pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
         cfg_select! {
             any(
-                target_os = "dragonfly",
                 target_os = "freebsd",
                 target_os = "fuchsia",
                 target_os = "hurd",
@@ -1459,7 +1413,6 @@ impl File {
                 target_os = "cygwin",
                 target_os = "illumos",
                 target_os = "aix",
-                target_os = "haiku",
                 target_os = "android",
                 target_os = "redox",
                 target_vendor = "apple",
@@ -1486,7 +1439,6 @@ impl File {
     pub fn unlock(&self) -> io::Result<()> {
         cfg_select! {
             any(
-                target_os = "dragonfly",
                 target_os = "freebsd",
                 target_os = "fuchsia",
                 target_os = "hurd",
@@ -1496,7 +1448,6 @@ impl File {
                 target_os = "cygwin",
                 target_os = "illumos",
                 target_os = "aix",
-                target_os = "haiku",
                 target_os = "android",
                 target_os = "redox",
                 target_vendor = "apple",
@@ -1596,11 +1547,6 @@ impl File {
 
     pub fn duplicate(&self) -> io::Result<File> {
         self.0.duplicate().map(File)
-    }
-
-    #[cfg(not(target_os = "wasi"))]
-    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.0.set_nonblocking(nonblocking)
     }
 
     pub fn set_permissions(&self, perm: FilePermissions) -> io::Result<()> {
@@ -1939,59 +1885,6 @@ pub fn rename(old: &CStr, new: &CStr) -> io::Result<()> {
     cvt(unsafe { libc::rename(old.as_ptr(), new.as_ptr()) }).map(|_| ())
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn rename_noreplace(old: &CStr, new: &CStr) -> io::Result<()> {
-    syscall!(
-        fn renameat2(
-            olddirfd: c_int,
-            oldpath: *const libc::c_char,
-            newdirfd: c_int,
-            newpath: *const libc::c_char,
-            flags: libc::c_uint,
-        ) -> c_int;
-    );
-
-    // `RENAME_NOREPLACE` is `c_uint` on linux and `c_int` on Android, so casting is needed here.
-    let flags = libc::RENAME_NOREPLACE as libc::c_uint;
-    let res = cvt(unsafe {
-        renameat2(libc::AT_FDCWD, old.as_ptr(), libc::AT_FDCWD, new.as_ptr(), flags)
-    });
-
-    match res {
-        Ok(_) => Ok(()),
-        Err(err) => match err.raw_os_error() {
-            // The kernel predates `renameat2`.
-            Some(libc::ENOSYS) => link_then_unlink(old, new),
-            // The filesystem does not support `RENAME_NOREPLACE`.
-            // `EINVAL` also covers misuse, so report it unchanged unless the fallback found `new`.
-            Some(libc::EINVAL) => match link_then_unlink(old, new) {
-                Err(fallback) if fallback.raw_os_error() != Some(libc::EEXIST) => Err(err),
-                res => res,
-            },
-            _ => Err(err),
-        },
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-pub fn rename_noreplace(old: &CStr, new: &CStr) -> io::Result<()> {
-    let res = cvt(unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) });
-    match res {
-        Ok(_) => Ok(()),
-        Err(err) => match err.raw_os_error() {
-            // The filesystem does not support `RENAME_EXCL`.
-            // Unlike Linux, Darwin keeps `EINVAL` for misuse only.
-            Some(libc::ENOTSUP) => link_then_unlink(old, new),
-            _ => Err(err),
-        },
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-pub fn rename_noreplace(old: &CStr, new: &CStr) -> io::Result<()> {
-    link_then_unlink(old, new)
-}
-
 pub fn set_perm(p: &CStr, perm: FilePermissions) -> io::Result<()> {
     cvt_r(|| unsafe { libc::chmod(p.as_ptr(), perm.mode) }).map(|_| ())
 }
@@ -2003,16 +1896,38 @@ pub fn set_perm_nofollow(_p: &CStr, _perm: FilePermissions) -> io::Result<()> {
     Err(crate::io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(not(target_os = "vxworks"))]
+#[cfg(target_os = "android")]
+pub fn set_perm_nofollow(_p: &CStr, _perm: FilePermissions) -> io::Result<()> {
+    // Currently Android seems to be having inconsistent behavior with fchmodat
+    // with `AT_SYMLINK_NOFOLLOW` or openat with `O_NOFOLLOW` + fchmod.
+    // See this issue here mentioning inconsistent behavior on fchmodat:
+    // https://github.com/android/ndk/issues/1258
+    // On the arm-android CI job, using fchmodat with `AT_SYMLINK_NOFOLLOW` +
+    // fallback behavior on a symlink sets the target file's permissions,
+    // which is incorrect behavior.
+    Err(crate::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "vxworks")))]
 pub fn set_perm_nofollow(p: &CStr, perm: FilePermissions) -> io::Result<()> {
-    /// Helper function for fallback open with `O_NOFOLLOW` + `fchmod` behavior. This will
-    /// successfully change the permissions of non-symlinks and fail when there's a symlink.
     #[inline]
+    /// Helper function for fallback open with `O_NOFOLLOW` + `fchmod` behavior
     fn open_and_set_permissions(p: &CStr, perm: FilePermissions) -> io::Result<()> {
         use crate::fs::{OpenOptions, Permissions};
 
         let mut options = OpenOptions::new();
-        options.read(true).nofollow(true);
+        options.read(true);
+
+        // ESP-IDF and Horizon do not support O_NOFOLLOW, so we skip setting it.
+        // Their filesystems do not have symbolic links, so no special handling is required.
+        #[cfg(not(any(target_os = "espidf", target_os = "horizon")))]
+        {
+            #[cfg(not(target_os = "wasi"))]
+            use crate::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "wasi")]
+            use crate::os::wasi::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
 
         // SAFETY: Since this function is called with `with_native_path`
         // and that successfully converted the `&Path` to a `CString`,
@@ -2025,8 +1940,7 @@ pub fn set_perm_nofollow(p: &CStr, perm: FilePermissions) -> io::Result<()> {
     #[allow(unused)]
     let mut res: Result<(), core::io::Error> = Err(crate::io::ErrorKind::Unsupported.into());
 
-    // These platforms support `fchmodat`, so utilize this syscall over `open` + `fchmod`.
-    // We can *not* use this on Android due to <https://github.com/android/ndk/issues/1258>.
+    // These platforms support `fchmodat`, so utilize this syscall over `open` + `fchmod`
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -2035,8 +1949,7 @@ pub fn set_perm_nofollow(p: &CStr, perm: FilePermissions) -> io::Result<()> {
         target_os = "netbsd",
         target_os = "dragonfly",
         target_os = "nto",
-        target_os = "qnx",
-        target_os = "nuttx",
+        target_os = "qnx"
     ))]
     {
         res = cvt_r(|| unsafe {
@@ -2074,14 +1987,6 @@ pub fn set_perm_nofollow(p: &CStr, perm: FilePermissions) -> io::Result<()> {
 
 pub fn rmdir(p: &CStr) -> io::Result<()> {
     cvt(unsafe { libc::rmdir(p.as_ptr()) }).map(|_| ())
-}
-
-pub fn exists(path: &CStr) -> io::Result<bool> {
-    match stat(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 pub fn readlink(c_path: &CStr) -> io::Result<PathBuf> {
@@ -2187,11 +2092,6 @@ pub fn canonicalize(path: &CStr) -> io::Result<PathBuf> {
         libc::free(r as *mut _);
         buf
     })))
-}
-
-fn link_then_unlink(old: &CStr, new: &CStr) -> io::Result<()> {
-    link(old, new)?;
-    unlink(old)
 }
 
 fn open_from(from: &Path) -> io::Result<(crate::fs::File, crate::fs::Metadata)> {
@@ -2624,9 +2524,6 @@ mod remove_dir_impl {
         }
     }
 
-    /// `parent_fd` being `None` indicates that this is the root where we start.
-    /// In that case, `path` will only be deleted if it is a directory.
-    /// When it is `Some`, this will delete anything.
     fn remove_dir_all_recursive(parent_fd: Option<RawFd>, path: &CStr) -> io::Result<()> {
         // try opening as directory
         let fd = match openat_nofollow_dironly(parent_fd, path) {
@@ -2638,8 +2535,7 @@ mod remove_dir_impl {
                     Some(parent_fd) => {
                         cvt(unsafe { unlinkat(parent_fd, path.as_ptr(), 0) }).map(drop)
                     }
-                    // ...unless this was supposed to be the deletion root directory. We don't want
-                    // to delete a file at the root, so we just forward the error.
+                    // ...unless this was supposed to be the deletion root directory
                     None => Err(err),
                 };
             }
@@ -2698,9 +2594,6 @@ mod remove_dir_impl {
         // into symlinks.
         let attr = lstat(p)?;
         if attr.file_type().is_symlink() {
-            // This would error in `remove_dir_all_recursive` as it is not a directory.
-            // We promise to delete directory symlinks, so use `unlink` to do that. On Unix, we
-            // inadvertently also delete symlinks to files.
             super::unlink(p)
         } else {
             remove_dir_all_recursive(None, p)

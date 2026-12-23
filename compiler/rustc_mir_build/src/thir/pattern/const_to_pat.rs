@@ -2,17 +2,20 @@ use core::ops::ControlFlow;
 
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_apfloat::Float;
-use rustc_attr_ir::find_attr;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_errors::{Diag, msg};
 use rustc_hir as hir;
+use rustc_hir::attrs::lang_items::LangItem;
+use rustc_hir::find_attr;
 use rustc_index::Idx;
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_infer::traits::Obligation;
 use rustc_middle::mir::interpret::ErrorHandled;
 use rustc_middle::thir::{FieldPat, Pat, PatKind};
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeSuperVisitable, TypeVisitableExt, TypeVisitor};
+use rustc_middle::ty::consts::ConstExt;
+use rustc_middle::ty::{
+    self, Ty, TyCtxt, TypeSuperVisitable, TypeVisitableExt, TypeVisitor, Unnormalized,
+};
 use rustc_span::def_id::DefId;
 use rustc_span::{DUMMY_SP, Span, span_bug};
 use rustc_trait_selection::error_reporting::traits::ambiguity::{
@@ -49,9 +52,6 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
         match c.kind() {
             ty::ConstKind::Alias(_, alias_const) => convert.alias_to_pat(alias_const, ty),
             ty::ConstKind::Value(value) => convert.valtree_to_pat(value),
-            ty::ConstKind::Error(guard) => {
-                Box::new(Pat { span, ty, kind: PatKind::Error(guard), extra: None })
-            }
             _ => span_bug!(span, "Invalid `ConstKind` for `const_to_pat`: {:?}", c),
         }
     }
@@ -103,6 +103,11 @@ impl<'tcx> ConstToPat<'tcx> {
         // not run yet. However, CTFE itself uses `TypingMode::PostAnalysis` unconditionally even
         // during typeck and not doing so has a lot of (undesirable) fallout (#101478, #119821).
         // As a result we always use a revealed env when resolving the instance to evaluate.
+        //
+        // FIXME: `const_eval_resolve_for_typeck` should probably just modify the env itself
+        // instead of having this logic here
+        let typing_env =
+            self.tcx.erase_and_anonymize_regions(self.typing_env).with_codegen_normalized(self.tcx);
         let alias_const = self.tcx.erase_and_anonymize_regions(alias_const);
 
         let mk_too_generic_err = || {
@@ -116,7 +121,7 @@ impl<'tcx> ConstToPat<'tcx> {
                 {
                     let def_id = self.tcx.hir_enclosing_body_owner(self.id);
                     let generics = self.tcx.generics_of(def_id);
-                    let param = generics.type_param(param_ty, self.tcx);
+                    let param = generics.type_param(*param_ty, self.tcx);
                     let span = self.tcx.def_span(param.def_id);
                     err.span_label(span, "constant depends on this generic parameter");
                     if let Some(ident) = self.tcx.def_ident_span(def_id)
@@ -131,55 +136,79 @@ impl<'tcx> ConstToPat<'tcx> {
             return self.mk_err(err, ty);
         };
 
-        // FIXME(gca_const_items): Use type system normalization instead of CTFE.
-        // See: https://github.com/rust-lang/project-const-generics/issues/105
+        // Under gca_const_items, `alias_const` might be a regular const declared in a trait, but
+        // is `impl`d as a directly represented const. We do not know whether it is here, so we must
+        // use type system normalization for all consts under gca_const_items.
         //
-        // Try to resolve e.g. associated constants to their definition on an impl, and then
-        // evaluate the const.
-        let valtree =
-            match self.tcx.const_eval_resolve_for_typeck(self.typing_env, alias_const, self.span) {
-                Ok(Ok(c)) => c,
-                Err(ErrorHandled::Reported(_, _)) => {
-                    // Let's tell the use where this failing const occurs.
-                    let mut err =
-                        self.tcx.dcx().create_err(CouldNotEvalConstPattern { span: self.span });
-                    // We've emitted an error on the original const, it would be redundant to complain
-                    // on its use as well.
-                    if let ty::ConstKind::Alias(_, alias_const) = self.c.kind()
-                        && let ty::AliasConstKind::Projection { .. }
-                        | ty::AliasConstKind::InherentSelf { .. }
-                        | ty::AliasConstKind::InherentImpl { .. }
-                        | ty::AliasConstKind::Free { .. } = alias_const.kind
-                    {
-                        err.downgrade_to_delayed_bug();
-                    }
-                    return self.mk_err(err, ty);
-                }
-                Err(ErrorHandled::TooGeneric(_)) => {
-                    return mk_too_generic_err();
-                }
-                Ok(Err(bad_ty)) => {
-                    // The pattern cannot be turned into a valtree.
-                    let e = match bad_ty.kind() {
-                        ty::Adt(def, ..) => {
-                            assert!(def.is_union());
-                            self.tcx.dcx().create_err(UnionPattern { span: self.span })
-                        }
-                        ty::FnPtr(..) | ty::RawPtr(..) => {
-                            self.tcx.dcx().create_err(PointerPattern { span: self.span })
-                        }
-                        _ => self.tcx.dcx().create_err(InvalidPattern {
-                            span: self.span,
-                            non_sm_ty: bad_ty,
-                            prefix: bad_ty.prefix_string(self.tcx).to_string(),
-                        }),
-                    };
-                    return self.mk_err(e, ty);
-                }
+        // We probably want to always use type system normalization on stable too, but that would be
+        // a breaking change (in addition to needing significant improvements to diagnostics), so
+        // right now, we limit this to just gca_const_items.
+        //
+        // See: https://github.com/rust-lang/project-const-generics/issues/105
+        let const_value = if self.tcx.features().gca_const_items()
+            || alias_const.kind.is_direct_const(self.tcx)
+        {
+            let Ok(normalize) = self
+                .tcx
+                .try_normalize_erasing_regions(self.typing_env, Unnormalized::new_wip(self.c))
+            else {
+                let err = self.tcx.dcx().create_err(CouldNotEvalConstPattern { span: self.span });
+                return self.mk_err(err, ty);
             };
 
-        // Lower the valtree to a THIR pattern.
-        let const_value = ty::Value { ty, valtree };
+            let ty::ConstKind::Value(value) = normalize.kind() else {
+                let err = self.tcx.dcx().create_err(CouldNotEvalConstPattern { span: self.span });
+                return self.mk_err(err, ty);
+            };
+            value
+        } else {
+            // try to resolve e.g. associated constants to their definition on an impl, and then
+            // evaluate the const.
+            let valtree =
+                match self.tcx.const_eval_resolve_for_typeck(typing_env, alias_const, self.span) {
+                    Ok(Ok(c)) => c,
+                    Err(ErrorHandled::Reported(_, _)) => {
+                        // Let's tell the use where this failing const occurs.
+                        let mut err =
+                            self.tcx.dcx().create_err(CouldNotEvalConstPattern { span: self.span });
+                        // We've emitted an error on the original const, it would be redundant to complain
+                        // on its use as well.
+                        if let ty::ConstKind::Alias(_, alias_const) = self.c.kind()
+                            && let ty::AliasConstKind::Projection { .. }
+                            | ty::AliasConstKind::InherentSelf { .. }
+                            | ty::AliasConstKind::InherentImpl { .. }
+                            | ty::AliasConstKind::Free { .. } = alias_const.kind
+                        {
+                            err.downgrade_to_delayed_bug();
+                        }
+                        return self.mk_err(err, ty);
+                    }
+                    Err(ErrorHandled::TooGeneric(_)) => {
+                        return mk_too_generic_err();
+                    }
+                    Ok(Err(bad_ty)) => {
+                        // The pattern cannot be turned into a valtree.
+                        let e = match bad_ty.kind() {
+                            ty::Adt(def, ..) => {
+                                assert!(def.is_union());
+                                self.tcx.dcx().create_err(UnionPattern { span: self.span })
+                            }
+                            ty::FnPtr(..) | ty::RawPtr(..) => {
+                                self.tcx.dcx().create_err(PointerPattern { span: self.span })
+                            }
+                            _ => self.tcx.dcx().create_err(InvalidPattern {
+                                span: self.span,
+                                non_sm_ty: bad_ty,
+                                prefix: bad_ty.prefix_string(self.tcx).to_string(),
+                            }),
+                        };
+                        return self.mk_err(e, ty);
+                    }
+                };
+
+            // Lower the valtree to a THIR pattern.
+            ty::Value { ty, valtree }
+        };
         if const_value.ty.has_param() {
             return mk_too_generic_err();
         }
@@ -187,9 +216,9 @@ impl<'tcx> ConstToPat<'tcx> {
 
         if !thir_pat.references_error() {
             // Always check for `PartialEq` if we had no other errors yet.
-            if !type_has_partial_eq_impl(self.tcx, self.typing_env, ty).has_impl {
+            if !type_has_partial_eq_impl(self.tcx, typing_env, ty).has_impl {
                 let mut err = self.tcx.dcx().create_err(TypeNotPartialEq { span: self.span, ty });
-                extend_type_not_partial_eq(self.tcx, self.typing_env, ty, &mut err);
+                extend_type_not_partial_eq(self.tcx, typing_env, ty, &mut err);
                 return self.mk_err(err, ty);
             }
         }
@@ -296,12 +325,9 @@ impl<'tcx> ConstToPat<'tcx> {
                         }) => {
                             if let_expr.pat.span == self.span {
                                 // `if let CONST = expr` -> `if CONST == expr`.
-                                let matching_initializer =
-                                    let_expr.init.span.find_ancestor_in_same_ctxt(self.span);
-
-                                matching_initializer.map(|init_span| SuggestEq::ReplaceWithEq {
+                                Some(SuggestEq::ReplaceWithEq {
                                     removal: span.until(self.span),
-                                    eq: self.span.between(init_span),
+                                    eq: self.span.between(let_expr.init.span),
                                     ty,
                                     manual_partialeq_impl,
                                 })
@@ -354,7 +380,7 @@ impl<'tcx> ConstToPat<'tcx> {
                 let (&variant_index, fields) = valtree.to_branch().split_first().unwrap();
                 let variant_index = VariantIdx::from_u32(variant_index.to_leaf().to_u32());
                 PatKind::Variant {
-                    adt_def,
+                    adt_def: *adt_def,
                     args,
                     variant_index,
                     subpatterns: self
@@ -413,11 +439,11 @@ impl<'tcx> ConstToPat<'tcx> {
                         // Lower the valtree to a pattern as the pointee type.
                         // This works because references have the same valtree
                         // representation as their pointee.
-                        subpattern: self.valtree_to_pat(ty::Value { ty: pointee_ty, valtree }),
+                        subpattern: self.valtree_to_pat(ty::Value { ty: *pointee_ty, valtree }),
                     }
                 } else {
                     return self.mk_err(
-                        tcx.dcx().create_err(UnsizedPattern { span, non_sm_ty: pointee_ty }),
+                        tcx.dcx().create_err(UnsizedPattern { span, non_sm_ty: *pointee_ty }),
                         ty,
                     );
                 }
@@ -458,14 +484,7 @@ impl<'tcx> ConstToPat<'tcx> {
             }
         };
 
-        let mut pat = Box::new(Pat { span, ty, kind, extra: None });
-        if matches!(ty.kind(), ty::Array(..) | ty::Slice(_)) {
-            // Record the original constant value on array and slice nodes, so
-            // that match lowering can compare the scrutinee against the whole
-            // constant at once, rather than element by element.
-            pat.extra.get_or_insert_default().expanded_const_value = Some(value);
-        }
-        pat
+        Box::new(Pat { span, ty, kind, extra: None })
     }
 }
 

@@ -12,7 +12,7 @@ use crate::core::compiler::Compiler;
 use crate::core::config::flags::{Color, Subcommand};
 use crate::core::config::toml::pgo::PgoConfig;
 use crate::core::config::{
-    Allocator, CompressDebuginfo, Config, DryRun, RustcLto, SplitDebuginfo, TargetSelection,
+    CompressDebuginfo, Config, DryRun, RustcLto, SplitDebuginfo, TargetSelection,
 };
 use crate::core::session::{CLang, Mode, RemapScheme};
 use crate::utils::build_stamp;
@@ -483,37 +483,12 @@ impl Cargo {
                 None
             };
 
-            // When compiling jemalloc, its configure script unconditionally adds `-g3`, which
-            // unnecessarily causes debuginfo symbols to be present in the resulting jemalloc
-            // library, which then gets statically linked into rustc and various rustc_private tools
-            // that use jemalloc when enabled.
-            // To disable it, we override it by passing -g0 here, which is then passed through by
-            // jemalloc-sys's build script and cc to jemalloc's configure script (..sigh).
-            // We don't expect anyone to ever need debuginfo symbols for *jemalloc* when building
-            // rustc tools, so we do this unconditionally.
-
-            // Note: we do this here, and not in `cc_unhandled_cflags`, so that it only applies
-            // when actually invoking Cargo, and not when building all C/C++ projects (e.g. LLVM
-            // and its tools).
-            let debuginfo_cflag = if builder.config.allocator(target) == Allocator::Jemalloc
-                && matches!(self.mode, Mode::Rustc | Mode::ToolRustcPrivate)
-                && target.contains("linux")
-            {
-                Some("-g0")
-            } else {
-                None
-            };
-
             // Extend `CFLAGS_$TARGET` with our extra flags.
             let env = format!("CFLAGS_{triple_underscored}");
             let mut cflags = builder.cc_unhandled_cflags(target, CLang::C).join(" ");
             if let Some(lto_cflag) = lto_cflag {
                 cflags.push(' ');
                 cflags.push_str(lto_cflag);
-            }
-            if let Some(debuginfo_cflag) = debuginfo_cflag {
-                cflags.push(' ');
-                cflags.push_str(debuginfo_cflag);
             }
             if let Ok(var) = std::env::var(&env) {
                 cflags.push(' ');
@@ -667,7 +642,7 @@ impl Builder<'_> {
 
         // Bootstrap makes a lot of assumptions about the artifacts produced in the target
         // directory. If users override the "build directory" using `build-dir`
-        // (https://doc.rust-lang.org/stable/cargo/reference/config.html#buildbuild-dir), then
+        // (https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#build-dir), then
         // bootstrap couldn't find these artifacts. So we forcefully override that option to our
         // target directory here.
         // In the future, we could attempt to read the build-dir location from Cargo and actually
@@ -748,12 +723,6 @@ impl Builder<'_> {
         }
 
         if cmd_kind == Kind::Doc {
-            // Will be stabilized soon -> let's dogfood it.
-            // No effect on doc output but massive doc-generation time improvements.
-            cargo.arg("-Zrustdoc-mergeable-info");
-
-            // FIXME: remove this directory clearing here, and do it explicitly in individua doc
-            // steps, to reduce dependency on implicit doc output paths.
             let my_out = match mode {
                 // This is the intended out directory for compiler documentation.
                 Mode::Rustc | Mode::ToolRustcPrivate | Mode::ToolBootstrap | Mode::ToolTarget => {
@@ -1051,19 +1020,7 @@ impl Builder<'_> {
         //
         // Only clear out the directory if we're running Cargo on std; otherwise, we
         // should let Cargo take care of things for us (via depdep info)
-        //
-        // When --keep-stage[-std] is passed, two things can happen:
-        // - Either this function is not invoked on `std` at all, because the corresponding Std step
-        //   checks the flag and doesn't invoke Cargo for std at all.
-        // - This function is invoked, in which case it will (most likely) do a no-op stdlib
-        //   rebuild.
-        //
-        // In the second situation, we must ensure that we will not clear the standard library
-        // output directory, otherwise --keep-stage[-std] will of course break.
-        // Note that the compiler stage corresponds to the standard library stage.
-        let keep_previously_built_std = self.config.keep_stage.contains(&compiler.stage)
-            || self.config.keep_stage_std.contains(&compiler.stage);
-        if !self.config.dry_run() && mode == Mode::Std && !keep_previously_built_std {
+        if !self.config.dry_run() && mode == Mode::Std {
             build_stamp::clear_if_dirty(self, &out_dir, &self.rustc(compiler));
         }
 
@@ -1201,6 +1158,7 @@ impl Builder<'_> {
         // Keep this scheme in sync with `rustc_metadata::rmeta::decoder`'s
         // `try_to_translate_virtual_to_real`.
         let trim_paths = |cargo: &mut BootstrapCommand, ws_remap: &str| {
+            cargo.arg("-Ztrim-paths");
             cargo.arg("--config").arg("profile.release.trim-paths='all'");
             cargo.arg("--config").arg("profile.dev.trim-paths='all'");
             // This is an internal contract with cargo.
@@ -1529,14 +1487,18 @@ impl Builder<'_> {
             .unwrap_or(&self.config.rust_rustflags)
             .clone();
 
-        let profile = match (cmd_kind, mode) {
-            // Use the default profile for miri
-            (Kind::Miri | Kind::MiriSetup | Kind::MiriTest, _) => None,
-            // Some std configuration exists in its own profile
-            (_, Mode::Std) => Some("dist"),
-            _ if self.config.rust_optimize.is_release() => Some("release"),
-            _ => Some("dev"),
-        };
+        let profile =
+            if matches!(cmd_kind, Kind::Bench | Kind::Miri | Kind::MiriSetup | Kind::MiriTest) {
+                // Use the default profile for bench/miri
+                None
+            } else {
+                match (mode, self.config.rust_optimize.is_release()) {
+                    // Some std configuration exists in its own profile
+                    (Mode::Std, _) => Some("dist"),
+                    (_, true) => Some("release"),
+                    (_, false) => Some("dev"),
+                }
+            };
 
         Cargo {
             command: cargo,

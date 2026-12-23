@@ -38,7 +38,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                             if needs_retag {
                                 operand = self.codegen_retag_operand(bx, operand, false);
                             }
-                            self.define_local(index, operand);
+                            self.overwrite_local(index, LocalRef::Operand(operand));
                             self.debug_introduce_local(bx, index);
                         }
                         LocalRef::Operand(op) => {
@@ -70,9 +70,6 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             mir::StatementKind::SetDiscriminant { ref place, variant_index } => {
                 self.codegen_place(bx, (**place).as_ref()).codegen_set_discr(bx, variant_index);
             }
-            mir::StatementKind::StorageAlloc(_) => {
-                // This is a no-op in codegen.
-            }
             mir::StatementKind::StorageLive(local) => {
                 if let LocalRef::Place(cg_place) = self.locals[local] {
                     cg_place.storage_live(bx);
@@ -101,7 +98,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 let src_val = self.codegen_operand(bx, src);
                 let count = self.codegen_operand(bx, count).immediate();
 
-                let ty::RawPtr(pointee, _) = dst_val.layout.ty.kind() else {
+                let &ty::RawPtr(pointee, _) = dst_val.layout.ty.kind() else {
                     bug!("expected pointer")
                 };
                 let pointee_layout = bx
@@ -111,7 +108,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 let elem_size = pointee_layout.layout.size().bytes();
                 let bytes = bx.unchecked_sumul(count, bx.const_usize(elem_size));
 
-                let align = pointee_layout.layout.align;
+                let align = pointee_layout.layout.align.abi;
                 let dst = dst_val.immediate();
                 let src = src_val.immediate();
 

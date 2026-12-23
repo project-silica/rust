@@ -189,7 +189,6 @@ pub(crate) struct PathExprCtx<'db> {
     /// Whether this expression occurs in match arm guard position: before the
     /// fat arrow token
     pub(crate) in_match_guard: bool,
-    pub(crate) at_optional_block: bool,
 }
 
 /// Original file ast nodes
@@ -213,8 +212,6 @@ pub(crate) enum TypeLocation {
     TypeBound,
     ImplTarget,
     ImplTrait,
-    /// TypeAnchor trait location e.g. `<Type as $0>`
-    AnchorTrait,
     Other,
 }
 
@@ -246,55 +243,13 @@ impl TypeLocation {
             }
             TypeLocation::AssocConstEq => false,
             TypeLocation::AssocTypeEq => true,
-            TypeLocation::ImplTrait | TypeLocation::AnchorTrait => false,
-
-            TypeLocation::TupleField
-            | TypeLocation::TypeAscription(_)
-            | TypeLocation::GenericArg { .. }
-            | TypeLocation::TypeBound
-            | TypeLocation::ImplTarget
-            | TypeLocation::Other => true,
-        }
-    }
-
-    pub(crate) fn complete_traits(&self) -> bool {
-        match self {
-            TypeLocation::GenericArg { corresponding_param: Some(param), .. } => {
-                matches!(param, ast::GenericParam::TypeParam(_))
-            }
-            TypeLocation::AssocConstEq | TypeLocation::TypeAscription(_) => false,
-
-            TypeLocation::TupleField
-            | TypeLocation::GenericArg { .. }
-            | TypeLocation::AssocTypeEq
-            | TypeLocation::TypeBound
-            | TypeLocation::ImplTarget
-            | TypeLocation::ImplTrait
-            | TypeLocation::AnchorTrait
-            | TypeLocation::Other => true,
+            TypeLocation::ImplTrait => false,
+            _ => true,
         }
     }
 
     pub(crate) fn complete_self_type(&self) -> bool {
         self.complete_types() && !matches!(self, TypeLocation::ImplTarget | TypeLocation::ImplTrait)
-    }
-
-    pub(crate) fn complete_dyn(&self) -> bool {
-        self.complete_types()
-            && !matches!(
-                self,
-                TypeLocation::ImplTarget
-                    | TypeLocation::ImplTrait
-                    | TypeLocation::TypeBound
-                    | TypeLocation::TypeAscription(_)
-            )
-    }
-
-    pub(crate) fn complete_traits_only(&self) -> bool {
-        matches!(
-            self,
-            TypeLocation::ImplTrait | TypeLocation::AnchorTrait | TypeLocation::TypeBound
-        )
     }
 }
 
@@ -532,7 +487,11 @@ pub(crate) struct CompletionContext<'a, 'db> {
     // FIXME: This should probably be the crate of the current token?
     pub(crate) edition: Edition,
 
-    pub(crate) expected: ExpectedInfo<'db>,
+    /// The expected name of what we are completing.
+    /// This is usually the parameter name of the function argument we are completing.
+    pub(crate) expected_name: Option<NameOrNameRef>,
+    /// The expected type of what we are completing.
+    pub(crate) expected_type: Option<Type<'db>>,
 
     pub(crate) qualifier_ctx: QualifierCtx,
 
@@ -559,18 +518,6 @@ pub(crate) struct CompletionContext<'a, 'db> {
 
     /// Whether and how to complete semicolon for unit-returning functions.
     pub(crate) complete_semicolon: CompleteSemicolon,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct ExpectedInfo<'db> {
-    /// The expected type of what we are completing.
-    pub(crate) ty: Option<Type<'db>>,
-    /// If `refs_level > 0`, exists `&...place`, if `refs_level < 0`, exists `*...place`
-    pub(crate) refs_level: i32,
-    /// The expected name of what we are completing.
-    /// This is usually the parameter name of the function argument we are completing.
-    pub(crate) name: Option<NameOrNameRef>,
-    pub(crate) func: Option<hir::Callable<'db>>,
 }
 
 #[derive(Debug)]
@@ -791,7 +738,7 @@ impl<'db> CompletionContext<'_, 'db> {
         self.scope
             .generic_def()
             .and_then(|def| ty.try_rebase_into_owner(self.db, def))
-            .unwrap_or_else(|| ty.instantiate_with_errors(self.db))
+            .unwrap_or_else(|| ty.instantiate_with_errors())
     }
 }
 
@@ -845,14 +792,19 @@ impl<'a, 'db> CompletionContext<'a, 'db> {
             }
         }
 
-        let AnalysisResult { analysis, expected, qualifier_ctx, token, original_offset } =
-            expand_and_analyze(
-                &sema,
-                InFile::new(editioned_file_id.into(), original_file.syntax().clone()),
-                file_with_fake_ident.syntax().clone(),
-                offset,
-                &original_token,
-            )?;
+        let AnalysisResult {
+            analysis,
+            expected: (expected_type, expected_name),
+            qualifier_ctx,
+            token,
+            original_offset,
+        } = expand_and_analyze(
+            &sema,
+            InFile::new(editioned_file_id.into(), original_file.syntax().clone()),
+            file_with_fake_ident.syntax().clone(),
+            offset,
+            &original_token,
+        )?;
 
         // adjust for macro input, this still fails if there is no token written yet
         let scope = sema.scope_at_offset(&token.parent()?, original_offset)?;
@@ -910,8 +862,8 @@ impl<'a, 'db> CompletionContext<'a, 'db> {
         let exclude_subitems = exclude_flyimport
             .iter()
             .flat_map(|it| match it {
-                (ModuleDef::Module(exclude_module), AutoImportExclusionType::SubItems) => {
-                    exclude_module.scope(db, Some(module))
+                (ModuleDef::Module(module), AutoImportExclusionType::SubItems) => {
+                    module.scope(db, None)
                 }
                 _ => vec![],
             })
@@ -981,7 +933,8 @@ impl<'a, 'db> CompletionContext<'a, 'db> {
             containing_function,
             is_nightly,
             edition,
-            expected,
+            expected_name,
+            expected_type,
             qualifier_ctx,
             locals,
             depth_from_crate_root,

@@ -13,12 +13,12 @@
 
 use std::time::Instant;
 
-use rustc_attr_ir::Linkage;
 use rustc_codegen_ssa::ModuleCodegen;
 use rustc_codegen_ssa::base::maybe_create_entry_wrapper;
 use rustc_codegen_ssa::mono_item::MonoItemExt;
 use rustc_codegen_ssa::traits::*;
 use rustc_data_structures::small_c_str::SmallCStr;
+use rustc_hir::attrs::Linkage;
 use rustc_middle::dep_graph;
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrs, SanitizerFnAttrs};
 use rustc_middle::mono::Visibility;
@@ -34,14 +34,14 @@ use crate::llvm::{self, Value};
 use crate::{ModuleLlvm, attributes};
 
 pub(crate) struct ValueIter<'ll> {
-    cur: Option<Value<'ll>>,
-    step: unsafe extern "C" fn(Value<'ll>) -> Option<Value<'ll>>,
+    cur: Option<&'ll Value>,
+    step: unsafe extern "C" fn(&'ll Value) -> Option<&'ll Value>,
 }
 
 impl<'ll> Iterator for ValueIter<'ll> {
-    type Item = Value<'ll>;
+    type Item = &'ll Value;
 
-    fn next(&mut self) -> Option<Value<'ll>> {
+    fn next(&mut self) -> Option<&'ll Value> {
         let old = self.cur;
         if let Some(old) = old {
             self.cur = unsafe { (self.step)(old) };
@@ -50,11 +50,11 @@ impl<'ll> Iterator for ValueIter<'ll> {
     }
 }
 
-pub(crate) fn iter_globals<'ll>(llmod: llvm::Module<'ll>) -> ValueIter<'ll> {
+pub(crate) fn iter_globals(llmod: &llvm::Module) -> ValueIter<'_> {
     unsafe { ValueIter { cur: llvm::LLVMGetFirstGlobal(llmod), step: llvm::LLVMGetNextGlobal } }
 }
 
-pub(crate) fn iter_global_aliases<'ll>(llmod: llvm::Module<'ll>) -> ValueIter<'ll> {
+pub(crate) fn iter_global_aliases(llmod: &llvm::Module) -> ValueIter<'_> {
     unsafe {
         ValueIter { cur: llvm::LLVMGetFirstGlobalAlias(llmod), step: llvm::LLVMGetNextGlobalAlias }
     }
@@ -93,8 +93,8 @@ pub(crate) fn compile_codegen_unit(
             });
         // Instantiate monomorphizations without filling out definitions yet...
         let llvm_module = ModuleLlvm::new(tcx, cgu_name.as_str());
-        llvm_module.with_module_refs(|module_refs| {
-            let mut cx = CodegenCx::new(tcx, cgu, module_refs, needs_bitcode);
+        {
+            let mut cx = CodegenCx::new(tcx, cgu, &llvm_module, needs_bitcode);
 
             // Declare and store globals shared by all offload kernels
             //
@@ -102,8 +102,13 @@ pub(crate) fn compile_codegen_unit(
             // They are necessary for correct offload execution. We do this here to simplify the
             // `offload` intrinsic, avoiding the need for tracking whether it's the first
             // intrinsic call or not.
-            let has_host_offload =
-                cx.sess().opts.unstable_opts.offload.iter().any(|o| matches!(o, Offload::Host));
+            let has_host_offload = cx
+                .sess()
+                .opts
+                .unstable_opts
+                .offload
+                .iter()
+                .any(|o| matches!(o, Offload::Host(_) | Offload::Test));
             if has_host_offload && !cx.sess().target.is_like_gpu {
                 cx.offload_globals.replace(Some(OffloadGlobals::declare(&cx)));
             }
@@ -208,7 +213,7 @@ pub(crate) fn compile_codegen_unit(
             if cx.sess().opts.debuginfo != DebugInfo::None {
                 cx.debuginfo_finalize();
             }
-        });
+        }
 
         ModuleCodegen::new_regular(cgu_name.to_string(), llvm_module)
     }
@@ -216,7 +221,7 @@ pub(crate) fn compile_codegen_unit(
     (module, cost)
 }
 
-pub(crate) fn set_link_section<'ll>(llval: Value<'ll>, attrs: &CodegenFnAttrs) {
+pub(crate) fn set_link_section(llval: &Value, attrs: &CodegenFnAttrs) {
     let Some(sect) = attrs.link_section else { return };
     let buf = SmallCStr::new(sect.as_str());
     llvm::set_section(llval, &buf);
@@ -232,6 +237,7 @@ pub(crate) fn linkage_to_llvm(linkage: Linkage) -> llvm::Linkage {
         Linkage::WeakODR => llvm::Linkage::WeakODRLinkage,
         Linkage::Internal => llvm::Linkage::InternalLinkage,
         Linkage::ExternalWeak => llvm::Linkage::ExternalWeakLinkage,
+        Linkage::Common => llvm::Linkage::CommonLinkage,
     }
 }
 
@@ -243,7 +249,7 @@ pub(crate) fn visibility_to_llvm(linkage: Visibility) -> llvm::Visibility {
     }
 }
 
-pub(crate) fn set_variable_sanitizer_attrs<'ll>(llval: Value<'ll>, attrs: &CodegenFnAttrs) {
+pub(crate) fn set_variable_sanitizer_attrs(llval: &Value, attrs: &CodegenFnAttrs) {
     if attrs.sanitizers.disabled.contains(SanitizerSet::ADDRESS)
         || attrs.sanitizers.disabled.contains(SanitizerSet::KERNELADDRESS)
     {

@@ -1,9 +1,11 @@
-// Make sure `#[expect]` on an item with a derive is fulfilled when the lint is only emitted on the
-// item itself, and not also on the derived impl, which reuses the lifetime spans of the input.
+// FIXME: Bring back duplication of the `#[expect]` attribute when deriving.
+//
+// Make sure we properly copy the `#[expect]` attr to the derived code and that no
+// unfulfilled expectations are trigerred.
 //
 // See <https://github.com/rust-lang/rust/issues/150553> for rational.
 
-//@ check-pass
+//@ check-fail
 
 #![deny(redundant_lifetimes)]
 
@@ -12,6 +14,7 @@ use std::fmt::Debug;
 #[derive(Debug)]
 #[expect(redundant_lifetimes)]
 pub struct RefWrapper<'a, T>
+//~^ ERROR redundant_lifetimes
 where
     'a: 'static,
     T: Debug,

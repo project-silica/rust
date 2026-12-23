@@ -1,8 +1,8 @@
-use rustc_abi::{Align, BackendRepr, CVariadicStatus, FieldIdx, Float, Primitive, WrappingRange};
+use rustc_abi::{Align, FieldIdx, WrappingRange};
 use rustc_middle::mir::SourceInfo;
-use rustc_middle::ty::{self, Intrinsic, Ty, TyCtxt};
+use rustc_middle::ty::consts::ConstExt;
+use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_session::config::OptLevel;
-use rustc_session::diagnostics::feature_err;
 use rustc_span::{ErrorGuaranteed, bug, span_bug, sym};
 use rustc_target::spec::Arch;
 
@@ -26,7 +26,7 @@ fn copy_intrinsic<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 ) {
     let layout = bx.layout_of(ty);
     let size = layout.size;
-    let align = layout.align;
+    let align = layout.align.abi;
     let size = bx.unchecked_sumul(bx.const_usize(size.bytes()), count);
     let flags = if volatile { MemFlags::VOLATILE } else { MemFlags::empty() };
     if allow_overlap {
@@ -46,7 +46,7 @@ fn memset_intrinsic<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 ) {
     let layout = bx.layout_of(ty);
     let size = layout.size;
-    let align = layout.align;
+    let align = layout.align.abi;
     let size = bx.mul(bx.const_usize(size.bytes()), count);
     let flags = if volatile { MemFlags::VOLATILE } else { MemFlags::empty() };
     bx.memset(dst, val, size, align, flags);
@@ -76,26 +76,8 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
 
         let span = source_info.span;
 
-        let name = bx.tcx().intrinsic(instance.def_id()).unwrap().name;
+        let name = bx.tcx().item_name(instance.def_id());
         let fn_args = instance.args;
-
-        let check_value = |op: OperandValue<<Bx as BackendTypes>::Value>| {
-            debug_assert!(
-                op.is_expected_variant_for_type(result_layout),
-                "[{name:?}] Value {op:?} is wrong for type {result_layout:?}",
-            );
-        };
-
-        let Intrinsic::Rustc(name) = name else {
-            // Backend intrinsics go directly to the backend.
-            let result =
-                bx.codegen_intrinsic_call(instance, args, result_layout, result_place, span);
-
-            if let IntrinsicResult::Operand(op) = result {
-                check_value(op);
-            }
-            return result;
-        };
 
         // If we're swapping something that's *not* an `OperandValue::Ref`,
         // then we can do it directly and avoid the alloca.
@@ -113,7 +95,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 // into the (unoptimized) direct swapping implementation, so we disable it.
                 || bx.sess().target.arch == Arch::SpirV
             {
-                let align = pointee_layout.align;
+                let align = pointee_layout.align.abi;
                 let x_place = args[0].val.deref(align);
                 let y_place = args[1].val.deref(align);
                 bx.typed_place_swap(x_place, y_place, pointee_layout);
@@ -122,16 +104,12 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         }
 
         let invalid_monomorphization_int_type = |ty| -> ErrorGuaranteed {
-            bx.tcx().dcx().emit_err(InvalidMonomorphization::BasicIntegerType {
-                span,
-                name: Intrinsic::Rustc(name),
-                ty,
-            })
+            bx.tcx().dcx().emit_err(InvalidMonomorphization::BasicIntegerType { span, name, ty })
         };
         let invalid_monomorphization_int_or_ptr_type = |ty| -> ErrorGuaranteed {
             bx.tcx().dcx().emit_err(InvalidMonomorphization::BasicIntegerOrPtrType {
                 span,
-                name: Intrinsic::Rustc(name),
+                name,
                 ty,
             })
         };
@@ -143,13 +121,11 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
 
         if args.is_empty() {
             match name {
-                sym::abort_immediate
+                sym::abort
                 | sym::unreachable
                 | sym::cold_path
                 | sym::gpu_launch_sized_workgroup_mem
                 | sym::breakpoint
-                | sym::resumable_breakpoint
-                | sym::codeview_annotation
                 | sym::amdgpu_dispatch_ptr
                 | sym::assert_zero_valid
                 | sym::assert_mem_uninitialized_valid
@@ -176,8 +152,8 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         }
 
         let op_val: OperandValue<_> = match name {
-            sym::abort_immediate => {
-                bx.abort_immediate();
+            sym::abort => {
+                bx.abort();
                 OperandValue::ZeroSized
             }
 
@@ -205,7 +181,11 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     sym::vtable_align => ty::COMMON_VTABLE_ENTRIES_ALIGN,
                     _ => bug!(),
                 };
-                let value = meth::VirtualIndex::from_index(idx).get_usize(bx, vtable);
+                let value = meth::VirtualIndex::from_index(idx).get_usize(
+                    bx,
+                    vtable,
+                    instance.ty(bx.tcx(), bx.typing_env()),
+                );
                 match name {
                     // Size is always <= isize::MAX.
                     sym::vtable_size => {
@@ -227,7 +207,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 let layout = bx.layout_of(ty);
                 let ptr = args[0].immediate();
                 let offset = args[1].immediate();
-                OperandValue::Immediate(bx.gep(layout.size, ptr, offset))
+                OperandValue::Immediate(bx.gep(bx.backend_type(layout), ptr, &[offset]))
             }
             sym::copy => {
                 copy_intrinsic(
@@ -308,12 +288,10 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                         bx.exactudiv(args[0].immediate(), args[1].immediate())
                     }),
                     None => {
-                        let err =
-                            bx.tcx().dcx().emit_err(InvalidMonomorphization::BasicIntegerType {
-                                span,
-                                name: Intrinsic::Rustc(name),
-                                ty,
-                            });
+                        let err = bx
+                            .tcx()
+                            .dcx()
+                            .emit_err(InvalidMonomorphization::BasicIntegerType { span, name, ty });
                         return IntrinsicResult::Err(err);
                     }
                 }
@@ -332,7 +310,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                         let err =
                             bx.tcx().dcx().emit_err(InvalidMonomorphization::BasicFloatType {
                                 span,
-                                name: Intrinsic::Rustc(name),
+                                name,
                                 ty: args[0].layout.ty,
                             });
                         return IntrinsicResult::Err(err);
@@ -365,7 +343,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 None => {
                     let err = bx.tcx().dcx().emit_err(InvalidMonomorphization::BasicFloatType {
                         span,
-                        name: Intrinsic::Rustc(name),
+                        name,
                         ty: args[0].layout.ty,
                     });
                     return IntrinsicResult::Err(err);
@@ -615,92 +593,9 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 })
             }
 
-            sym::ptr_mask => {
-                OperandValue::Immediate(bx.ptr_mask(args[0].immediate(), args[1].immediate()))
-            }
-
             sym::cold_path => {
                 // This is a no-op. The intrinsic is just a hint to the optimizer.
                 OperandValue::ZeroSized
-            }
-
-            sym::va_arg => {
-                let target = &bx.tcx().sess.target;
-                let stability = target.supports_c_variadic_definitions();
-                if let CVariadicStatus::Unstable { feature } = stability
-                    && !bx.tcx().features().enabled(feature)
-                {
-                    let msg = "C-variadic function definitions on this target are unstable";
-                    feature_err(bx.sess(), feature, span, msg).emit();
-                }
-
-                'blk: {
-                    // The backend_repr of x87_f80 is not a scalar, so it needs special-casing.
-                    if result_layout.is_x87_f80(bx) {
-                        break 'blk;
-                    }
-
-                    let BackendRepr::Scalar(scalar) = result_layout.backend_repr else {
-                        bug!("the va_arg intrinsic does not support non-scalar types")
-                    };
-
-                    // We reject types that would never be passed as varargs in C because
-                    // they get promoted to a larger type, specifically integers smaller than
-                    // c_int and float type smaller than c_double.
-                    match scalar.primitive() {
-                        Primitive::Pointer(_) => {
-                            // Pointers are always OK.
-                        }
-                        Primitive::Bool => {
-                            let target_c_int = bx.sess().target.options.c_int;
-                            // Smaller integer types are automatically promoted and `va_arg`
-                            // should not be called on them.
-                            bug!(
-                                "va_arg got i1 but needs at least c_int (an {})",
-                                target_c_int.int_ty_str(),
-                            );
-                        }
-                        Primitive::Int(integer, _) => {
-                            let target_c_int = bx.sess().target.options.c_int;
-                            if integer < target_c_int {
-                                // Smaller integer types are automatically promoted and `va_arg`
-                                // should not be called on them.
-                                bug!(
-                                    "va_arg got {} but needs at least c_int (an {})",
-                                    integer.int_ty_str(),
-                                    target_c_int.int_ty_str(),
-                                );
-                            }
-                        }
-                        Primitive::Float(Float::F16) => {
-                            bug!("the va_arg intrinsic does not support `f16`")
-                        }
-                        Primitive::Float(Float::F16B) => {
-                            bug!("the va_arg intrinsic does not support `f16b`")
-                        }
-                        Primitive::Float(Float::F32) => {
-                            // c_double is actually f32 on avr.
-                            if bx.sess().target.arch != Arch::Avr {
-                                bug!("the va_arg intrinsic does not support `f32` on this target")
-                            }
-                        }
-                        Primitive::Float(Float::F64) => {
-                            // 64-bit floats are always OK.
-                        }
-                        Primitive::Float(Float::F128) => {
-                            // Supported on some targets, especially where long double is IEEE f128.
-                        }
-                        Primitive::Float(Float::PpcF128) => {
-                            // Supported on powerpc and powerpc64 targets.
-                        }
-                        Primitive::Float(Float::X87F80) => {
-                            // The user-facing x87_f80 type is accepted above.
-                            bug!("the va_arg intrinsic does not support `x87_f80_raw`")
-                        }
-                    }
-                }
-
-                return super::va_arg::emit_va_arg(bx, args[0], result_layout, result_place);
             }
 
             _ => {
@@ -715,7 +610,10 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             }
         };
 
-        check_value(op_val);
+        debug_assert!(
+            op_val.is_expected_variant_for_type(result_layout),
+            "[{name:?}] Value {op_val:?} is wrong for type {result_layout:?}",
+        );
 
         IntrinsicResult::Operand(op_val)
     }

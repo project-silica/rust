@@ -16,9 +16,7 @@ use rustc_errors::{
     pluralize,
 };
 use rustc_span::symbol::used_keywords;
-use rustc_span::{
-    BytePos, DUMMY_SP, Ident, ParentlessSpan, Span, SpanSnippetError, Spanned, Symbol, kw, sym,
-};
+use rustc_span::{BytePos, DUMMY_SP, Ident, Span, SpanSnippetError, Spanned, Symbol, kw, sym};
 use thin_vec::{ThinVec, thin_vec};
 use tracing::{debug, trace};
 
@@ -61,7 +59,6 @@ pub(super) fn dummy_arg(ident: Ident, guar: ErrorGuaranteed) -> Param {
         span: ident.span,
         ty: Box::new(ty),
         is_placeholder: false,
-        has_const_keyword: false,
     }
 }
 
@@ -129,15 +126,18 @@ pub enum AttemptLocalParseRecovery {
 }
 
 impl AttemptLocalParseRecovery {
-    pub(super) fn yes(&self, p: &Parser<'_>) -> bool {
+    pub(super) fn yes(&self) -> bool {
         match self {
-            AttemptLocalParseRecovery::Yes => p.may_recover(),
+            AttemptLocalParseRecovery::Yes => true,
             AttemptLocalParseRecovery::No => false,
         }
     }
 
-    pub(super) fn no(&self, p: &Parser<'_>) -> bool {
-        !self.yes(p)
+    pub(super) fn no(&self) -> bool {
+        match self {
+            AttemptLocalParseRecovery::Yes => false,
+            AttemptLocalParseRecovery::No => true,
+        }
     }
 }
 
@@ -243,18 +243,17 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let suggest_remove_comma = if self.token == token::Comma
-            && let Some(ident) = self.look_ahead(1, Token::ident)
-        {
-            if recover {
-                self.bump();
-                recovered_ident = Some(ident);
-            };
+        let suggest_remove_comma =
+            if self.token == token::Comma && self.look_ahead(1, |t| t.is_ident()) {
+                if recover {
+                    self.bump();
+                    recovered_ident = self.ident_or_err(false).ok();
+                };
 
-            Some(SuggRemoveComma { span: bad_token.span })
-        } else {
-            None
-        };
+                Some(SuggRemoveComma { span: bad_token.span })
+            } else {
+                None
+            };
 
         let help_cannot_start_number = self.is_lit_bad_ident().map(|(len, valid_portion)| {
             let (invalid, valid) = self.token.span.split_at(len as u32);
@@ -1143,13 +1142,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn recover_missing_turbofish_for_lifetimes(&self, lt_span: Span) {
-        self.dcx().emit_err(crate::diagnostics::MissingTurbofishForLifetime {
-            span: lt_span,
-            suggest_turbofish: lt_span.shrink_to_lo(),
-        });
-    }
-
     /// When writing a turbofish with multiple type parameters missing the leading `::`, we will
     /// encounter a parse error when encountering the first `,`.
     pub(super) fn check_mistyped_turbofish_with_multiple_type_params(
@@ -1437,18 +1429,6 @@ impl<'a> Parser<'a> {
                             // All we know is that this is `foo < bar >` and *nothing* else. Try to
                             // be helpful, but don't attempt to recover.
                             err.help_turbofish = true;
-                        } else if op.node == BinOpKind::Lt
-                            && matches!(l1.kind, ExprKind::Path(..))
-                            && !self.token.can_begin_expr()
-                        {
-                            // `foo < 1 >` with no operand after the `>` can't be a comparison.
-                            //
-                            // The `op.node == BinOpKind::Lt` check is required here, not redundant.
-                            // The enclosing `if` is `op == Lt && outer_op == Lt || outer_op == Gt`,
-                            // and `&&` binds tighter than `||`, so this branch is also reached when
-                            // `outer_op` is `>` regardless of `op`. Without the check, `a > 1 >` and
-                            // `a >= 1 >` would also get the turbofish help, which only fits `<`.
-                            err.help_turbofish = true;
                         }
 
                         // If it looks like a genuine attempt to chain operators (as opposed to a
@@ -1581,8 +1561,8 @@ impl<'a> Parser<'a> {
         self.bump(); // `+`
         let _bounds = self.parse_generic_bounds()?;
         let sub = match &ty.kind {
-            TyKind::Ref(_lifetime, inner_ty, _) => {
-                let lo = inner_ty.span.shrink_to_lo();
+            TyKind::Ref(_lifetime, mut_ty) => {
+                let lo = mut_ty.ty.span.shrink_to_lo();
                 let hi = self.prev_token.span.shrink_to_hi();
                 BadTypePlusSub::AddParen { suggestion: AddParen { lo, hi } }
             }
@@ -2022,12 +2002,11 @@ impl<'a> Parser<'a> {
     ) -> Option<Ident> {
         // If we find a pattern followed by an identifier, it could be an (incorrect)
         // C-style parameter declaration.
-        if let Some((ident, kind)) = self.token.ident()
-            && (ident.name == kw::SelfLower || !token::ident_of_kind_is_reserved(ident, kind))
+        if self.check_ident()
             && self.look_ahead(1, |t| *t == token::Comma || *t == token::CloseParen)
         {
             // `fn foo(String s) {}`
-            self.bump(); // ident
+            let ident = self.parse_ident_common(true).unwrap();
             let span = pat.span.with_hi(ident.span.hi());
 
             err.span_suggestion_verbose(
@@ -2255,11 +2234,9 @@ impl<'a> Parser<'a> {
             ),
         };
         let mut err = self.dcx().struct_span_err(span, msg);
-        let sp = ParentlessSpan::new(self.psess.source_map().start_point(self.token.span));
-        if let Some((sp, op)) =
-            self.psess.complete_stmt_exprs_before_bin_op_lookalike.borrow().get(&sp)
-        {
-            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp, op.article(), op.name()));
+        let sp = self.psess.source_map().start_point(self.token.span);
+        if let Some(sp) = self.psess.ambiguous_block_expr_parse.borrow().get(&sp) {
+            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp));
         }
         err.span_label(span, "expected expression");
         err
@@ -2307,44 +2284,6 @@ impl<'a> Parser<'a> {
                 seen_inputs.insert(ident);
             }
         }
-    }
-
-    /// Handle encountering a lifetime in a generic argument list that is not
-    /// followed by a `,` or `>`.
-    /// We emit an error and check if the lifetime is followed by a type
-    /// in, e.g. `Foo<'a T>`.
-    /// In this case, it is likely the user meant either `Foo<&'a T>` or `Foo<'a, T>`.
-    /// We give both suggestions, then emit an error. Note that we do not try to recover,
-    /// since we cannot know which of the two suggestions is correct and emitting either
-    /// of the two types could cause confusing errors further on.
-    pub(super) fn handle_lifetime_arg_preceding_type(&mut self, span: Span) -> PResult<'a, ()> {
-        let snapshot = self.create_snapshot_for_diagnostic();
-        let (mutbl, ty) = self.parse_ref_ty_no_leading_ampersand();
-        self.restore_snapshot(snapshot);
-        if ty.is_none() {
-            // The lifetime is not followed by a type, do nothing.
-            return Ok(());
-        }
-        // If we find `'a mut T`, suggesting to add a comma is wrong.
-        let suggest_comma = mutbl.is_not();
-        // Add `>` to the list of expected tokens.
-        self.check(exp!(Gt));
-        let mut err = self.unexpected().unwrap_err();
-        err.span_suggestion_verbose(
-            span.shrink_to_lo(),
-            "you might have meant to write a reference type here",
-            "&",
-            Applicability::MaybeIncorrect,
-        );
-        if suggest_comma {
-            err.span_suggestion_verbose(
-                span.shrink_to_hi(),
-                "use a comma to separate type parameters",
-                ",",
-                Applicability::MaybeIncorrect,
-            );
-        }
-        Err(err)
     }
 
     /// Handle encountering a symbol in a generic argument list that is not a `,` or `>`. In this
@@ -2766,9 +2705,8 @@ impl<'a> Parser<'a> {
         // parentheses in what should have been a tuple pattern; return a
         // suggestion-enhanced error here rather than choking on the comma later.
         let comma_span = self.token.span;
-        let mut comma_spans = vec![comma_span];
         self.bump();
-        if let Err(err) = self.skip_pat_list(&mut comma_spans) {
+        if let Err(err) = self.skip_pat_list() {
             // We didn't expect this to work anyway; we just wanted to advance to the
             // end of the comma-sequence so we know the span to suggest parenthesizing.
             err.cancel();
@@ -2787,9 +2725,10 @@ impl<'a> Parser<'a> {
             Applicability::MachineApplicable,
         );
         if let CommaRecoveryMode::EitherTupleOrPipe = rt {
-            err.multipart_suggestion(
+            err.span_suggestion_verbose(
+                comma_span,
                 "...or a vertical bar to match on alternatives",
-                comma_spans.into_iter().map(|span| (span, " |".to_string())).collect(),
+                " |",
                 Applicability::MachineApplicable,
             );
         }
@@ -2972,13 +2911,12 @@ impl<'a> Parser<'a> {
 
     /// Parse and throw away a parenthesized comma separated
     /// sequence of patterns until `)` is reached.
-    fn skip_pat_list(&mut self, comma_spans: &mut Vec<Span>) -> PResult<'a, ()> {
+    fn skip_pat_list(&mut self) -> PResult<'a, ()> {
         while !self.check(exp!(CloseParen)) {
             self.parse_pat_no_top_alt(None, None)?;
             if !self.eat(exp!(Comma)) {
                 return Ok(());
             }
-            comma_spans.push(self.prev_token.span);
         }
         Ok(())
     }

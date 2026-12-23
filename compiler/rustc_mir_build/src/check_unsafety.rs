@@ -2,11 +2,10 @@ use std::borrow::Cow;
 use std::mem;
 
 use rustc_ast::AsmMacro;
-use rustc_attr_ir::find_attr;
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::DiagArgValue;
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def::DefKind;
-use rustc_hir::{self as hir, BindingMode, ByRef, HirId, Mutability};
+use rustc_hir::{self as hir, BindingMode, ByRef, HirId, Mutability, find_attr};
 use rustc_lint_defs::builtin::{DEPRECATED_SAFE_2024, UNSAFE_OP_IN_UNSAFE_FN, UNUSED_UNSAFE};
 use rustc_middle::middle::codegen_fn_attrs::{TargetFeature, TargetFeatureKind};
 use rustc_middle::thir::visit::Visitor;
@@ -411,19 +410,22 @@ impl<'a, 'tcx> Visitor<'a, 'tcx> for UnsafetyVisitor<'a, 'tcx> {
             }
             ExprKind::Call { fun, ty: _, args: _, from_hir_call: _, fn_span: _ } => {
                 let fn_ty = self.thir[fun].ty;
-                let safety = fn_ty.fn_sig_safety(self.tcx);
-                let (callee_features, safe_target_features): (&[_], _) = match fn_ty.kind() {
+                let sig = fn_ty.fn_sig(self.tcx);
+                let (callee_features, safe_target_features): (&[_], _) = match *fn_ty.kind() {
                     ty::FnDef(func_id, ..) => {
                         let cg_attrs = self.tcx.codegen_fn_attrs(func_id);
                         (&cg_attrs.target_features, cg_attrs.safe_target_features)
                     }
                     _ => (&[], false),
                 };
-                if safety.is_unsafe() && !safe_target_features {
-                    let func_id =
-                        if let ty::FnDef(func_id, _) = fn_ty.kind() { Some(func_id) } else { None };
+                if sig.safety().is_unsafe() && !safe_target_features {
+                    let func_id = if let ty::FnDef(func_id, _) = fn_ty.kind() {
+                        Some(*func_id)
+                    } else {
+                        None
+                    };
                     self.requires_unsafe(expr.span, CallToUnsafeFunction(func_id));
-                } else if let ty::FnDef(func_did, _) = fn_ty.kind() {
+                } else if let &ty::FnDef(func_did, _) = fn_ty.kind() {
                     if !self
                         .tcx
                         .is_target_feature_call_safe(callee_features, self.body_target_features)
@@ -443,7 +445,7 @@ impl<'a, 'tcx> Visitor<'a, 'tcx> for UnsafetyVisitor<'a, 'tcx> {
                         let build_enabled = self
                             .tcx
                             .sess
-                            .rust_target_features
+                            .internal_target_features
                             .iter()
                             .copied()
                             .filter(|feature| missing.contains(feature))
@@ -1088,7 +1090,7 @@ pub(crate) fn check_unsafety(tcx: TyCtxt<'_>, def: LocalDefId) {
         body_target_features,
         assignment_info: None,
         in_union_destructure: false,
-        typing_env: ty::TypingEnv::post_typeck_through_borrowck_for_mir_build(tcx, def),
+        typing_env: ty::TypingEnv::post_typeck_until_borrowck_for_mir_build(tcx, def),
         inside_adt: false,
         warnings: &mut warnings,
         suggest_unsafe_block: true,
@@ -1102,7 +1104,7 @@ pub(crate) fn check_unsafety(tcx: TyCtxt<'_>, def: LocalDefId) {
     // Visit the body.
     visitor.visit_expr(&thir[expr]);
 
-    warnings.sort_by_key(|w| w.block_span.lo_hi());
+    warnings.sort_by_key(|w| w.block_span);
     for UnusedUnsafeWarning { hir_id, block_span, enclosing_unsafe } in warnings {
         let block_span = tcx.sess.source_map().guess_head_span(block_span);
         tcx.emit_node_span_lint(

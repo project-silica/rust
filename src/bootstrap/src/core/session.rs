@@ -63,7 +63,6 @@ pub(crate) struct Session {
     pub(crate) ar: HashMap<TargetSelection, PathBuf>,
     pub(crate) ranlib: HashMap<TargetSelection, PathBuf>,
     pub(crate) wasi_sdk_path: Option<PathBuf>,
-    pub(crate) qtee_sdk_path: Option<PathBuf>,
 
     // Miscellaneous
     // allow bidirectional lookups: both name -> path and path -> name
@@ -90,14 +89,10 @@ impl Deref for Session {
 /// When building Rust various objects are handled differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DependencyType {
-    /// proc-macros compiled for the host.
-    HostProcMacro,
+    /// Libraries originating from proc-macros.
+    Host,
     /// Typical Rust libraries.
-    /// Can include cross-compiled proc-macros.
-    Target {
-        /// Is this dependency a proc macro?
-        proc_macro: bool,
-    },
+    Target,
     /// Non Rust libraries and objects shipped to ease usage of certain targets.
     TargetSelfContained,
 }
@@ -391,7 +386,6 @@ impl Session {
             ar: HashMap::new(),
             ranlib: HashMap::new(),
             wasi_sdk_path: env::var_os("WASI_SDK_PATH").map(PathBuf::from),
-            qtee_sdk_path: env::var_os("QTEE_SDK_PATH").map(PathBuf::from),
             crates: HashMap::new(),
             crate_paths: HashMap::new(),
             is_sudo,
@@ -565,7 +559,9 @@ impl Session {
     #[cfg_attr(feature = "tracing", instrument(level = "debug", name = "Session::build", skip_all))]
     pub(crate) fn build(&mut self) {
         trace!("setting up job management");
-        crate::utils::job::setup(self);
+        unsafe {
+            crate::utils::job::setup(self);
+        }
 
         // Handle hard-coded subcommands.
         {
@@ -814,7 +810,7 @@ impl Session {
         self.out.join(target).join("json-doc")
     }
 
-    /// Output directory for combined compiler + tools docs.
+    /// Output directory for all documentation for a target
     pub(crate) fn compiler_doc_out(&self, target: TargetSelection) -> PathBuf {
         self.out.join(target).join("compiler-doc")
     }
@@ -973,10 +969,7 @@ impl Session {
             return None;
         }
 
-        // Match Cargo's fallback when no commit hash is available.
-        // A mismatch can cause imported sysroot paths to leak local paths.
-        // See https://github.com/rust-lang/rust/pull/166923#issuecomment-7359431343.
-        let sha = self.rust_sha().unwrap_or("unknown");
+        let sha = self.rust_sha().unwrap_or(&self.version);
 
         match remap_scheme {
             RemapScheme::Compiler => {
@@ -1178,19 +1171,6 @@ impl Session {
         Some(env_root)
     }
 
-    /// Returns the `lib` directory for the QTEE target specified, if configured.
-    ///
-    /// Will first consult `qtee-libdir` as configured in per-target configuration, if
-    /// that fails then it will check $QTEE_SDK_PATH environment variable, and if that
-    /// fails it will return `None`. Note that paths specified must be absolute paths.
-    pub(crate) fn qtee_libdir(&self, target: TargetSelection) -> Option<PathBuf> {
-        self.config
-            .target_config
-            .get(&target)
-            .and_then(|t| t.qtee_libdir.clone())
-            .or_else(|| self.qtee_sdk_path.clone())
-    }
-
     /// Returns `true` if this is a no-std `target`, if defined
     pub(crate) fn no_std(&self, target: TargetSelection) -> Option<bool> {
         self.config.target_config.get(&target).map(|t| t.no_std)
@@ -1217,7 +1197,7 @@ impl Session {
         }
 
         if target.starts_with("wasm") && target.contains("wasi") {
-            self.default_wasi_runner()
+            self.default_wasi_runner(target)
         } else {
             None
         }
@@ -1226,7 +1206,7 @@ impl Session {
     /// When a `runner` configuration is not provided and a WASI-looking target
     /// is being tested this is consulted to prove the environment to see if
     /// there's a runtime already lying around that seems reasonable to use.
-    fn default_wasi_runner(&self) -> Option<String> {
+    fn default_wasi_runner(&self, target: TargetSelection) -> Option<String> {
         let mut finder = crate::core::sanity::Finder::new();
 
         // Look for Wasmtime, and for its default options be sure to disable
@@ -1235,10 +1215,19 @@ impl Session {
         if let Some(path) = finder.maybe_have("wasmtime")
             && let Ok(mut path) = path.into_os_string().into_string()
         {
-            path.push_str(
-                " run -C cache=n --dir . \
-                 --wasi inherit-env,inherit-network,allow-ip-name-lookup",
-            );
+            path.push_str(" run -Wexceptions -C cache=n --dir .");
+            // Make sure that tests have access to RUSTC_BOOTSTRAP. This (for example) is
+            // required for libtest to work on beta/stable channels.
+            //
+            // NB: with Wasmtime 20 this can change to `-S inherit-env` to
+            // inherit the entire environment rather than just this single
+            // environment variable.
+            path.push_str(" --env RUSTC_BOOTSTRAP");
+
+            if target.contains("wasip2") {
+                path.push_str(" --wasi inherit-network --wasi allow-ip-name-lookup");
+            }
+
             return Some(path);
         }
 
@@ -1489,10 +1478,9 @@ impl Session {
                 continue;
             }
             let dependency_type = match part[0] as char {
-                'h' => DependencyType::HostProcMacro,
+                'h' => DependencyType::Host,
                 's' => DependencyType::TargetSelfContained,
-                't' => DependencyType::Target { proc_macro: false },
-                'p' => DependencyType::Target { proc_macro: true },
+                't' => DependencyType::Target,
                 _ => unreachable!(),
             };
             let path = PathBuf::from(t!(str::from_utf8(&part[1..])));

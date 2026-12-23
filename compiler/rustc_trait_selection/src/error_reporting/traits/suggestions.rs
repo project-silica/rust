@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::{debug_assert_matches, iter};
 
 use itertools::{EitherOrBoth, Itertools};
+use rustc_abi::ExternAbi;
 use rustc_attr_ir::lang_items::{self, LangItem};
 use rustc_data_structures::fx::FxHashSet;
 use rustc_errors::codes::*;
@@ -23,6 +24,7 @@ use rustc_infer::traits::ImplSource;
 use rustc_middle::middle::privacy::Level;
 use rustc_middle::traits::IsConstable;
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::error::TypeError;
 use rustc_middle::ty::print::{
     PrintPolyTraitClauseExt as _, PrintPolyTraitRefExt, PrintTraitClauseExt as _,
@@ -30,10 +32,9 @@ use rustc_middle::ty::print::{
     with_types_for_suggestion,
 };
 use rustc_middle::ty::{
-    self, AdtKind, CallerBoundsIterator, GenericArgs, InferTy, IsSuggestable, Ty, TyCtxt,
-    TypeFoldable, TypeFolder, TypeSuperFoldable, TypeSuperVisitable, TypeVisitableExt, TypeVisitor,
-    TypeckResults, Unnormalized, Upcast, suggest_arbitrary_trait_bound,
-    suggest_constraining_type_param,
+    self, AdtKind, GenericArgs, InferTy, IsSuggestable, Ty, TyCtxt, TypeFoldable, TypeFolder,
+    TypeSuperFoldable, TypeSuperVisitable, TypeVisitableExt, TypeVisitor, TypeckResults,
+    Unnormalized, Upcast, suggest_arbitrary_trait_bound, suggest_constraining_type_param,
 };
 use rustc_span::def_id::LocalDefId;
 use rustc_span::{
@@ -147,7 +148,7 @@ pub fn suggest_restriction<'tcx>(
     let generics = tcx.generics_of(item_id);
     // Given `fn foo(t: impl Trait)` where `Trait` requires assoc type `A`...
     if let Some((param, bound_str, fn_sig)) =
-        fn_sig.zip(projection).and_then(|(sig, p)| match p.projection_self_ty().kind() {
+        fn_sig.zip(projection).and_then(|(sig, p)| match *p.projection_self_ty().kind() {
             // Shenanigans to get the `Trait` from the `impl Trait`.
             ty::Param(param) => {
                 let param_def = generics.type_param(param, tcx);
@@ -474,7 +475,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         let trait_pred = self.resolve_numeric_literals_with_default(trait_pred);
 
         let self_ty = trait_pred.skip_binder().self_ty();
-        let (param_ty, projection) = match self_ty.kind() {
+        let (param_ty, projection) = match *self_ty.kind() {
             ty::Param(_) => (true, None),
             ty::Alias(_, alias) => {
                 if let Some(projection) = alias.try_to_projection() {
@@ -609,7 +610,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     // this that we do in `suggest_restriction` and pull the
                     // `impl Trait` into a new generic if it shows up somewhere
                     // else in the predicate.
-                    if !trait_pred.skip_binder().trait_ref.args.as_slice()[1..]
+                    if !trait_pred.skip_binder().trait_ref.args[1..]
                         .iter()
                         .all(|g| g.is_suggestable(self.tcx, false))
                     {
@@ -736,7 +737,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             // that, similar to what `FnCtxt::suggest_deref_or_ref` does.
             let (is_under_ref, base_ty, span) = match expr.kind {
                 hir::ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, subexpr)
-                    if let ty::Ref(region, base_ty, hir::Mutability::Not) = real_ty.kind() =>
+                    if let &ty::Ref(region, base_ty, hir::Mutability::Not) = real_ty.kind() =>
                 {
                     (Some(region), base_ty, subexpr.span)
                 }
@@ -868,11 +869,8 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                                     self.tcx,
                                     inner.trait_ref.def_id,
                                     self.tcx.mk_args(
-                                        &[
-                                            &[l_ty.into(), r_ty.into()],
-                                            &inner.trait_ref.args.as_slice()[2..],
-                                        ]
-                                        .concat(),
+                                        &[&[l_ty.into(), r_ty.into()], &inner.trait_ref.args[2..]]
+                                            .concat(),
                                     ),
                                 ),
                                 ..inner
@@ -1060,9 +1058,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         // If this is a zero-argument async closure directly passed as an argument
         // and the expected type is `Future`, suggest using `async {}` block instead
         // of `async || {}`
-        if let ty::CoroutineClosure(def_id, args) = self_ty.kind()
+        if let ty::CoroutineClosure(def_id, args) = *self_ty.kind()
             && let sig = args.as_coroutine_closure().coroutine_closure_sig().skip_binder()
-            && let ty::Tuple(inputs) = sig.tupled_inputs_ty.kind()
+            && let ty::Tuple(inputs) = *sig.tupled_inputs_ty.kind()
             && inputs.is_empty()
             && self.tcx.is_lang_item(trait_pred.def_id(), LangItem::Future)
             && let ObligationCauseCode::FunctionArg { arg_hir_id, .. } = obligation.cause.code()
@@ -1247,10 +1245,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         main_trait_predicate: ty::PolyTraitClause<'tcx>,
         span: Span,
     ) -> bool {
-        let &[candidate] = &self.find_similar_impl_candidates(
-            leaf_trait_predicate.def_id(),
-            leaf_trait_predicate.self_ty().skip_binder(),
-        )[..] else {
+        let &[candidate] = &self.find_similar_impl_candidates(leaf_trait_predicate)[..] else {
             return false;
         };
         let candidate = candidate.trait_ref;
@@ -1423,7 +1418,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     ..
                 }) if ident.name == sym::clone
                     && !call_span.from_expansion()
-                    && !has_clone(inner_ty) =>
+                    && !has_clone(*inner_ty) =>
                 {
                     // We only care about method calls corresponding to the real `Clone` trait.
                     let Some(typeck_results) = self.typeck_results.as_ref() else { return false };
@@ -1441,7 +1436,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
             let new_obligation = self.mk_trait_obligation_with_new_self_ty(
                 obligation.param_env,
-                trait_pred.map_bound(|trait_pred| (trait_pred, inner_ty)),
+                trait_pred.map_bound(|trait_pred| (trait_pred, *inner_ty)),
             );
 
             if self.predicate_may_hold(&new_obligation) && has_clone(ty) {
@@ -1490,7 +1485,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
     ) -> Option<(DefIdOrName, Ty<'tcx>, Vec<Ty<'tcx>>)> {
         // Autoderef is useful here because sometimes we box callables, etc.
         let Some((def_id_or_name, output, inputs)) =
-            (self.autoderef_steps)(found).into_iter().find_map(|(found, _)| match found.kind() {
+            (self.autoderef_steps)(found).into_iter().find_map(|(found, _)| match *found.kind() {
                 ty::FnPtr(sig_tys, _) => Some((
                     DefIdOrName::Name("function pointer"),
                     sig_tys.output(),
@@ -1576,8 +1571,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     } else {
                         DefIdOrName::Name("type parameter")
                     };
-
-                    param_env.caller_bounds().non_trait_clauses().iter().find_map(|clause| {
+                    param_env.caller_bounds().find_map(|clause| {
                         if let ty::ClauseKind::Projection(proj) = clause.kind().skip_binder()
                             && self
                                 .tcx
@@ -1650,7 +1644,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         };
 
         let inner_old_self_ty = match old_self_ty.kind() {
-            ty::Ref(_, inner_ty, _) => Some(inner_ty),
+            ty::Ref(_, inner_ty, _) => Some(*inner_ty),
             _ => None,
         };
 
@@ -1875,7 +1869,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             }
             c if matches!(
                 span.ctxt().outer_expn_data().kind,
-                ExpnKind::Desugaring(DesugaringKind::ForLoop, ..)
+                ExpnKind::Desugaring(DesugaringKind::ForLoop)
             ) =>
             {
                 c
@@ -1925,7 +1919,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     && let ty::Ref(_, ty, mutability) = old_pred.self_ty().skip_binder().kind()
                 {
                     (
-                        mk_result(old_pred.map_bound(|trait_pred| (trait_pred, ty))),
+                        mk_result(old_pred.map_bound(|trait_pred| (trait_pred, *ty))),
                         mutability.is_mut(),
                     )
                 } else {
@@ -1950,7 +1944,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             // ```
             if !matches!(
                 span.ctxt().outer_expn_data().kind,
-                ExpnKind::Root | ExpnKind::Desugaring(DesugaringKind::ForLoop, ..)
+                ExpnKind::Root | ExpnKind::Desugaring(DesugaringKind::ForLoop)
             ) {
                 return false;
             }
@@ -2177,7 +2171,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 let ty::Ref(_, inner_ty, _) = ty.kind() else {
                     break 'outer;
                 };
-                ty = inner_ty;
+                ty = *inner_ty;
                 refs.push(PeeledRef { span, peeled_ty: ty });
                 expr = borrowed;
             }
@@ -2278,17 +2272,17 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         // Skipping binder here, remapping below
         let mut suggested_ty = trait_pred.self_ty().skip_binder();
         if let Some(mut hir_ty) = expr_finder.ty_result {
-            while let hir::TyKind::Ref(_, ref_ty, _) = &hir_ty.kind {
+            while let hir::TyKind::Ref(_, mut_ty) = &hir_ty.kind {
                 count += 1;
-                let span = hir_ty.span.until(ref_ty.span);
+                let span = hir_ty.span.until(mut_ty.ty.span);
                 suggestions.push((span, String::new()));
 
                 let ty::Ref(_, inner_ty, _) = suggested_ty.kind() else {
                     break;
                 };
-                suggested_ty = inner_ty;
+                suggested_ty = *inner_ty;
 
-                hir_ty = ref_ty;
+                hir_ty = mut_ty.ty;
 
                 if maybe_suggest(suggested_ty, count, suggestions.clone()) {
                     return true;
@@ -2317,9 +2311,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
     fn suggest_remove_ref_from_param(&self, param: &hir::Param<'_>, err: &mut Diag<'_>) -> bool {
         if let Some(decl) = self.tcx.parent_hir_node(param.hir_id).fn_decl()
             && let Some(input_ty) = decl.inputs.iter().find(|t| param.ty_span.contains(t.span))
-            && let hir::TyKind::Ref(_, ty, _) = input_ty.kind
+            && let hir::TyKind::Ref(_, mut_ty) = input_ty.kind
         {
-            let ref_span = input_ty.span.until(ty.span);
+            let ref_span = input_ty.span.until(mut_ty.ty.span);
             match self.tcx.sess.source_map().span_to_snippet(ref_span) {
                 Ok(snippet) if snippet.starts_with("&") => {
                     err.span_suggestion_verbose(
@@ -2362,7 +2356,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 let has_future = {
                     let mut ty = self_ty;
                     loop {
-                        match ty.kind() {
+                        match *ty.kind() {
                             ty::Ref(_, inner_ty, _)
                                 if !matches!(inner_ty.kind(), ty::Dynamic(..)) =>
                             {
@@ -2462,7 +2456,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 if let Some(typeck_results) = &self.typeck_results
                     && let ty = typeck_results.expr_ty_adjusted(base)
                     && let ty::FnDef(def_id, _args) = ty.kind()
-                    && let Some(hir::Node::Item(item)) = self.tcx.hir_get_if_local(def_id)
+                    && let Some(hir::Node::Item(item)) = self.tcx.hir_get_if_local(*def_id)
                 {
                     let (ident, _, _, _) = item.expect_fn();
                     let msg = format!("alternatively, consider making `fn {ident}` asynchronous");
@@ -2513,7 +2507,8 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             }
 
             // Skipping binder here, remapping below
-            if let ty::Ref(region, t_type, mutability) = trait_pred.skip_binder().self_ty().kind() {
+            if let ty::Ref(region, t_type, mutability) = *trait_pred.skip_binder().self_ty().kind()
+            {
                 let suggested_ty = match mutability {
                     hir::Mutability::Mut => Ty::new_imm_ref(self.tcx, region, t_type),
                     hir::Mutability::Not => Ty::new_mut_ref(self.tcx, region, t_type),
@@ -2729,7 +2724,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 hir::ExprKind::Closure(closure) => closure.def_id,
                 _ => match typeck_results
                     .expr_ty_adjusted_opt(arg)
-                    .map(|ty| self.deeply_resolve_ignoring_regions(ty).peel_refs().kind())
+                    .map(|ty| *self.deeply_resolve_ignoring_regions(ty).peel_refs().kind())
                 {
                     Some(ty::Closure(def_id, _)) => def_id.as_local()?,
                     _ => return None,
@@ -2979,7 +2974,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             let inputs = trait_ref.args.type_at(1);
             let sig = match inputs.kind() {
                 ty::Tuple(inputs) if infcx.tcx.is_callable_trait(trait_ref.def_id) => {
-                    infcx.tcx.mk_fn_sig_safe_rust_abi(inputs, infcx.next_ty_var(DUMMY_SP))
+                    infcx.tcx.mk_fn_sig_safe_rust_abi(*inputs, infcx.next_ty_var(DUMMY_SP))
                 }
                 _ => infcx.tcx.mk_fn_sig_safe_rust_abi([inputs], infcx.next_ty_var(DUMMY_SP)),
             };
@@ -3036,11 +3031,11 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         let ty::FnPtr(sig_tys, hdr) = expected.kind() else {
             return;
         };
-        let expected = sig_tys.with(hdr);
+        let expected = sig_tys.with(*hdr);
         let ty::FnPtr(sig_tys, hdr) = found.kind() else {
             return;
         };
-        let found = sig_tys.with(hdr);
+        let found = sig_tys.with(*hdr);
         let Node::Expr(arg) = self.tcx.hir_node(*arg_hir_id) else {
             return;
         };
@@ -3360,7 +3355,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                         "ImplDerived",
                     );
 
-                    match ty.kind() {
+                    match *ty.kind() {
                         ty::Coroutine(did, ..) | ty::CoroutineWitness(did, _) => {
                             coroutine = coroutine.or(Some(did));
                             outer_coroutine = Some(did);
@@ -3389,7 +3384,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                         self_ty.kind = ?ty.kind(),
                     );
 
-                    match ty.kind() {
+                    match *ty.kind() {
                         ty::Coroutine(did, ..) | ty::CoroutineWitness(did, ..) => {
                             coroutine = coroutine.or(Some(did));
                             outer_coroutine = Some(did);
@@ -3837,7 +3832,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         true
     }
 
-    pub(crate) fn note_obligation_cause_code<T>(
+    pub(super) fn note_obligation_cause_code<T>(
         &self,
         body_def_id: LocalDefId,
         err: &mut Diag<'_>,
@@ -3895,7 +3890,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 );
             }
         };
-
         match *cause_code {
             ObligationCauseCode::ExprAssignable
             | ObligationCauseCode::MatchExpressionArm { .. }
@@ -3909,6 +3903,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             | ObligationCauseCode::ReturnNoExpression
             | ObligationCauseCode::Misc
             | ObligationCauseCode::WellFormed(..)
+            | ObligationCauseCode::MatchImpl(..)
             | ObligationCauseCode::ReturnValue(_)
             | ObligationCauseCode::BlockTailExpression(..)
             | ObligationCauseCode::AwaitableExpr(_)
@@ -3920,8 +3915,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             | ObligationCauseCode::AscribeUserTypeProvePredicate(..)
             | ObligationCauseCode::AlwaysApplicableImpl
             | ObligationCauseCode::ConstParam(_)
-            | ObligationCauseCode::ConstItemTy(_)
-            | ObligationCauseCode::ReturnType
             | ObligationCauseCode::ReferenceOutlivesReferent(..)
             | ObligationCauseCode::ObjectTypeBound(..) => {}
             ObligationCauseCode::BinOp { lhs_hir_id, rhs_hir_id, .. } => {
@@ -3944,7 +3937,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             ObligationCauseCode::SliceOrArrayElem => {
                 err.note("slice and array elements must have `Sized` type");
             }
-            ObligationCauseCode::ArrayLen(array_ty, _) => {
+            ObligationCauseCode::ArrayLen(array_ty) => {
                 err.note(format!("the length of array `{array_ty}` must be type `usize`"));
             }
             ObligationCauseCode::TupleElem => {
@@ -4036,13 +4029,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                                     && !bounds.iter()
                                         .filter_map(|bound| bound.trait_ref())
                                         .any(|tr| tr.trait_def_id().is_some_and(|def_id| tcx.is_lang_item(def_id, LangItem::Sized)))
-                                    // Only suggest relaxing the implicit `Sized` restriction if the
-                                    // failing obligation is that restriction. Relaxing it cannot
-                                    // satisfy an explicit where clause of the item, e.g.
-                                    // `type Assoc where Self: Sized;`.
-                                    && !generics.predicates.iter().any(|pred| {
-                                        pred.kind.in_where_clause() && pred.span.contains(span)
-                                    })
                                 {
                                     let (span, separator) = if let [.., last] = bounds {
                                         (last.span().shrink_to_hi(), " +")
@@ -4337,7 +4323,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     err.help("unsized fn params are gated as an unstable feature");
                 }
             }
-            ObligationCauseCode::SizedReturnType | ObligationCauseCode::SizedCallReturnType(_) => {
+            ObligationCauseCode::SizedReturnType | ObligationCauseCode::SizedCallReturnType => {
                 err.note("the return type of a function must have a statically known size");
             }
             ObligationCauseCode::SizedYieldType => {
@@ -4432,18 +4418,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             ObligationCauseCode::SharedStatic => {
                 err.note("shared static variables must have a type that implements `Sync`");
             }
-            ObligationCauseCode::MatchImpl(ref cause, _) => {
-                self.note_obligation_cause_code_inner(
-                    body_def_id,
-                    err,
-                    predicate,
-                    param_env,
-                    &cause.code(),
-                    obligated_types,
-                    seen_requirements,
-                    closure_capture_ty,
-                );
-            }
             ObligationCauseCode::BuiltinDerived(ref data) => {
                 let parent_trait_ref = self.deeply_resolve_ignoring_regions(data.parent_trait_pred);
                 let ty = parent_trait_ref.skip_binder().self_ty();
@@ -4477,7 +4451,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                         let ty_str = tcx.short_string(ty, err.long_ty_path());
                         format!("required because it appears within the type `{ty_str}`")
                     };
-                    match ty.kind() {
+                    match *ty.kind() {
                         ty::Adt(def, args) => {
                             let msg = msg();
                             match tcx.opt_item_ident(def.did()) {
@@ -4522,7 +4496,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                             if is_future
                                 && obligated_types.last().is_some_and(|ty| match ty.kind() {
                                     ty::Coroutine(last_def_id, ..) => {
-                                        tcx.coroutine_is_async(last_def_id)
+                                        tcx.coroutine_is_async(*last_def_id)
                                     }
                                     _ => false,
                                 })
@@ -4743,12 +4717,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                         );
                     }
                     _ => {
-                        // If the `parent_trait_pred` is about `CoerceUnsized`, it's generated
-                        // internally by the next solver and should not be reported as a note
-                        // because the user won't know what we're talking about.
-                        if !tcx.is_lang_item(parent_trait_pred.def_id(), LangItem::CoerceUnsized) {
-                            err.note(msg);
-                        }
+                        err.note(msg);
                     }
                 };
 
@@ -4991,10 +4960,8 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                         .as_ref()
                         .and_then(|typeck| typeck.node_type_opt(expr.hir_id))
                     && let Some(pred) = predicate.as_clause()
-                    && let Some(pred) = pred.as_trait_clause()
-                    && self
-                        .infcx
-                        .enter_forall(pred, |pred| self.can_eq(param_env, pred.self_ty(), expr_ty))
+                    && let ty::ClauseKind::Trait(pred) = pred.kind().skip_binder()
+                    && self.can_eq(param_env, pred.self_ty(), expr_ty)
                 {
                     (expr_ty, expr)
                 } else {
@@ -5423,15 +5390,11 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                         for (expected, actual) in zipped {
                             self.probe(|_| {
                                 match self
+                                    .at(&ObligationCause::misc(expr.span, body_def_id), param_env)
                                     // Doesn't actually matter if we define opaque types here, this is just used for
                                     // diagnostics, and the result is never kept around.
-                                    .eq_raw(
-                                        &ObligationCause::misc(expr.span, body_def_id),
-                                        param_env,
-                                        DefineOpaqueTypes::Yes,
-                                        expected,
-                                        actual,
-                                    ) {
+                                    .eq(DefineOpaqueTypes::Yes, expected, actual)
+                                {
                                     Ok(_) => (), // We ignore nested obligations here for now.
                                     Err(err) => type_diffs.push(err),
                                 }
@@ -5493,13 +5456,10 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             ) = expr.kind
             {
                 if Some(*span) != err.span.primary_span() {
-                    let msg = if span.is_desugaring(DesugaringKind::FormatLiteral {
-                        is_source_literal_for_diagnostics_only: true,
-                    }) {
+                    let msg = if span.is_desugaring(DesugaringKind::FormatLiteral { source: true })
+                    {
                         "required by this formatting parameter"
-                    } else if span.is_desugaring(DesugaringKind::FormatLiteral {
-                        is_source_literal_for_diagnostics_only: false,
-                    }) {
+                    } else if span.is_desugaring(DesugaringKind::FormatLiteral { source: false }) {
                         "required by a formatting parameter in this expression"
                     } else {
                         "required by a bound introduced by this call"
@@ -5540,12 +5500,16 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             && tcx.is_fn_trait(trait_ref.def_id)
             && let [self_ty, found_ty] = trait_ref.args.as_slice()
             && let Some(fn_ty) = self_ty.as_type().filter(|ty| ty.is_fn())
-            && let fn_sig = fn_ty.fn_sig(tcx).skip_binder()
+            && let fn_sig @ ty::FnSig {
+                ..
+            } = fn_ty.fn_sig(tcx).skip_binder()
             // FIXME(splat): this might need to change if the Fn* traits start using/supporting splat
-            && fn_sig.is_fn_trait_compatible()
+            && fn_sig.abi() == ExternAbi::Rust
+            && !fn_sig.c_variadic()
+            && fn_sig.safety() == hir::Safety::Safe
 
             // Extract first param of fn sig with peeled refs, e.g. `fn(&T)` -> `T`
-            && let Some(ty::Ref(_, target_ty, needs_mut)) = fn_sig.inputs().first().map(|t| t.kind())
+            && let Some(&ty::Ref(_, target_ty, needs_mut)) = fn_sig.inputs().first().map(|t| t.kind())
             && !target_ty.has_escaping_bound_vars()
 
             // Extract first tuple element out of fn trait, e.g. `FnOnce<(U,)>` -> `U`
@@ -5707,7 +5671,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                             trait_ref: ty::TraitRef::new(
                                 tcx,
                                 tcx.require_lang_item(LangItem::Clone, span),
-                                [ty],
+                                [*ty],
                             ),
                             polarity: ty::ClausePolarity::Positive,
                         });
@@ -5917,7 +5881,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             let TypeError::Sorts(expected_found) = diff else {
                 continue;
             };
-            let ty::Alias(_, ty::AliasTy { kind: kind @ ty::Projection { def_id }, .. }) =
+            let &ty::Alias(_, ty::AliasTy { kind: kind @ ty::Projection { def_id }, .. }) =
                 expected_found.expected.kind()
             else {
                 continue;
@@ -5983,7 +5947,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
     ///    |     | `Iterator::Item` is `&mut Vec<u8>` here
     ///    |     this expression has type `Vec<Vec<u8>>`
     /// ```
-    pub fn point_at_chain_in_return_position(
+    fn point_at_chain_in_return_position(
         &self,
         body_def_id: LocalDefId,
         expr: &hir::Expr<'_>,
@@ -5998,7 +5962,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
         let binder = tcx.fn_sig(body_def_id).instantiate_identity().skip_norm_wip().output();
         self.enter_forall(binder, |output| {
-            let ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id: opaque_def_id }, args, .. }) =
+            let &ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id: opaque_def_id }, args, .. }) =
                 output.kind()
             else {
                 return;
@@ -6100,10 +6064,10 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         // 1. `[T; _]` (array of T)
         // 2. `&[T; _]` (reference to array of T)
         // 3. `&mut [T; _]` (mutable reference to array of T)
-        let (element_ty, mut mutability) = match trait_pred.skip_binder().self_ty().kind() {
+        let (element_ty, mut mutability) = match *trait_pred.skip_binder().self_ty().kind() {
             ty::Array(element_ty, _) => (element_ty, None),
 
-            ty::Ref(_, pointee_ty, mutability) => match pointee_ty.kind() {
+            ty::Ref(_, pointee_ty, mutability) => match *pointee_ty.kind() {
                 ty::Array(element_ty, _) => (element_ty, Some(mutability)),
                 _ => return,
             },
@@ -6113,9 +6077,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
 
         // Go through all the candidate impls to see if any of them is for
         // slices of `element_ty` with `mutability`.
-        let mut is_slice = |candidate: Ty<'tcx>| match candidate.kind() {
+        let mut is_slice = |candidate: Ty<'tcx>| match *candidate.kind() {
             ty::RawPtr(t, m) | ty::Ref(_, t, m) => {
-                if let ty::Slice(e) = t.kind()
+                if let ty::Slice(e) = *t.kind()
                     && e == element_ty
                     && m == mutability.unwrap_or(m)
                 {
@@ -6231,7 +6195,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     let (mutability, _ty) = match rcvr_ty.kind() {
                         ty::Ref(_, ty, hir::Mutability::Mut) => ("&mut ", ty),
                         ty::Ref(_, ty, _) => ("&", ty),
-                        _ => ("", rcvr_ty),
+                        _ => ("", &rcvr_ty),
                     };
                     let path = self.tcx.def_path_str(def_id);
                     err.note(format!(
@@ -6349,7 +6313,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             return;
         };
         let Some(ty::ImplTraitInTraitData::Trait { fn_def_id, opaque_def_id }) =
-            self.tcx.opt_rpitit_info(def_id)
+            self.tcx.opt_rpitit_info(*def_id)
         else {
             return;
         };
@@ -6359,10 +6323,8 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         let Some(fn_def_id) = fn_def_id.as_local() else {
             // If it's not local, we can at least mention that the method is async, if it is.
             if self.tcx.asyncness(fn_def_id).is_async() {
-                let mut span: MultiSpan = self.tcx.def_span(fn_def_id).into();
-                span.push_span_context(self.tcx.def_span(self.tcx.parent(fn_def_id)));
                 err.span_note(
-                    span,
+                    self.tcx.def_span(fn_def_id),
                     format!(
                         "`{}::{}` is an `async fn` in trait, which does not \
                     automatically imply that its future is `{auto_trait}`",
@@ -6426,7 +6388,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             self.type_implements_trait(default_trait, [ty], param_env).must_apply_modulo_regions()
         };
 
-        Some(match ty.kind() {
+        Some(match *ty.kind() {
             ty::Never | ty::Error(_) => return None,
             ty::Bool => "false".to_string(),
             ty::Char => "\'x\'".to_string(),
@@ -6436,7 +6398,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             ty::Adt(def, _) if Some(def.did()) == tcx.get_diagnostic_item(sym::Vec) => {
                 "vec![]".to_string()
             }
-            ty::Adt(def, _) if tcx.is_lang_item(def.did(), LangItem::String) => {
+            ty::Adt(def, _) if Some(def.did()) == tcx.get_diagnostic_item(sym::String) => {
                 "String::new()".to_string()
             }
             ty::Adt(def, args) if def.is_box() => {
@@ -6825,13 +6787,13 @@ fn hint_missing_borrow<'tcx>(
     }
 
     let found_args = match found.kind() {
-        ty::FnPtr(sig_tys, _) => infcx.enter_forall(sig_tys, |sig_tys| sig_tys.inputs().iter()),
+        ty::FnPtr(sig_tys, _) => infcx.enter_forall(*sig_tys, |sig_tys| sig_tys.inputs().iter()),
         kind => {
             span_bug!(span, "found was converted to a FnPtr above but is now {:?}", kind)
         }
     };
     let expected_args = match expected.kind() {
-        ty::FnPtr(sig_tys, _) => infcx.enter_forall(sig_tys, |sig_tys| sig_tys.inputs().iter()),
+        ty::FnPtr(sig_tys, _) => infcx.enter_forall(*sig_tys, |sig_tys| sig_tys.inputs().iter()),
         kind => {
             span_bug!(span, "expected was converted to a FnPtr above but is now {:?}", kind)
         }
@@ -6868,11 +6830,11 @@ fn hint_missing_borrow<'tcx>(
                 let mut span = arg.span.shrink_to_lo();
                 let mut left = found_refs.len() - expected_refs.len();
                 let mut ty = arg;
-                while let hir::TyKind::Ref(_, inner_ty, _) = &ty.kind
+                while let hir::TyKind::Ref(_, mut_ty) = &ty.kind
                     && left > 0
                 {
-                    span = span.with_hi(inner_ty.span.lo());
-                    ty = inner_ty;
+                    span = span.with_hi(mut_ty.ty.span.lo());
+                    ty = mut_ty.ty;
                     left -= 1;
                 }
                 if left == 0 {
@@ -6919,79 +6881,50 @@ impl<'v> Visitor<'v> for SelfVisitor<'v> {
 #[derive(Default)]
 pub struct ReturnsVisitor<'v> {
     pub returns: Vec<&'v hir::Expr<'v>>,
-    /// The set of items in tail position that can be targeted with a break (loops and blocks).
-    /// A break to such an item is a return.
-    break_targets_in_tail_position: FxHashSet<HirId>,
+    in_block_tail: bool,
 }
 
 impl<'v> Visitor<'v> for ReturnsVisitor<'v> {
     fn visit_expr(&mut self, ex: &'v hir::Expr<'v>) {
+        // Visit every expression to detect `return` paths, either through the function's tail
+        // expression or `return` statements. We walk all nodes to find `return` statements, but
+        // we only care about tail expressions when `in_block_tail` is `true`, which means that
+        // they're in the return path of the function body.
         match ex.kind {
-            hir::ExprKind::Ret(Some(val)) => self.returns.push(val),
-            hir::ExprKind::Break(dest, Some(val)) if let Ok(id) = dest.target_id => {
-                // If this is a break to a block/loop in tail position, this is a return.
-                if self.break_targets_in_tail_position.contains(&id) {
-                    self.returns.push(val)
-                }
+            hir::ExprKind::Ret(Some(ex)) => {
+                self.returns.push(ex);
             }
-            hir::ExprKind::Become(_) => {
-                // A become is like a return, but for diagnostics it is not useful to treat it as
-                // one. Often suggestions will break the tail call.
-            }
-            _ => {}
-        }
-
-        // Continue the walk, there might be further nested return expressions.
-        hir::intravisit::walk_expr(self, ex);
-    }
-
-    fn visit_body(&mut self, body: &hir::Body<'v>) {
-        self.visit_tail(body.value);
-    }
-}
-
-impl<'v> ReturnsVisitor<'v> {
-    fn visit_tail(&mut self, ex: &'v hir::Expr<'v>) {
-        match ex.kind {
-            hir::ExprKind::Block(block, _) => {
-                if block.targeted_by_break {
-                    self.break_targets_in_tail_position.insert(block.hir_id);
-                }
+            hir::ExprKind::Block(block, _) if self.in_block_tail => {
+                self.in_block_tail = false;
                 for stmt in block.stmts {
                     hir::intravisit::walk_stmt(self, stmt);
                 }
-                if let Some(tail) = block.expr {
-                    self.visit_tail(tail);
+                self.in_block_tail = true;
+                if let Some(expr) = block.expr {
+                    self.visit_expr(expr);
                 }
             }
-            hir::ExprKind::If(cond, then, els) => {
-                self.visit_expr(cond);
-                self.visit_tail(then);
-                if let Some(els) = els {
-                    self.visit_tail(els);
+            hir::ExprKind::If(_, then, else_opt) if self.in_block_tail => {
+                self.visit_expr(then);
+                if let Some(el) = else_opt {
+                    self.visit_expr(el);
                 }
             }
-            hir::ExprKind::Match(scrutinee, arms, _) => {
-                self.visit_expr(scrutinee);
+            hir::ExprKind::Match(_, arms, _) if self.in_block_tail => {
                 for arm in arms {
-                    if let Some(guard) = arm.guard {
-                        self.visit_expr(guard);
-                    }
-                    self.visit_tail(arm.body);
+                    self.visit_expr(arm.body);
                 }
             }
-            hir::ExprKind::Loop(block, ..) => {
-                self.break_targets_in_tail_position.insert(ex.hir_id);
-                self.visit_block(block);
-            }
-            hir::ExprKind::Ret(_) | hir::ExprKind::Become(_) | hir::ExprKind::Break(..) => {
-                self.visit_expr(ex);
-            }
-            _ => {
-                self.returns.push(ex);
-                self.visit_expr(ex);
-            }
+            // We need to walk to find `return`s in the entire body.
+            _ if !self.in_block_tail => hir::intravisit::walk_expr(self, ex),
+            _ => self.returns.push(ex),
         }
+    }
+
+    fn visit_body(&mut self, body: &hir::Body<'v>) {
+        assert!(!self.in_block_tail);
+        self.in_block_tail = true;
+        hir::intravisit::walk_body(self, body);
     }
 }
 
@@ -7125,7 +7058,7 @@ struct ReplaceImplTraitFolder<'tcx> {
 impl<'tcx> TypeFolder<TyCtxt<'tcx>> for ReplaceImplTraitFolder<'tcx> {
     fn fold_ty(&mut self, t: Ty<'tcx>) -> Ty<'tcx> {
         if let ty::Param(ty::ParamTy { index, .. }) = t.kind() {
-            if self.param.index == index {
+            if self.param.index == *index {
                 return self.replace_ty;
             }
         }
@@ -7217,11 +7150,8 @@ fn point_at_assoc_type_restriction(
     let ty::ClauseKind::Projection(proj) = clause else {
         return;
     };
-    let ty::AliasTermKind::ProjectionTy { def_id } = proj.projection_term.kind else {
-        return;
-    };
     let Some(name) = tcx
-        .opt_rpitit_info(def_id)
+        .opt_rpitit_info(proj.def_id())
         .and_then(|data| match data {
             ty::ImplTraitInTraitData::Trait { fn_def_id, .. } => Some(tcx.item_name(fn_def_id)),
             ty::ImplTraitInTraitData::Impl { .. } => None,
@@ -7346,8 +7276,8 @@ fn get_deref_type_and_refs(mut ty: Ty<'_>) -> (Ty<'_>, Vec<hir::Mutability>) {
     let mut refs = vec![];
 
     while let ty::Ref(_, new_ty, mutbl) = ty.kind() {
-        ty = new_ty;
-        refs.push(mutbl);
+        ty = *new_ty;
+        refs.push(*mutbl);
     }
 
     (ty, refs)
@@ -7374,7 +7304,7 @@ impl<'v> Visitor<'v> for FindTypeParam {
         // and suggest `T: ?Sized` regardless of their obligations. This is fine because the errors
         // in that case should make what happened clear enough.
         match ty.kind {
-            hir::TyKind::Ptr(..) | hir::TyKind::Ref(..) | hir::TyKind::TraitObject(..) => {}
+            hir::TyKind::Ptr(_) | hir::TyKind::Ref(..) | hir::TyKind::TraitObject(..) => {}
             hir::TyKind::Path(hir::QPath::Resolved(None, path))
                 if let [segment] = path.segments
                     && segment.ident.name == self.param =>

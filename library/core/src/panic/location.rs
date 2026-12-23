@@ -21,7 +21,7 @@ use crate::ptr::NonNull;
 ///     if let Some(location) = panic_info.location() {
 ///         println!("panic occurred in file '{}' at line {}", location.file(), location.line());
 ///     } else {
-///         println!("panicked at unknown location");
+///         println!("panic occurred but can't get location information...");
 ///     }
 /// }));
 ///
@@ -212,7 +212,7 @@ impl<'a> Location<'a> {
     ///     if let Some(location) = panic_info.location() {
     ///         println!("panic occurred in file '{}'", location.file());
     ///     } else {
-    ///         println!("panicked at unknown location");
+    ///         println!("panic occurred but can't get location information...");
     ///     }
     /// }));
     ///
@@ -259,7 +259,7 @@ impl<'a> Location<'a> {
     ///     if let Some(location) = panic_info.location() {
     ///         println!("panic occurred at line {}", location.line());
     ///     } else {
-    ///         println!("panicked at unknown location");
+    ///         println!("panic occurred but can't get location information...");
     ///     }
     /// }));
     ///
@@ -284,7 +284,7 @@ impl<'a> Location<'a> {
     ///     if let Some(location) = panic_info.location() {
     ///         println!("panic occurred at column {}", location.column());
     ///     } else {
-    ///         println!("panicked at unknown location");
+    ///         println!("panic occurred but can't get location information...");
     ///     }
     /// }));
     ///

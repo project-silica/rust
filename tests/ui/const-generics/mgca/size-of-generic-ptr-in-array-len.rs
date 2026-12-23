@@ -1,5 +1,6 @@
 //! regression test for <https://github.com/rust-lang/rust/issues/147415>
-#![feature(gca_adts, gca_min_const_items, gca_macroless_args, min_adt_const_params)]
+#![expect(incomplete_features)]
+#![feature(gca_min_const_items, gca_macroless_args)]
 
 fn foo<T>() {
     [0; size_of::<*mut T>()];

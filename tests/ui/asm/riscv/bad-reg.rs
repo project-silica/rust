@@ -1,13 +1,18 @@
 //@ add-minicore
 //@ revisions: riscv32i riscv32imafc riscv32gc riscv32e riscv64imac riscv64gc
 //@[riscv32i] compile-flags: --target riscv32i-unknown-none-elf
+//@[riscv32i] needs-llvm-components: riscv
 //@[riscv32imafc] compile-flags: --target riscv32imafc-unknown-none-elf
+//@[riscv32imafc] needs-llvm-components: riscv
 //@[riscv32gc] compile-flags: --target riscv32gc-unknown-linux-gnu
+//@[riscv32gc] needs-llvm-components: riscv
 //@[riscv32e] compile-flags: --target riscv32e-unknown-none-elf
+//@[riscv32e] needs-llvm-components: riscv
 //@[riscv64imac] compile-flags: --target riscv64imac-unknown-none-elf
+//@[riscv64imac] needs-llvm-components: riscv
 //@[riscv64gc] compile-flags: --target riscv64gc-unknown-linux-gnu
+//@[riscv64gc] needs-llvm-components: riscv
 //@ ignore-backends: gcc
-//@ needs-llvm-components: riscv
 
 // Unlike riscv32e-registers.rs, this tests if the rustc can reject invalid registers
 // usage in the asm! API (in, out, inout, etc.).
@@ -38,37 +43,37 @@ fn f() {
         asm!("", out("zero") _);
         //~^ ERROR invalid register `zero`: the zero register cannot be used as an operand for inline asm
 
-        asm!("", in("x16") x);
+        asm!("", out("x16") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x17") x);
+        asm!("", out("x17") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x18") x);
+        asm!("", out("x18") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x19") x);
+        asm!("", out("x19") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x20") x);
+        asm!("", out("x20") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x21") x);
+        asm!("", out("x21") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x22") x);
+        asm!("", out("x22") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x23") x);
+        asm!("", out("x23") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x24") x);
+        asm!("", out("x24") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x25") x);
+        asm!("", out("x25") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x26") x);
+        asm!("", out("x26") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x27") x);
+        asm!("", out("x27") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x28") x);
+        asm!("", out("x28") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x29") x);
+        asm!("", out("x29") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x30") x);
+        asm!("", out("x30") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
-        asm!("", in("x31") x);
+        asm!("", out("x31") _);
         //[riscv32e]~^ ERROR register can't be used with the `e` target feature
 
         asm!("", out("f0") _); // ok
@@ -86,7 +91,6 @@ fn f() {
         // Clobber-only registers
         // vreg
         asm!("", out("v0") _); // ok
-        asm!("", out("x31") _); // ok
         asm!("", in("v0") x);
         //~^ ERROR can only be used as a clobber
         //~| ERROR type `i32` cannot be used with this register class
@@ -100,8 +104,3 @@ fn f() {
         //~^ ERROR can only be used as a clobber
     }
 }
-
-//@ reference: asm.register-names.not-for-io
-//@ reference: asm.register-names.supported-register-aliases
-//@ reference: asm.register-operands.supported-register-classes
-//@ reference: asm.register-operands.value-type-constraints

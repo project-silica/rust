@@ -69,7 +69,7 @@ declare_lint! {
     /// inconsistent lifetime syntax may result in unsound code.
     pub MISMATCHED_LIFETIME_SYNTAXES,
     Warn,
-    "detects when a lifetime uses different syntax between arguments and return values",
+    "detects when a lifetime uses different syntax between arguments and return values"
 }
 
 declare_lint_pass!(LifetimeSyntax => [MISMATCHED_LIFETIME_SYNTAXES]);
@@ -564,8 +564,8 @@ impl<'tcx> Info<'tcx> {
     // FIXME: Ideally, we'd also remove the lifetime declaration.
     fn removing_span(&self) -> Span {
         let mut span = self.lifetime.ident.span;
-        if let hir::TyKind::Ref(_, ty, _) = self.ty.kind {
-            span = span.until(ty.span);
+        if let hir::TyKind::Ref(_, mut_ty) = self.ty.kind {
+            span = span.until(mut_ty.ty.span);
         }
         span
     }

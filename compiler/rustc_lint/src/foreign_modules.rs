@@ -64,7 +64,7 @@ declare_lint! {
     /// can't say that the clashing declaration is incorrect.
     pub CLASHING_EXTERN_DECLARATIONS,
     Warn,
-    "detects when an extern fn has been declared with the same name but different types",
+    "detects when an extern fn has been declared with the same name but different types"
 }
 
 struct ClashingExternDeclarations {
@@ -76,11 +76,23 @@ struct ClashingExternDeclarations {
     seen_decls: UnordMap<Symbol, hir::OwnerId>,
 }
 
-struct SymbolName {
-    /// The name of the symbol that will be linked against.
-    link_name: Symbol,
-    /// The span of the annotation which introduced the link name.
-    span: Option<Span>,
+/// Differentiate between whether the name for an extern decl came from the link_name attribute or
+/// just from declaration itself. This is important because we don't want to report clashes on
+/// symbol name if they don't actually clash because one or the other links against a symbol with a
+/// different name.
+enum SymbolName {
+    /// The name of the symbol + the span of the annotation which introduced the link name.
+    Link(Symbol, Span),
+    /// No link name, so just the name of the symbol.
+    Normal(Symbol),
+}
+
+impl SymbolName {
+    fn get_name(&self) -> Symbol {
+        match self {
+            SymbolName::Link(s, _) | SymbolName::Normal(s) => *s,
+        }
+    }
 }
 
 impl ClashingExternDeclarations {
@@ -92,7 +104,7 @@ impl ClashingExternDeclarations {
     /// for the item, return its HirId without updating the set.
     fn insert(&mut self, tcx: TyCtxt<'_>, fi: hir::ForeignItemId) -> Option<hir::OwnerId> {
         let did = fi.owner_id.to_def_id();
-        let instance = Instance::new_raw(did, ty::GenericArgs::identity_for_item(tcx, did));
+        let instance = Instance::new_raw(did, ty::List::identity_for_item(tcx, did));
         let name = Symbol::intern(tcx.symbol_name(instance).name);
         if let Some(&existing_id) = self.seen_decls.get(&name) {
             // Avoid updating the map with the new entry when we do find a collision. We want to
@@ -127,7 +139,7 @@ impl ClashingExternDeclarations {
 
             // Finally, emit the diagnostic.
             let this = tcx.item_name(this_fi.owner_id.to_def_id());
-            let orig = orig.link_name;
+            let orig = orig.get_name();
             let previous_decl_label = get_relevant_span(tcx, existing_did);
             let mismatch_label = get_relevant_span(tcx, this_fi.owner_id);
             let sub =
@@ -163,24 +175,28 @@ impl ClashingExternDeclarations {
 /// the name specified in a #[link_name = ...] attribute if one was specified, else, just the
 /// symbol's name.
 fn name_of_extern_decl(tcx: TyCtxt<'_>, fi: hir::OwnerId) -> SymbolName {
-    // FIXME if symbol_name is not set, this is likely a #[rustc_std_internal_symbol] or EII which
-    // actually have their name mangled and thus should use the mangled name here.
-    let link_name =
-        tcx.codegen_fn_attrs(fi).symbol_name.unwrap_or_else(|| tcx.item_name(fi.to_def_id()));
-    SymbolName {
-        link_name,
-        // FIXME: Instead of searching through the attributes again to get span
-        // information, we could have codegen_fn_attrs also give span information back for
-        // where the attribute was defined. However, until this is found to be a
-        // bottleneck, this does just fine.
-        span: find_attr!(tcx, fi, LinkName {span, ..} => *span),
+    if let Some((overridden_link_name, overridden_link_name_span)) =
+        tcx.codegen_fn_attrs(fi).symbol_name.map(|overridden_link_name| {
+            // FIXME: Instead of searching through the attributes again to get span
+            // information, we could have codegen_fn_attrs also give span information back for
+            // where the attribute was defined. However, until this is found to be a
+            // bottleneck, this does just fine.
+            (overridden_link_name, find_attr!(tcx, fi, LinkName {span, ..} => *span).unwrap())
+        })
+    {
+        SymbolName::Link(overridden_link_name, overridden_link_name_span)
+    } else {
+        SymbolName::Normal(tcx.item_name(fi.to_def_id()))
     }
 }
 
 /// We want to ensure that we use spans for both decls that include where the
 /// name was defined, whether that was from the link_name attribute or not.
 fn get_relevant_span(tcx: TyCtxt<'_>, fi: hir::OwnerId) -> Span {
-    if let Some(span) = name_of_extern_decl(tcx, fi).span { span } else { tcx.def_span(fi) }
+    match name_of_extern_decl(tcx, fi) {
+        SymbolName::Normal(_) => tcx.def_span(fi),
+        SymbolName::Link(_, annot_span) => annot_span,
+    }
 }
 
 /// Checks whether two types are structurally the same enough that the declarations shouldn't
@@ -219,7 +235,7 @@ fn structurally_same_type_impl<'tcx>(
     // type unless the newtype makes the type non-null.
     let non_transparent_ty = |mut ty: Ty<'tcx>| -> Ty<'tcx> {
         loop {
-            if let ty::Adt(def, args) = ty.kind() {
+            if let ty::Adt(def, args) = *ty.kind() {
                 let is_transparent = def.repr().transparent();
                 let is_non_null = types::nonnull_optimization_guaranteed(tcx, def);
                 debug!(?ty, is_transparent, is_non_null);
@@ -255,7 +271,7 @@ fn structurally_same_type_impl<'tcx>(
             |ty: Ty<'tcx>| ty.is_primitive() || matches!(ty.kind(), ty::RawPtr(..) | ty::Ref(..));
 
         match (a.kind(), b.kind()) {
-            (ty::Adt(a_def, a_gen_args), ty::Adt(b_def, b_gen_args)) => {
+            (&ty::Adt(a_def, a_gen_args), &ty::Adt(b_def, b_gen_args)) => {
                 // Only `repr(C)` types can be compared structurally.
                 if !(a_def.repr().c() && b_def.repr().c()) {
                     return false;
@@ -288,19 +304,19 @@ fn structurally_same_type_impl<'tcx>(
             (ty::Array(a_ty, a_len), ty::Array(b_ty, b_len)) => {
                 // For arrays, we also check the length.
                 a_len == b_len
-                    && structurally_same_type_impl(seen_types, tcx, typing_env, a_ty, b_ty)
+                    && structurally_same_type_impl(seen_types, tcx, typing_env, *a_ty, *b_ty)
             }
             (ty::Slice(a_ty), ty::Slice(b_ty)) => {
-                structurally_same_type_impl(seen_types, tcx, typing_env, a_ty, b_ty)
+                structurally_same_type_impl(seen_types, tcx, typing_env, *a_ty, *b_ty)
             }
             (ty::RawPtr(a_ty, a_mutbl), ty::RawPtr(b_ty, b_mutbl)) => {
                 a_mutbl == b_mutbl
-                    && structurally_same_type_impl(seen_types, tcx, typing_env, a_ty, b_ty)
+                    && structurally_same_type_impl(seen_types, tcx, typing_env, *a_ty, *b_ty)
             }
             (ty::Ref(_a_region, a_ty, a_mut), ty::Ref(_b_region, b_ty, b_mut)) => {
                 // For structural sameness, we don't need the region to be same.
                 a_mut == b_mut
-                    && structurally_same_type_impl(seen_types, tcx, typing_env, a_ty, b_ty)
+                    && structurally_same_type_impl(seen_types, tcx, typing_env, *a_ty, *b_ty)
             }
             (ty::FnDef(..), ty::FnDef(..)) => {
                 let a_poly_sig = a.fn_sig(tcx);

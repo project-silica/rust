@@ -1,4 +1,4 @@
-#![expect(deprecated)]
+#![allow(deprecated)]
 
 use std::mem;
 

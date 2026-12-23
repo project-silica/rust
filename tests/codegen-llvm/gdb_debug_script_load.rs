@@ -14,7 +14,7 @@ fn panic_handler(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-#[lang = "eh_personality"]
+#[no_mangle]
 extern "C" fn rust_eh_personality() {
     loop {}
 }

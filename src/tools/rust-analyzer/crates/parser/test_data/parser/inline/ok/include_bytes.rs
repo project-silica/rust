@@ -1,1 +1,1 @@
-fn foo() { k#include_bytes }
+fn foo() { builtin # include_bytes }

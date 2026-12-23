@@ -38,7 +38,6 @@ use crate::core::config::toml::dist::Dist;
 use crate::core::config::toml::gcc::Gcc;
 use crate::core::config::toml::install::Install;
 use crate::core::config::toml::llvm::Llvm;
-use crate::core::config::toml::perf::Perf;
 use crate::core::config::toml::pgo::{Pgo, PgoConfig};
 use crate::core::config::toml::rust::{
     BootstrapOverrideLld, Rust, RustOptimize, check_incompatible_options_for_ci_rustc,
@@ -125,10 +124,6 @@ pub(crate) struct Config {
     pub android_ndk: Option<PathBuf>,
     pub optimized_compiler_builtins: CompilerBuiltins,
     pub record_failed_tests_path: PathBuf,
-    /// Path to an external checkout of rustc-perf, for running custom benchmarks.
-    pub rustc_perf_path: Option<PathBuf>,
-    pub rustc_perf_prepare_jobs: Option<usize>,
-    pub rustc_perf_benchmark_jobs: Option<usize>,
 
     pub stdout_is_tty: bool,
     pub stderr_is_tty: bool,
@@ -182,7 +177,6 @@ pub(crate) struct Config {
     pub llvm_enable_warnings: bool,
     pub llvm_ci_mode: LlvmCiMode,
     pub llvm_build_config: HashMap<String, String>,
-    pub llvm_tpde: bool,
 
     pub bootstrap_override_lld: BootstrapOverrideLld,
     pub lld_enabled: bool,
@@ -235,13 +229,10 @@ pub(crate) struct Config {
     pub rust_break_on_ice: bool,
     pub rust_parallel_frontend_threads: Option<u32>,
     pub rust_rustflags: Vec<String>,
-
-    // Note: modify the ReproducibleArtifacts step when adding new PGO configs here!
     pub rust_pgo: PgoConfig,
     pub rustdoc_pgo: PgoConfig,
     pub cargo_pgo: PgoConfig,
     pub clippy_pgo: PgoConfig,
-    pub cranelift_pgo: PgoConfig,
 
     pub stdlib_semver_baseline: Option<String>,
 
@@ -311,7 +302,6 @@ pub(crate) struct Config {
     pub enzyme_info: channel::GitInfo,
     pub in_tree_llvm_info: channel::GitInfo,
     pub in_tree_gcc_info: channel::GitInfo,
-    pub in_tree_tpde_info: channel::GitInfo,
 
     /// rustc/cargo/rustdoc/clippy paths specified in the config file
     /// Access the `initial_` fields from `Session` to use either the externally configured
@@ -355,8 +345,6 @@ pub(crate) struct Config {
     pub exec_ctx: ExecutionContext,
 
     pub wasm_proc_macros: bool,
-
-    pub wasm_panic_unwind_default: bool,
 }
 
 impl Config {
@@ -490,7 +478,6 @@ impl Config {
             target: toml_target,
             dist: toml_dist,
             pgo: toml_pgo,
-            perf: toml_perf,
             profile: _,
             include: _,
         } = toml;
@@ -634,7 +621,6 @@ impl Config {
             rustflags: rust_rustflags,
             stdlib_semver_baseline: rust_stdlib_semver_baseline,
             wasm_proc_macros,
-            wasm_panic_unwind_default,
         } = toml_rust.unwrap_or_default();
 
         let Llvm {
@@ -667,7 +653,6 @@ impl Config {
             enable_warnings: llvm_enable_warnings,
             download_ci_llvm: llvm_download_ci_llvm,
             build_config: llvm_build_config,
-            tpde: llvm_tpde,
         } = toml_llvm.unwrap_or_default();
 
         let Dist {
@@ -690,15 +675,8 @@ impl Config {
             rustdoc: pgo_rustdoc,
             cargo: pgo_cargo,
             clippy: pgo_clippy,
-            cranelift: pgo_cranelift,
             llvm: pgo_llvm,
         } = toml_pgo.unwrap_or_default();
-
-        let Perf {
-            rustc_perf_path: perf_rustc_perf_path,
-            prepare_jobs: perf_prepare_jobs,
-            benchmark_jobs: perf_benchmark_jobs,
-        } = toml_perf.unwrap_or_default();
 
         // Backcompat: flags have priority over config
         if flags_rust_profile_use.is_some() || flags_rust_profile_generate.is_some() {
@@ -754,7 +732,6 @@ impl Config {
         let pgo_rustdoc = init_pgo(pgo_rustdoc, "rustdoc");
         let pgo_cargo = init_pgo(pgo_cargo, "cargo");
         let pgo_clippy = init_pgo(pgo_clippy, "clippy");
-        let pgo_cranelift = init_pgo(pgo_cranelift, "cranelift");
 
         let bootstrap_override_lld = rust_bootstrap_override_lld.unwrap_or_default();
 
@@ -886,7 +863,7 @@ impl Config {
 
         let rust_info = git_info(&exec_ctx, omit_git_hash, &src);
 
-        if cfg!(not(test)) && !is_user_configured_rust_channel && rust_info.is_from_tarball() {
+        if !is_user_configured_rust_channel && rust_info.is_from_tarball() {
             channel = ci_channel.into();
         }
 
@@ -977,7 +954,6 @@ impl Config {
                     musl_root: target_musl_root,
                     musl_libdir: target_musl_libdir,
                     wasi_root: target_wasi_root,
-                    qtee_libdir: target_qtee_libdir,
                     qemu_rootfs: target_qemu_rootfs,
                     no_std: target_no_std,
                     codegen_backends: target_codegen_backends,
@@ -1053,7 +1029,6 @@ impl Config {
                 target.musl_root = target_musl_root.map(PathBuf::from);
                 target.musl_libdir = target_musl_libdir.map(PathBuf::from);
                 target.wasi_root = target_wasi_root.map(PathBuf::from);
-                target.qtee_libdir = target_qtee_libdir.map(PathBuf::from);
                 target.qemu_rootfs = target_qemu_rootfs.map(PathBuf::from);
                 target.runner = target_runner;
                 target.sanitizers = target_sanitizers;
@@ -1150,7 +1125,7 @@ impl Config {
         let is_host_system_llvm =
             target_config.get(&host_target).and_then(|c| c.llvm_config.as_ref()).is_some();
 
-        for (target, linker_override) in default_linux_linker_overrides() {
+        for (target, linker_override) in default_linux_linker_overrides(&channel) {
             // If the user overrode the default Linux linker, do not apply bootstrap defaults
             if targets_with_user_linker_override.contains(&target) {
                 continue;
@@ -1386,7 +1361,6 @@ NOTE: Please add `--stage 2` to your command line, or if you're sure you want to
         let clippy_info = git_info(&exec_ctx, omit_git_hash, &src.join("src/tools/clippy"));
         let in_tree_gcc_info = git_info(&exec_ctx, false, &src.join("src/gcc"));
         let in_tree_llvm_info = git_info(&exec_ctx, false, &src.join("src/llvm-project"));
-        let in_tree_tpde_info = git_info(&exec_ctx, false, &src.join("src/tpde"));
         let enzyme_info = git_info(&exec_ctx, omit_git_hash, &src.join("src/tools/enzyme"));
         let miri_info = git_info(&exec_ctx, omit_git_hash, &src.join("src/tools/miri"));
         let rust_analyzer_info =
@@ -1452,7 +1426,6 @@ NOTE: Please add `--stage 2` to your command line, or if you're sure you want to
             compiletest_diff_tool: build_compiletest_diff_tool,
             config: toml_path,
             control_flow_guard: rust_control_flow_guard.unwrap_or(false),
-            cranelift_pgo: pgo_cranelift,
             datadir: install_datadir.map(PathBuf::from),
             deny_warnings,
             description: build_description,
@@ -1490,7 +1463,6 @@ NOTE: Please add `--stage 2` to your command line, or if you're sure you want to
             hosts,
             in_tree_gcc_info,
             in_tree_llvm_info,
-            in_tree_tpde_info,
             include_default_paths: flags_include_default_paths,
             incremental: flags_incremental || rust_incremental == Some(true),
             jobs: Some(threads_from_config(flags_jobs.or(build_jobs).unwrap_or(0))),
@@ -1531,13 +1503,12 @@ NOTE: Please add `--stage 2` to your command line, or if you're sure you want to
             llvm_tests: llvm_tests.unwrap_or(false),
             llvm_thin_lto: llvm_thin_lto.unwrap_or(false),
             llvm_tools_enabled: rust_llvm_tools.unwrap_or(true),
-            llvm_tpde: llvm_tpde.unwrap_or(false),
             llvm_use_libcxx: llvm_use_libcxx.unwrap_or(false),
             llvm_use_linker,
             llvm_version_suffix,
             local_rebuild,
             locked_deps: build_locked_deps.unwrap_or(false),
-            low_priority: build_low_priority.unwrap_or(true),
+            low_priority: build_low_priority.unwrap_or(false),
             mandir: install_mandir.map(PathBuf::from),
             miri_info,
             musl_root: rust_musl_root.map(PathBuf::from),
@@ -1606,9 +1577,6 @@ NOTE: Please add `--stage 2` to your command line, or if you're sure you want to
             rustc_debug_assertions: rust_rustc_debug_assertions.unwrap_or(rust_debug == Some(true)),
             rustc_default_linker: rust_default_linker,
             rustc_error_format: flags_rustc_error_format,
-            rustc_perf_benchmark_jobs: perf_benchmark_jobs,
-            rustc_perf_path: perf_rustc_perf_path,
-            rustc_perf_prepare_jobs: perf_prepare_jobs,
             rustdoc_pgo: pgo_rustdoc,
             rustfmt_info,
             sanitizers: build_sanitizers.unwrap_or(false),
@@ -1638,7 +1606,6 @@ NOTE: Please add `--stage 2` to your command line, or if you're sure you want to
                 .unwrap_or(rust_debug == Some(true)),
             vendor,
             verbose_tests,
-            wasm_panic_unwind_default: wasm_panic_unwind_default.unwrap_or(false),
             wasm_proc_macros: wasm_proc_macros.unwrap_or(false),
             windows_rc: build_windows_rc.map(PathBuf::from),
             yarn: build_yarn.map(PathBuf::from),
@@ -1980,11 +1947,9 @@ NOTE: Please add `--stage 2` to your command line, or if you're sure you want to
             .unwrap_or(
                 if target.contains("fuchsia")
                     || (target.contains("hexagon") && !target.contains("qurt"))
-                    || target.contains("vega")
                 {
-                    // Fuchsia, Hexagon Linux and Vega OS use in-tree llvm-libunwind.
+                    // Fuchsia and Hexagon Linux use in-tree llvm-libunwind.
                     // Hexagon QuRT uses libc_eh from the Hexagon SDK instead.
-                    // Vega OS has no shared libgcc_s for apps.
                     LlvmLibunwind::InTree
                 } else {
                     LlvmLibunwind::No
@@ -2194,8 +2159,7 @@ fn postprocess_toml(
 ) {
     let git_info = GitInfo::new(false, src_dir, exec_ctx);
 
-    // Unit tests expect the same defaults in a source tarball as in a Git checkout.
-    if cfg!(not(test)) && git_info.is_from_tarball() && toml.profile.is_none() {
+    if git_info.is_from_tarball() && toml.profile.is_none() {
         toml.profile = Some("dist".into());
     }
 
@@ -2582,7 +2546,7 @@ pub(crate) fn update_submodule<'a>(
             // This syntax isn't accepted by `branch.{branch}`. Strip it.
             let branch = current_branch.stdout();
             let branch = branch.trim();
-            let branch = branch.trim_prefix("heads/");
+            let branch = branch.strip_prefix("heads/").unwrap_or(branch);
             git.arg("-c").arg(format!("branch.{branch}.remote=origin"));
         }
         git.args(["submodule", "update", "--init", "--recursive", "--depth=1"]);

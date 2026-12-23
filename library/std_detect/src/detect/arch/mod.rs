@@ -12,7 +12,11 @@ mod riscv;
 #[macro_use]
 mod powerpc;
 #[macro_use]
+mod powerpc64;
+#[macro_use]
 mod mips;
+#[macro_use]
+mod mips64;
 #[macro_use]
 mod loongarch;
 #[macro_use]
@@ -20,41 +24,44 @@ mod s390x;
 
 cfg_select! {
     any(target_arch = "x86", target_arch = "x86_64") => {
-        pub use x86::__is_feature_detected;
-        pub(crate) use x86::Feature;
+        #[stable(feature = "simd_x86", since = "1.27.0")]
+        pub use x86::*;
     }
     target_arch = "arm" => {
-        pub use arm::__is_feature_detected;
-        pub(crate) use arm::Feature;
+        #[unstable(feature = "stdarch_arm_feature_detection", issue = "111190")]
+        pub use arm::*;
     }
     any(target_arch = "aarch64", target_arch = "arm64ec") => {
-        pub use aarch64::__is_feature_detected;
-        pub(crate) use aarch64::Feature;
+        #[stable(feature = "simd_aarch64", since = "1.60.0")]
+        pub use aarch64::*;
     }
     any(target_arch = "riscv32", target_arch = "riscv64") => {
-        pub use riscv::__is_feature_detected;
-        pub(crate) use riscv::Feature;
+        #[unstable(feature = "stdarch_riscv_feature_detection", issue = "111192")]
+        pub use riscv::*;
     }
-    any(target_arch = "powerpc", target_arch = "powerpc64") => {
-        pub use powerpc::__is_feature_detected;
-        pub(crate) use powerpc::Feature;
+    target_arch = "powerpc" => {
+        #[unstable(feature = "stdarch_powerpc_feature_detection", issue = "111191")]
+        pub use powerpc::*;
     }
-    any(
-        target_arch = "mips",
-        target_arch = "mips32r6",
-        target_arch = "mips64",
-        target_arch = "mips64r6"
-    ) => {
-        pub use mips::__is_feature_detected;
-        pub(crate) use mips::Feature;
+    target_arch = "powerpc64" => {
+        #[unstable(feature = "stdarch_powerpc_feature_detection", issue = "111191")]
+        pub use powerpc64::*;
+    }
+    target_arch = "mips" => {
+        #[unstable(feature = "stdarch_mips_feature_detection", issue = "111188")]
+        pub use mips::*;
+    }
+    target_arch = "mips64" => {
+        #[unstable(feature = "stdarch_mips_feature_detection", issue = "111188")]
+        pub use mips64::*;
     }
     any(target_arch = "loongarch32", target_arch = "loongarch64") => {
-        pub use loongarch::__is_feature_detected;
-        pub(crate) use loongarch::Feature;
+        #[stable(feature = "stdarch_loongarch_feature", since = "1.89.0")]
+        pub use loongarch::*;
     }
     target_arch = "s390x" => {
-        pub use s390x::__is_feature_detected;
-        pub(crate) use s390x::Feature;
+        #[stable(feature = "stdarch_s390x_feature_detection", since = "1.93.0")]
+        pub use s390x::*;
     }
     _ => {
         // Unimplemented architecture:
@@ -63,11 +70,10 @@ cfg_select! {
             Null,
         }
         #[doc(hidden)]
+        #[unstable(feature = "stdarch_internal", issue = "none")]
         pub mod __is_feature_detected {}
 
         impl Feature {
-            #[doc(hidden)]
-            pub(crate) const ALL: &[Self] = &[];
             #[doc(hidden)]
             pub(crate) fn from_str(_s: &str) -> Result<Feature, ()> {
                 Err(())

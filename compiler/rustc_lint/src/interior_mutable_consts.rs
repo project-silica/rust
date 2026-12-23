@@ -46,7 +46,7 @@ declare_lint! {
     /// of prudence to avoid false-positive and may be extended in the future.
     pub CONST_ITEM_INTERIOR_MUTATIONS,
     Warn,
-    "checks for calls which mutates a interior mutable const-item",
+    "checks for calls which mutates a interior mutable const-item"
 }
 
 declare_lint_pass!(InteriorMutableConsts => [CONST_ITEM_INTERIOR_MUTATIONS]);
@@ -90,7 +90,7 @@ impl<'tcx> LateLintPass<'tcx> for InteriorMutableConsts {
             // Let's do the attribute check after the other checks for perf reasons
             && find_attr!(
                 cx.tcx, method_did,
-                LintShouldNotBeCalledOnConstItems
+                RustcShouldNotBeCalledOnConstItems
             )
             && let Some(method_name) = cx.tcx.opt_item_ident(method_did)
             && let Some(const_name) = cx.tcx.opt_item_ident(const_did)

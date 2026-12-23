@@ -1,13 +1,18 @@
-//@ only-wasm32
+//@ only-wasm32-wasip1
 #![deny(warnings)]
 
-use run_make_support::{rfs, rustc, wasm};
+use run_make_support::{rfs, rustc};
 
 fn main() {
-    rustc().input("foo.rs").arg("-Clto").emit_wasm_core_module().opt().run();
+    rustc()
+        .input("foo.rs")
+        .target("wasm32-wasip1")
+        .arg("-Clto")
+        .arg("-Cstrip=debuginfo")
+        .opt()
+        .run();
 
     let bytes = rfs::read("foo.wasm");
-    let size = wasm::wasm_binary_size(&bytes);
-    println!("{size}");
-    assert!(size < 75_000);
+    println!("{}", bytes.len());
+    assert!(bytes.len() < 50_000);
 }

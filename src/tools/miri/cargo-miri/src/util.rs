@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::ops::Not;
@@ -28,7 +28,7 @@ pub struct CrateRunInfo {
     /// The command-line arguments.
     pub args: Vec<String>,
     /// The environment.
-    pub env: Vec<(String, OsString)>,
+    pub env: Vec<(OsString, OsString)>,
     /// The current working directory.
     pub current_dir: OsString,
     /// The contents passed via standard input.
@@ -40,20 +40,20 @@ impl CrateRunInfo {
     pub fn collect(args: impl Iterator<Item = String>, capture_stdin: bool) -> Self {
         let args = args.collect();
         let env = env::vars_os()
-            // We only need to bother with env vars cargo actually sets.
-            // Those all have UTF-8 names.
-            .filter_map(|(var, val)| Some((var.into_string().ok()?, val)))
             .filter(|(var, _val)| {
-                (   // Env vars cargo sets for crates.
-                    // <https://doc.rust-lang.org/nightly/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-crates>
-                    var == "OUT_DIR"
-                    || var.starts_with("CARGO_")
-                    // Env vars rustdoc sets for its rustc invocation.
-                    || var.starts_with("UNSTABLE_RUSTDOC_")
-                    || var.starts_with("RUSTDOC_")
-                )
-                // We try to avoid storing anything that may contain secrets.
-                && !var.ends_with("_TOKEN")
+                // We only need to bother with env vars cargo actually sets.
+                var.to_str().is_some_and(|var| {
+                    (   // Env vars cargo sets for crates.
+                        // <https://doc.rust-lang.org/nightly/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-crates>
+                        var == "OUT_DIR"
+                        || var.starts_with("CARGO_")
+                        // Env vars rustdoc sets for its rustc invocation.
+                        || var.starts_with("UNSTABLE_RUSTDOC_")
+                        || var.starts_with("RUSTDOC_")
+                    )
+                    // We try to avoid storing anything that may contain secrets.
+                    && !var.ends_with("_TOKEN")
+                })
             })
             .collect();
         let current_dir = env::current_dir().unwrap().into_os_string();
@@ -195,20 +195,20 @@ pub fn ask_to_run(mut cmd: Command, ask: bool, text: &str) {
 
 // Computes the extra flags that need to be passed to cargo to make it behave like the current
 // cargo invocation.
-fn cargo_extra_flags(args: &Args) -> Vec<String> {
+fn cargo_extra_flags() -> Vec<String> {
     let mut flags = Vec::new();
     // Forward `--config` flags.
     let config_flag = "--config";
-    for arg in args.get_arg_flag_values(config_flag) {
+    for arg in get_arg_flag_values(config_flag) {
         flags.push(config_flag.to_string());
-        flags.push(arg.to_string());
+        flags.push(arg);
     }
 
     // Forward `--manifest-path`.
     let manifest_flag = "--manifest-path";
-    if let Some(manifest) = args.get_arg_flag_value(manifest_flag) {
+    if let Some(manifest) = get_arg_flag_value(manifest_flag) {
         flags.push(manifest_flag.to_string());
-        flags.push(manifest.to_string());
+        flags.push(manifest);
     }
 
     // Forwarding `--target-dir` would make sense, but `cargo metadata` does not support that flag.
@@ -216,11 +216,11 @@ fn cargo_extra_flags(args: &Args) -> Vec<String> {
     flags
 }
 
-pub fn get_cargo_metadata(args: &Args) -> Metadata {
+pub fn get_cargo_metadata() -> Metadata {
     // This will honor the `CARGO` env var the same way our `cargo()` does.
     MetadataCommand::new()
         .no_deps()
-        .other_options(cargo_extra_flags(args))
+        .other_options(cargo_extra_flags())
         .exec()
         .unwrap_or_else(|err| show_error!("{}", err))
 }
@@ -251,17 +251,13 @@ pub fn debug_cmd(prefix: &str, verbose: usize, cmd: &Command) {
 /// Get the target directory for miri output.
 ///
 /// Either in an argument passed-in, or from cargo metadata.
-pub fn get_target_dir(args: &Args, meta: &Metadata) -> PathBuf {
-    let mut output = match args.get_arg_flag_value("--target-dir") {
+pub fn get_target_dir(meta: &Metadata) -> PathBuf {
+    let mut output = match get_arg_flag_value("--target-dir") {
         Some(dir) => PathBuf::from(dir),
         None => meta.target_directory.clone().into_std_path_buf(),
     };
     output.push("miri");
     output
-}
-
-fn sysroot_cache_root() -> PathBuf {
-    directories::ProjectDirs::from("org", "rust-lang", "miri").unwrap().cache_dir().to_owned()
 }
 
 /// Determines where the sysroot of this execution is
@@ -271,14 +267,8 @@ pub fn get_sysroot_dir() -> PathBuf {
     match std::env::var_os("MIRI_SYSROOT") {
         Some(dir) => PathBuf::from(dir),
         None => {
-            let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
-            // Toolchain can be an absolute path. Keep just the basename.
-            let toolchain =
-                toolchain.as_ref().and_then(|toolchain| Path::new(toolchain).file_name());
-
-            let mut path = sysroot_cache_root();
-            path.push(toolchain.unwrap_or(OsStr::new("non-rustup")));
-            path
+            let user_dirs = directories::ProjectDirs::from("org", "rust-lang", "miri").unwrap();
+            user_dirs.cache_dir().to_owned()
         }
     }
 }
@@ -303,17 +293,17 @@ pub fn clean_sysroot() {
         )
     }
 
-    let sysroot_cache = sysroot_cache_root();
+    let sysroot_dir = get_sysroot_dir();
 
-    eprintln!("Cleaning sysroot cache at {}", sysroot_cache.display());
+    eprintln!("Cleaning sysroot cache at {}", sysroot_dir.display());
 
     // Keep it simple, just remove the directory.
-    remove_dir_all_idem(&sysroot_cache).unwrap_or_else(|err| show_error!("{}", err));
+    remove_dir_all_idem(&sysroot_dir).unwrap_or_else(|err| show_error!("{}", err));
 }
 
 /// Deletes the Miri target directory
-pub fn clean_target_dir(args: &Args, meta: &Metadata) {
-    let target_dir = get_target_dir(args, meta);
+pub fn clean_target_dir(meta: &Metadata) {
+    let target_dir = get_target_dir(meta);
 
     eprintln!("Cleaning target directory at {}", target_dir.display());
 

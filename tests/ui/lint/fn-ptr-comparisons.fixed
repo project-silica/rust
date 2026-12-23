@@ -9,9 +9,7 @@ fn a() {}
 
 extern "C" fn c() {}
 
-extern "C" fn args(_a: i32) -> i32 {
-    0
-}
+extern "C" fn args(_a: i32) -> i32 { 0 }
 
 struct A {
     f: fn(),

@@ -55,8 +55,7 @@ pub(crate) fn complete_pattern(
     if pattern_ctx.should_suggest_name {
         let mut name_generator = suggest_name::NameGenerator::default();
         if let Some(suggested) = ctx
-            .expected
-            .ty
+            .expected_type
             .as_ref()
             .map(|ty| ty.strip_references())
             .and_then(|ty| name_generator.for_type(&ty, ctx.db, ctx.edition))
@@ -69,7 +68,7 @@ pub(crate) fn complete_pattern(
     let single_variant_enum = |enum_: hir::Enum| enum_.num_variants(ctx.db) == 1;
 
     if let Some(hir::Adt::Enum(e)) =
-        ctx.expected.ty.as_ref().and_then(|ty| ty.strip_references().as_adt())
+        ctx.expected_type.as_ref().and_then(|ty| ty.strip_references().as_adt())
         && (refutable || single_variant_enum(e))
     {
         super::enum_variants_with_paths(
@@ -95,7 +94,7 @@ pub(crate) fn complete_pattern(
                 hir::ModuleDef::EnumVariant(variant)
                     if refutable || single_variant_enum(variant.parent_enum(ctx.db)) =>
                 {
-                    acc.add_variant_pat(ctx, pattern_ctx, None, variant, name.clone());
+                    acc.add_variant_pat(ctx, pattern_ctx, None, variant, Some(name.clone()));
                     false
                 }
                 hir::ModuleDef::Adt(hir::Adt::Enum(e)) => refutable || single_variant_enum(e),

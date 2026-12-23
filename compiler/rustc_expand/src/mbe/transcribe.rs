@@ -25,7 +25,7 @@ use crate::diagnostics::{
 };
 use crate::mbe::macro_parser::NamedMatch;
 use crate::mbe::macro_parser::NamedMatch::*;
-use crate::mbe::metavar_expr::{MetaVarExprConcatElem, validate_ident_kind};
+use crate::mbe::metavar_expr::{MetaVarExprConcatElem, RAW_IDENT_ERR};
 use crate::mbe::{self, KleeneOp, MetaVarExpr};
 
 /// Context needed to perform transcription of metavariable expressions.
@@ -87,6 +87,7 @@ struct Marker {
     // Most macro bodies have only one context. Keep that entry inline and
     // allocate the map only for additional contexts in generated macros.
     cache: Option<(SyntaxContext, SyntaxContext)>,
+    fallback_cache: FxHashMap<SyntaxContext, SyntaxContext>,
 }
 
 impl Marker {
@@ -103,7 +104,10 @@ impl Marker {
                 self.cache = Some((ctxt, marked));
                 marked
             }
-            _ => ctxt.apply_mark(self.expand_id.to_expn_id(), self.transparency),
+            _ => *self
+                .fallback_cache
+                .entry(ctxt)
+                .or_insert_with(|| ctxt.apply_mark(self.expand_id.to_expn_id(), self.transparency)),
         });
     }
 }
@@ -184,7 +188,7 @@ pub(super) fn transcribe<'a>(
     let mut tscx = TranscrCtx {
         psess,
         interp,
-        marker: Marker { expand_id, transparency, cache: None },
+        marker: Marker { expand_id, transparency, cache: None, fallback_cache: Default::default() },
         repeats: Vec::new(),
         stack: smallvec![Frame::new_delimited(
             src,
@@ -1029,15 +1033,21 @@ fn extract_symbol_from_pnr<'a>(
 ) -> PResult<'a, Symbol> {
     match pnr {
         ParseNtResult::Ident(nt_ident, kind) => {
-            validate_ident_kind(dcx, *kind, span_err)?;
-            Ok(nt_ident.name)
+            if let IdentKind::Raw = kind {
+                Err(dcx.struct_span_err(span_err, RAW_IDENT_ERR))
+            } else {
+                Ok(nt_ident.name)
+            }
         }
         ParseNtResult::Tt(TokenTree::Token(
             Token { kind: TokenKind::Ident(symbol, kind), .. },
             _,
         )) => {
-            validate_ident_kind(dcx, *kind, span_err)?;
-            Ok(*symbol)
+            if let IdentKind::Raw = kind {
+                Err(dcx.struct_span_err(span_err, RAW_IDENT_ERR))
+            } else {
+                Ok(*symbol)
+            }
         }
         ParseNtResult::Tt(TokenTree::Token(
             Token {

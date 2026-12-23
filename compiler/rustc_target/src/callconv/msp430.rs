@@ -1,9 +1,9 @@
 // Reference: MSP430 Embedded Application Binary Interface
 // https://www.ti.com/lit/an/slaa534a/slaa534a.pdf
 
-use rustc_abi::{CanonAbi, TyAbiInterface};
+use rustc_abi::TyAbiInterface;
 
-use crate::callconv::{ArgAbi, ComputeCallConv};
+use crate::callconv::{ArgAbi, FnAbi};
 
 // 3.5 Structures or Unions Passed and Returned by Reference
 //
@@ -34,27 +34,18 @@ where
     }
 }
 
-pub(crate) struct MSP430CallConv;
-
-impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for MSP430CallConv
+pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
 where
     Ty: TyAbiInterface<'a, C> + Copy,
 {
-    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
-        Self
+    if !fn_abi.ret.is_ignore() {
+        classify_ret(&mut fn_abi.ret);
     }
 
-    fn passes_zsts(&self) -> bool {
-        true
-    }
-
-    fn compute_ret_abi(&mut self, _cx: &C, ret: &mut ArgAbi<'a, Ty>) {
-        if !ret.is_ignore() {
-            classify_ret(ret);
+    for arg in fn_abi.args.iter_mut() {
+        if arg.is_ignore() {
+            continue;
         }
-    }
-
-    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
         classify_arg(cx, arg);
     }
 }

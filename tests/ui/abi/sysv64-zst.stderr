@@ -5,7 +5,9 @@ error: fn_abi_of(pass_zst) = FnAbi {
                        ty: (),
                        layout: Layout {
                            size: Size(0 bytes),
-                           align: $SOME_ALIGN,
+                           align: AbiAlign {
+                               abi: $SOME_ALIGN,
+                           },
                            backend_repr: Memory {
                                sized: true,
                            },
@@ -20,7 +22,6 @@ error: fn_abi_of(pass_zst) = FnAbi {
                            },
                            max_repr_align: None,
                            unadjusted_abi_align: $SOME_ALIGN,
-                           trivial_abi: true,
                            randomization_seed: 0,
                        },
                    },
@@ -32,7 +33,9 @@ error: fn_abi_of(pass_zst) = FnAbi {
                    ty: (),
                    layout: Layout {
                        size: Size(0 bytes),
-                       align: $SOME_ALIGN,
+                       align: AbiAlign {
+                           abi: $SOME_ALIGN,
+                       },
                        backend_repr: Memory {
                            sized: true,
                        },
@@ -47,7 +50,6 @@ error: fn_abi_of(pass_zst) = FnAbi {
                        },
                        max_repr_align: None,
                        unadjusted_abi_align: $SOME_ALIGN,
-                       trivial_abi: true,
                        randomization_seed: 0,
                    },
                },

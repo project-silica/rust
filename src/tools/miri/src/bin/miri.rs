@@ -45,9 +45,8 @@ use rustc_interface::util::DummyCodegenBackend;
 use rustc_log::tracing::debug;
 use rustc_middle::query::LocalCrate;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::OptLevel;
-use rustc_session::output::ErrorOutputType;
-use rustc_session::{CodegenBackendInit, EarlyDiagCtxt, EarlySession, Session};
+use rustc_session::config::{ErrorOutputType, OptLevel};
+use rustc_session::{EarlyDiagCtxt, EarlySession, Session};
 use rustc_structures::CrateType;
 
 use crate::log::setup::{deinit_loggers, init_early_loggers, init_late_loggers};
@@ -82,11 +81,8 @@ fn run_many_seeds(
     let exit_code =
         sync::IntoDynSyncSend(AtomicU32::new(rustc_driver::EXIT_SUCCESS.cast_unsigned()));
     let num_failed = sync::IntoDynSyncSend(AtomicU32::new(0));
-
-    let range = &many_seeds.seeds;
-    let range = range.start as usize..range.end as usize;
-    sync::par_range(range, |seed| {
-        if let Err(return_code) = eval_entry_once(seed as u64) {
+    sync::par_for_each_in(many_seeds.seeds.clone(), |&seed| {
+        if let Err(return_code) = eval_entry_once(seed.into()) {
             eprintln!("FAILING SEED: {seed}");
             if !many_seeds.keep_going {
                 // `abort_if_errors` would unwind but would not actually stop miri, since
@@ -118,12 +114,14 @@ fn make_miri_codegen_backend(sess: &EarlySession, dep: bool) -> Box<dyn CodegenB
 
     // Use the target_config method of the default codegen backend (eg LLVM) to ensure the
     // calculated target features match said backend by respecting eg -Ctarget-cpu.
-    let native_codegen_backend = rustc_interface::util::get_codegen_backend(
+    let mut native_codegen_backend = rustc_interface::util::get_codegen_backend(
         &early_dcx,
         &sess.opts.sysroot,
         None,
         &sess.target,
     );
+    let _ = native_codegen_backend.init(sess);
+
     Box::new(MiriCodegenBackend { native: native_codegen_backend, dummy: DummyCodegenBackend, dep })
 }
 
@@ -161,10 +159,7 @@ impl rustc_driver::Callbacks for MiriCompilerCalls {
         // Obtain and complete the Miri configuration.
         let mut config = self.miri_config.take().expect("after_analysis must only be called once");
         // Add filename to `miri` arguments.
-        let file_name = tcx.sess.io.input.file_name(tcx.sess);
-        config.args.insert(0, file_name.prefer_local_unconditionally().to_string());
-        // And configure the executable.
-        config.current_exe = file_name.into_local_path().and_then(|p| p.canonicalize().ok());
+        config.args.insert(0, tcx.sess.io.input.filestem().to_string());
 
         // Adjust working directory for interpretation.
         if let Some(cwd) = env::var_os("MIRI_CWD") {
@@ -220,12 +215,10 @@ impl CodegenBackend for MiriCodegenBackend {
         "miri"
     }
 
-    fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
-        let init = CodegenBackendInit::default();
-
-        let (_init, native_target_config) = self.native.init(sess);
-        let config = TargetConfig {
-            rust_target_features: native_target_config.rust_target_features,
+    fn target_config(&self, sess: &EarlySession) -> TargetConfig {
+        let native_target_config = self.native.target_config(sess);
+        TargetConfig {
+            internal_target_features: native_target_config.internal_target_features,
 
             // The basic types and ABI always work.
             has_reliable_f16b: true,
@@ -236,9 +229,7 @@ impl CodegenBackend for MiriCodegenBackend {
             has_reliable_f16_math: cfg!(target_has_reliable_f16_math),
             // Many f128 operations are still missing.
             has_reliable_f128_math: false,
-        };
-
-        (init, config)
+        }
     }
 
     fn target_cpu(&self, _sess: &Session) -> String {
@@ -259,19 +250,11 @@ impl CodegenBackend for MiriCodegenBackend {
         &self,
         ongoing_codegen: Box<dyn Any>,
         sess: &Session,
-        incr_comp_session: Option<&mut rustc_middle::dep_graph::IncrCompSession>,
-    ) -> Box<dyn Any> {
-        self.dummy.join_codegen(ongoing_codegen, sess, incr_comp_session)
-    }
-
-    fn perform_lto(
-        &self,
-        pending_lto: Box<dyn Any>,
-        sess: &Session,
-        incr_comp_session: Option<&mut rustc_middle::dep_graph::IncrCompSession>,
+        incr_comp_session: Option<&rustc_session::IncrCompSession>,
+        outputs: &rustc_session::config::OutputFilenames,
         crate_info: &CrateInfo,
-    ) -> CompiledModules {
-        self.dummy.perform_lto(pending_lto, sess, incr_comp_session, crate_info)
+    ) -> (CompiledModules, rustc_middle::dep_graph::WorkProductMap) {
+        self.dummy.join_codegen(ongoing_codegen, sess, incr_comp_session, outputs, crate_info)
     }
 
     fn link(
@@ -382,9 +365,8 @@ fn run_compiler_and_exit(
     rustc_driver::install_ctrlc_handler();
 
     // Invoke compiler, catch any unwinding panics and handle return code.
-    let exit_code = rustc_driver::catch_with_exit_code(move || {
-        rustc_driver::compiler_entrypoint(args, callbacks)
-    });
+    let exit_code =
+        rustc_driver::catch_with_exit_code(move || rustc_driver::run_compiler(args, callbacks));
     exit(if exit_code == ExitCode::SUCCESS {
         rustc_driver::EXIT_SUCCESS
     } else {
@@ -570,8 +552,6 @@ fn main() -> ExitCode {
             miri_config.address_reuse_cross_thread_rate = 0.0;
             miri_config.cmpxchg_weak_failure_rate = 0.0;
             miri_config.weak_memory_emulation = false;
-        } else if arg == "-Zmiri-error-on-unknown-optional-symbols" {
-            miri_config.error_on_unknown_optional_symbols = true;
         } else if let Some(param) = arg.strip_prefix("-Zmiri-seed=") {
             let seed = param.parse::<u64>().unwrap_or_else(|_| {
                 fatal_error!("-Zmiri-seed must be an integer that fits into u64")

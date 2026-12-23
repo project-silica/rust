@@ -1,4 +1,4 @@
-#![feature(pattern_types)]
+#![feature(pattern_types, pattern_type_macro)]
 #![crate_name = "pattern_types_implementors"]
 
 use std::pat::pattern_type;

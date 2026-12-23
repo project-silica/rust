@@ -40,12 +40,14 @@ pub(super) fn check<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
         .into_iter()
         .chain(args)
         .filter(|arg| {
-            cx.typeck_results().expr_ty(arg).is_unit()
-                && !utils::is_unit_literal(arg)
-                && !matches!(
+            if cx.typeck_results().expr_ty(arg).is_unit() && !utils::is_unit_literal(arg) {
+                !matches!(
                     &arg.kind,
                     ExprKind::Match(.., MatchSource::TryDesugar(_)) | ExprKind::Path(..)
                 )
+            } else {
+                false
+            }
         })
         .collect::<Vec<_>>();
     if !args_to_recover.is_empty() && !is_from_proc_macro(cx, expr) {

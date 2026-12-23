@@ -186,13 +186,16 @@ impl NameGenerator {
     /// # Current implementation
     ///
     /// In current implementation, the function tries to get the name from the first
-    /// uppercase character of the name for the first type bound.
+    /// character of the name for the first type bound.
+    ///
+    /// If the name conflicts with existing generic parameters, it will try to
+    /// resolve the conflict with `for_unique_generic_name`.
     pub fn for_impl_trait_as_generic(&mut self, ty: &ast::ImplTraitType) -> SmolStr {
         let c = ty
             .type_bound_list()
             .and_then(|bounds| {
                 let ty = bounds.bounds().next()?.ty()?;
-                ty.syntax().text().to_smolstr().chars().find(|ch| ch.is_uppercase())
+                ty.syntax().text().char_at(0.into()).filter(|ch| ch.is_alphabetic())
             })
             .unwrap_or('T');
 
@@ -388,7 +391,7 @@ fn from_param(
     };
 
     let (idx, _) = arg_list.args().find_position(|it| it == expr).unwrap();
-    let param = func.params(sema.db).into_iter().nth(idx)?;
+    let param = func.params().into_iter().nth(idx)?;
     let pat = sema.source(param)?.value.right()?.pat()?;
     let name = var_name_from_pat(&pat)?;
     normalize(&name.to_smolstr(), edition)

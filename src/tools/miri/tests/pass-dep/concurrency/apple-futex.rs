@@ -1,38 +1,23 @@
 //@only-target: darwin
-//@compile-flags: -Zmiri-fixed-schedule
-//@run-native
+//@compile-flags: -Zmiri-deterministic-concurrency
 
 use std::time::{Duration, Instant};
-use std::{ptr, sync, thread};
-
-#[path = "../../utils/libc.rs"]
-#[macro_use]
-mod libc_utils;
-use libc_utils::{errno_check, errno_result};
-
-fn yield_now() {
-    if cfg!(miri) {
-        // We control the scheduler so we know this is enough.
-        thread::yield_now();
-    } else {
-        // Without scheduler control, we hope that sleeping a bit is enough.
-        thread::sleep(Duration::from_millis(20));
-    }
-}
+use std::{io, ptr, thread};
 
 fn wake_nobody() {
     let futex = 0;
 
     // Wake 1 waiter. Expect ENOENT as nobody is waiting.
     unsafe {
-        errno_check_err!(
+        assert_eq!(
             libc::os_sync_wake_by_address_any(
                 ptr::from_ref(&futex).cast_mut().cast(),
                 size_of::<i32>(),
                 libc::OS_SYNC_WAKE_BY_ADDRESS_NONE
             ),
-            libc::ENOENT
+            -1
         );
+        assert_eq!(io::Error::last_os_error().raw_os_error().unwrap(), libc::ENOENT);
     }
 }
 
@@ -43,14 +28,15 @@ fn wake_dangling() {
 
     // Expect error since this is now "unmapped" memory.
     unsafe {
-        errno_check_err!(
+        assert_eq!(
             libc::os_sync_wake_by_address_any(
                 ptr,
                 size_of::<i32>(),
                 libc::OS_SYNC_WAKE_BY_ADDRESS_NONE
             ),
-            libc::ENOENT
+            -1
         );
+        assert_eq!(io::Error::last_os_error().raw_os_error().unwrap(), libc::ENOENT);
     }
 }
 
@@ -59,12 +45,15 @@ fn wait_wrong_val() {
 
     // Only wait if the futex value is 456.
     unsafe {
-        errno_check(libc::os_sync_wait_on_address(
-            ptr::from_ref(&futex).cast_mut().cast(),
-            456,
-            size_of::<i32>(),
-            libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
-        ));
+        assert_eq!(
+            libc::os_sync_wait_on_address(
+                ptr::from_ref(&futex).cast_mut().cast(),
+                456,
+                size_of::<i32>(),
+                libc::OS_SYNC_WAIT_ON_ADDRESS_NONE
+            ),
+            0,
+        );
     }
 }
 
@@ -74,9 +63,8 @@ fn wait_timeout() {
     let futex: i32 = 123;
 
     // Wait for 100ms, with nobody waking us up early.
-
-    errno_check_err!(
-        unsafe {
+    unsafe {
+        assert_eq!(
             libc::os_sync_wait_on_address_with_timeout(
                 ptr::from_ref(&futex).cast_mut().cast(),
                 123,
@@ -84,50 +72,47 @@ fn wait_timeout() {
                 libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
                 libc::OS_CLOCK_MACH_ABSOLUTE_TIME,
                 100_000_000,
-            )
-        },
-        libc::ETIMEDOUT
-    );
+            ),
+            -1,
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error().unwrap(), libc::ETIMEDOUT);
+    }
 
     assert!((100..1000).contains(&start.elapsed().as_millis()));
 }
 
-/// Compute a deadline that fires in `ms` milliseconds from now.
-fn deadline_in_ms(ms: u64) -> u64 {
-    // Get clock resolution information.
-    let mut timebase = mach2::mach_time::mach_timebase_info { numer: 0, denom: 0 };
-    assert_eq!(unsafe { mach2::mach_time::mach_timebase_info(&mut timebase) }, libc::KERN_SUCCESS);
-
-    // Convert delta from ms to mach time.
-    let nanos = u128::from(ms) * 1_000_000;
-    let delta =
-        u64::try_from((nanos * u128::from(timebase.denom)).div_ceil(u128::from(timebase.numer)))
-            .unwrap();
-
-    (unsafe { mach2::mach_time::mach_absolute_time() }) + delta
-}
-
 fn wait_absolute_timeout() {
     let start = Instant::now();
+
+    // Get the current monotonic timestamp.
+    #[allow(deprecated)]
+    let mut deadline = unsafe { libc::mach_absolute_time() };
+
+    // Add 100ms.
+    // What we should be doing here is call `mach_timebase_info` to determine the
+    // unit used for `deadline`, but we know what Miri returns for that function:
+    // the unit is nanoseconds.
+    deadline += 100_000_000;
+
     let futex: i32 = 123;
 
     // Wait for 100ms from now, with nobody waking us up early.
-    errno_check_err!(
-        unsafe {
+    unsafe {
+        assert_eq!(
             libc::os_sync_wait_on_address_with_deadline(
                 ptr::from_ref(&futex).cast_mut().cast(),
                 123,
                 size_of::<i32>(),
                 libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
                 libc::OS_CLOCK_MACH_ABSOLUTE_TIME,
-                deadline_in_ms(100),
-            )
-        },
-        libc::ETIMEDOUT
-    );
+                deadline,
+            ),
+            -1,
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error().unwrap(), libc::ETIMEDOUT);
+    }
 
-    let time_passed = start.elapsed().as_millis();
-    assert!((100..1000).contains(&time_passed), "slept for {time_passed}ms");
+    assert!((100..1000).contains(&start.elapsed().as_millis()));
 }
 
 fn wait_wake() {
@@ -136,117 +121,143 @@ fn wait_wake() {
     let t = thread::spawn(move || {
         thread::sleep(Duration::from_millis(100));
         unsafe {
-            errno_check(libc::os_sync_wake_by_address_any(
-                (&raw const FUTEX).cast_mut().cast(),
-                size_of::<i32>(),
-                libc::OS_SYNC_WAKE_BY_ADDRESS_NONE,
-            ));
+            assert_eq!(
+                libc::os_sync_wake_by_address_any(
+                    (&raw const FUTEX).cast_mut().cast(),
+                    size_of::<i32>(),
+                    libc::OS_SYNC_WAKE_BY_ADDRESS_NONE,
+                ),
+                0,
+            );
         }
     });
 
     let start = Instant::now();
 
     unsafe {
-        errno_check(libc::os_sync_wait_on_address(
-            (&raw const FUTEX).cast_mut().cast(),
+        assert_eq!(
+            libc::os_sync_wait_on_address(
+                (&raw const FUTEX).cast_mut().cast(),
+                0,
+                size_of::<i32>(),
+                libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
+            ),
             0,
-            size_of::<i32>(),
-            libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
-        ));
+        );
     }
 
-    let time_passed = start.elapsed().as_millis();
-    assert!((100..1000).contains(&time_passed), "slept for {time_passed}ms");
+    assert!((100..1000).contains(&start.elapsed().as_millis()));
     t.join().unwrap();
 }
 
 fn wait_wake_multiple() {
     let val = 0i32;
     let futex = &val;
-    let remaining_waiters = sync::Mutex::new(Vec::new());
 
     thread::scope(|s| {
         // Spawn some threads and make them wait on the futex.
-        for _ in 0..4 {
-            s.spawn(|| unsafe {
-                let res = errno_result(libc::os_sync_wait_on_address(
-                    ptr::from_ref(futex).cast_mut().cast(),
-                    0,
-                    size_of::<i32>(),
-                    libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
-                ))
-                .unwrap();
-                remaining_waiters.lock().unwrap().push(res);
+        for i in 0..4 {
+            s.spawn(move || unsafe {
+                assert_eq!(
+                    libc::os_sync_wait_on_address(
+                        ptr::from_ref(futex).cast_mut().cast(),
+                        0,
+                        size_of::<i32>(),
+                        libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                    ),
+                    // The last two threads will be woken at the same time,
+                    // but for the first two threads the remaining number
+                    // of waiters should be strictly decreasing.
+                    if i < 2 { 3 - i } else { 0 },
+                );
             });
+
+            thread::yield_now();
         }
-        // Let all threads get blocked.
-        yield_now();
 
         // Wake the threads up again.
         unsafe {
-            errno_check(libc::os_sync_wake_by_address_any(
-                ptr::from_ref(futex).cast_mut().cast(),
-                size_of::<i32>(),
-                libc::OS_SYNC_WAKE_BY_ADDRESS_NONE,
-            ));
+            assert_eq!(
+                libc::os_sync_wake_by_address_any(
+                    ptr::from_ref(futex).cast_mut().cast(),
+                    size_of::<i32>(),
+                    libc::OS_SYNC_WAKE_BY_ADDRESS_NONE,
+                ),
+                0
+            );
 
-            yield_now();
-
-            errno_check(libc::os_sync_wake_by_address_any(
-                ptr::from_ref(futex).cast_mut().cast(),
-                size_of::<i32>(),
-                libc::OS_SYNC_WAKE_BY_ADDRESS_NONE,
-            ));
-
-            yield_now();
+            assert_eq!(
+                libc::os_sync_wake_by_address_any(
+                    ptr::from_ref(futex).cast_mut().cast(),
+                    size_of::<i32>(),
+                    libc::OS_SYNC_WAKE_BY_ADDRESS_NONE,
+                ),
+                0
+            );
 
             // Wake both remaining threads at the same time.
-            errno_check(libc::os_sync_wake_by_address_all(
-                ptr::from_ref(futex).cast_mut().cast(),
-                size_of::<i32>(),
-                libc::OS_SYNC_WAKE_BY_ADDRESS_NONE,
-            ));
+            assert_eq!(
+                libc::os_sync_wake_by_address_all(
+                    ptr::from_ref(futex).cast_mut().cast(),
+                    size_of::<i32>(),
+                    libc::OS_SYNC_WAKE_BY_ADDRESS_NONE,
+                ),
+                0
+            );
         }
-    });
-
-    // Check `remaining_waiters` sequence. The first two must be "3, 2" as we wake them up
-    // separately. On Miri the last two are woken together; natively they can also be one
-    // after the other.
-    let remaining_waiters = remaining_waiters.into_inner().unwrap();
-    assert!(
-        &remaining_waiters == &[3, 2, 0, 0]
-            || (!cfg!(miri)
-                && (&remaining_waiters == &[3, 2, 0, 1] || &remaining_waiters == &[3, 2, 1, 0])),
-        "remaining_waiters sequence is {remaining_waiters:?}",
-    )
+    })
 }
 
 fn param_mismatch() {
     let futex = 0;
     thread::scope(|s| {
-        s.spawn(|| unsafe {
-            let err = errno_result(libc::os_sync_wait_on_address_with_timeout(
-                ptr::from_ref(&futex).cast_mut().cast(),
-                0,
-                size_of::<i32>(),
-                libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
-                libc::OS_CLOCK_MACH_ABSOLUTE_TIME,
-                100_000_000,
-            ))
-            .unwrap_err();
-            assert_eq!(err.raw_os_error().unwrap(), libc::ETIMEDOUT);
+        s.spawn(|| {
+            unsafe {
+                assert_eq!(
+                    libc::os_sync_wait_on_address_with_timeout(
+                        ptr::from_ref(&futex).cast_mut().cast(),
+                        0,
+                        size_of::<i32>(),
+                        libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                        libc::OS_CLOCK_MACH_ABSOLUTE_TIME,
+                        400_000_000,
+                    ),
+                    -1,
+                );
+                assert_eq!(io::Error::last_os_error().raw_os_error().unwrap(), libc::ETIMEDOUT);
+            }
         });
-        yield_now(); // let thread block
+
+        s.spawn(|| {
+            thread::yield_now();
+            unsafe {
+                assert_eq!(
+                    libc::os_sync_wait_on_address(
+                        ptr::from_ref(&futex).cast_mut().cast(),
+                        0,
+                        size_of::<i32>(),
+                        libc::OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                    ),
+                    -1,
+                );
+                // This call fails because it uses the shared flag whereas the first waiter didn't.
+                assert_eq!(io::Error::last_os_error().raw_os_error().unwrap(), libc::EINVAL);
+            }
+        });
+
+        thread::yield_now();
 
         unsafe {
-            let err = errno_result(libc::os_sync_wake_by_address_any(
-                ptr::from_ref(&futex).cast_mut().cast(),
-                size_of::<i8>(),
-                libc::OS_SYNC_WAIT_ON_ADDRESS_SHARED,
-            ))
-            .unwrap_err();
-            // This call fails because there is a size mismatch
-            assert_eq!(err.raw_os_error().unwrap(), libc::EINVAL);
+            assert_eq!(
+                libc::os_sync_wake_by_address_any(
+                    ptr::from_ref(&futex).cast_mut().cast(),
+                    size_of::<i32>(),
+                    libc::OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                ),
+                -1,
+            );
+            // This call fails because it uses the shared flag whereas the waiter didn't.
+            assert_eq!(io::Error::last_os_error().raw_os_error().unwrap(), libc::EINVAL);
         }
     });
 }

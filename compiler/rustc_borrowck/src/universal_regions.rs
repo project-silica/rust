@@ -14,10 +14,10 @@
 use std::cell::Cell;
 use std::iter;
 
-use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_errors::Diag;
 use rustc_hir::BodyOwnerKind;
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_index::IndexVec;
@@ -26,8 +26,8 @@ use rustc_macros::extension;
 use rustc_middle::mir::RETURN_PLACE;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{
-    self, BoundVariableKind, GenericArgs, InlineConstArgs, InlineConstArgsParts, List, RegionVid,
-    Ty, TyCtxt, TypeFoldable, TypeVisitableExt, fold_regions,
+    self, BoundVariableKind, GenericArgs, GenericArgsRef, InlineConstArgs, InlineConstArgsParts,
+    List, RegionVid, Ty, TyCtxt, TypeFoldable, TypeVisitableExt, fold_regions,
 };
 use rustc_span::{ErrorGuaranteed, bug, kw, span_bug, sym};
 use tracing::{debug, instrument};
@@ -99,32 +99,32 @@ pub(crate) struct UniversalRegions<'tcx> {
 pub(crate) enum DefiningTy<'tcx> {
     /// The MIR is a closure. The signature is found via
     /// `ClosureArgs::closure_sig_ty`.
-    Closure(DefId, GenericArgs<'tcx>),
+    Closure(DefId, GenericArgsRef<'tcx>),
 
     /// The MIR is a coroutine. The signature is that coroutines take
     /// no parameters and return the result of
     /// `ClosureArgs::coroutine_return_ty`.
-    Coroutine(DefId, GenericArgs<'tcx>),
+    Coroutine(DefId, GenericArgsRef<'tcx>),
 
     /// The MIR is a special kind of closure that returns coroutines.
     ///
     /// See the documentation on `CoroutineClosureSignature` for details
     /// on how to construct the callable signature of the coroutine from
     /// its args.
-    CoroutineClosure(DefId, GenericArgs<'tcx>),
+    CoroutineClosure(DefId, GenericArgsRef<'tcx>),
 
     /// The MIR is a fn item with the given `DefId` and args. The signature
     /// of the function can be bound then with the `fn_sig` query.
-    FnDef(DefId, GenericArgs<'tcx>),
+    FnDef(DefId, GenericArgsRef<'tcx>),
 
     /// The MIR represents some form of constant. The signature then
     /// is that it has no inputs and a single return value, which is
     /// the value of the constant.
-    Const(DefId, GenericArgs<'tcx>),
+    Const(DefId, GenericArgsRef<'tcx>),
 
     /// The MIR represents an inline const. The signature has no inputs and a
     /// single return value found via `InlineConstArgs::ty`.
-    InlineConst(DefId, GenericArgs<'tcx>),
+    InlineConst(DefId, GenericArgsRef<'tcx>),
 
     // Fake body for a global asm. Not particularly useful or interesting,
     // but we need it so we can properly store the typeck results of the asm
@@ -148,7 +148,7 @@ impl<'tcx> DefiningTy<'tcx> {
                 } else {
                     defining_ty
                 };
-                match defining_ty.kind() {
+                match *defining_ty.kind() {
                     ty::Closure(def_id, args) => DefiningTy::Closure(def_id, args),
                     ty::Coroutine(def_id, args) => DefiningTy::Coroutine(def_id, args),
                     ty::CoroutineClosure(def_id, args) => {
@@ -179,11 +179,7 @@ impl<'tcx> DefiningTy<'tcx> {
                 let ty = body.local_decls[RETURN_PLACE].ty;
                 let typeck_root_def_id = tcx.typeck_root_def_id(body_def_id.to_def_id());
                 let parent_args = GenericArgs::identity_for_item(tcx, typeck_root_def_id);
-                let args = InlineConstArgs::new(
-                    tcx,
-                    InlineConstArgsParts { parent_args: parent_args.as_slice(), ty },
-                )
-                .args;
+                let args = InlineConstArgs::new(tcx, InlineConstArgsParts { parent_args, ty }).args;
                 DefiningTy::InlineConst(body_def_id.to_def_id(), args)
             }
 
@@ -262,7 +258,7 @@ impl<'tcx> DefiningTy<'tcx> {
                 let (&output, tuplized_inputs) =
                     inputs_and_output.skip_binder().split_last().unwrap();
                 assert_eq!(tuplized_inputs.len(), 1, "multiple closure inputs");
-                let ty::Tuple(inputs) = tuplized_inputs[0].kind() else {
+                let &ty::Tuple(inputs) = tuplized_inputs[0].kind() else {
                     bug!("closure inputs not a tuple: {:?}", tuplized_inputs[0]);
                 };
 
@@ -428,7 +424,7 @@ impl<'tcx> DefiningTy<'tcx> {
 
     /// Returns the args of the `DefiningTy`. These are equivalent to the identity
     /// substs of the body, but replaced with region vids.
-    pub(crate) fn args(&self) -> ty::GenericArgs<'tcx> {
+    pub(crate) fn args(&self) -> ty::GenericArgsRef<'tcx> {
         match *self {
             DefiningTy::Closure(_, args)
             | DefiningTy::Coroutine(_, args)
@@ -436,7 +432,7 @@ impl<'tcx> DefiningTy<'tcx> {
             | DefiningTy::FnDef(_, args)
             | DefiningTy::Const(_, args)
             | DefiningTy::InlineConst(_, args) => args,
-            DefiningTy::GlobalAsm(_) => ty::GenericArgs::empty(),
+            DefiningTy::GlobalAsm(_) => ty::List::empty(),
         }
     }
 }
@@ -528,7 +524,7 @@ impl<'tcx> UniversalRegions<'tcx> {
     /// `V[1]: V[2]`.
     pub(crate) fn closure_mapping(
         tcx: TyCtxt<'tcx>,
-        closure_args: GenericArgs<'tcx>,
+        closure_args: GenericArgsRef<'tcx>,
         expected_num_vars: usize,
         closure_def_id: LocalDefId,
     ) -> IndexVec<RegionVid, ty::Region<'tcx>> {
@@ -622,7 +618,7 @@ impl<'tcx> UniversalRegions<'tcx> {
         match self.defining_ty {
             DefiningTy::Closure(def_id, args) => {
                 let v = with_no_trimmed_paths!(
-                    args.as_slice()[tcx.generics_of(def_id).parent_count..]
+                    args[tcx.generics_of(def_id).parent_count..]
                         .iter()
                         .map(|arg| arg.to_string())
                         .collect::<Vec<_>>()
@@ -647,7 +643,7 @@ impl<'tcx> UniversalRegions<'tcx> {
             }
             DefiningTy::Coroutine(def_id, args) => {
                 let v = with_no_trimmed_paths!(
-                    args.as_slice()[tcx.generics_of(def_id).parent_count..]
+                    args[tcx.generics_of(def_id).parent_count..]
                         .iter()
                         .map(|arg| arg.to_string())
                         .collect::<Vec<_>>()
@@ -1022,7 +1018,7 @@ fn for_each_late_bound_region_in_item<'tcx>(
         // that we discover during typeck.
         DefKind::Closure => {
             let ty = tcx.type_of(mir_def_id).instantiate_identity().skip_norm_wip();
-            match ty.kind() {
+            match *ty.kind() {
                 ty::Closure(_, args) => args.as_closure().sig().bound_vars(),
                 ty::CoroutineClosure(_, args) => {
                     args.as_coroutine_closure().coroutine_closure_sig().bound_vars()

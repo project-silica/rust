@@ -8,6 +8,12 @@ IFS=$'\n\t'
 
 source "$(cd "$(dirname "$0")" && pwd)/../shared.sh"
 
+# Silica's fork is a published release with a port on it, on its one branch.
+if [[ "${GITHUB_REPOSITORY:-}" = "project-silica/rust" ]]; then
+    echo "Silica's fork publishes no Rust release. Skipping the check."
+    exit 0
+fi
+
 if isCiBranch automation/bors/try-perf || \
    isCiBranch automation/bors/try || isCiBranch automation/bors/auto; then
     echo "channel verification is only executed on PR builds"

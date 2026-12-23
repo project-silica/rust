@@ -18,7 +18,7 @@ use rustc_middle::ty::{
 };
 use rustc_session::diagnostics::feature_err;
 use rustc_span::edit_distance::find_best_match_for_name;
-use rustc_span::{BytePos, DUMMY_SP, Ident, OrdSpan, Span, Symbol, bug, kw, sym};
+use rustc_span::{BytePos, DUMMY_SP, Ident, Span, Symbol, bug, kw, sym};
 use rustc_trait_selection::error_reporting::traits::report_dyn_incompatibility;
 use rustc_trait_selection::traits::{
     FulfillmentError, dyn_compatibility_violations_for_assoc_item,
@@ -205,10 +205,10 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
 
         let wider_candidate_names: Vec<_> = visible_traits
             .iter()
-            .flat_map(|trait_def_id| {
-                tcx.associated_items(*trait_def_id).named_items_in_definition_order()
+            .flat_map(|trait_def_id| tcx.associated_items(*trait_def_id).in_definition_order())
+            .filter_map(|item| {
+                (!item.is_impl_trait_in_trait() && item.tag() == assoc_tag).then(|| item.name())
             })
-            .filter_map(|item| (item.tag() == assoc_tag).then(|| item.name()))
             .collect();
 
         if let Some(suggested_name) =
@@ -265,8 +265,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                         return self.dcx().emit_err(err);
                     }
 
-                    let trait_args = ty::GenericArgs::identity_for_item(tcx, best_trait);
-                    let trait_args = &trait_args.as_slice()[1..];
+                    let trait_args = &ty::GenericArgs::identity_for_item(tcx, best_trait)[1..];
                     let mut trait_ref = trait_name.clone();
                     let applicability = if let [arg, args @ ..] = trait_args {
                         use std::fmt::Write;
@@ -371,7 +370,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
             && let Some(hir_ty) = constraint.ty()
             && let ty = self.lower_ty(hir_ty)
             && (ty.is_enum() || ty.references_error())
-            && tcx.features().gca()
+            && tcx.features().gca_min_const_items()
         {
             Some(diagnostics::AssocKindMismatchWrapInBracesSugg {
                 lo: hir_ty.span.shrink_to_lo(),
@@ -394,39 +393,14 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         } else {
             (ident.span, None, assoc_tag, assoc_item.tag())
         };
-        let mut def_span: MultiSpan = tcx.def_span(assoc_item.def_id).into();
-        def_span.push_span_context(tcx.def_span(tcx.parent(assoc_item.def_id)));
 
-        let def_kind = tcx.def_kind(self.item_def_id());
-        let item_span = tcx.def_span(self.item_def_id()).shrink_to_lo();
-        let (item_span, enclosing_span) = match def_kind {
-            DefKind::AssocConst | DefKind::AssocFn | DefKind::AssocTy => (
-                item_span,
-                Some(tcx.def_span(tcx.parent(self.item_def_id().into())).shrink_to_lo()),
-            ),
-            DefKind::OpaqueTy => {
-                let item_span = tcx.def_span(tcx.parent(self.item_def_id().into())).shrink_to_lo();
-                let enclosing_span =
-                    if let DefKind::AssocConst | DefKind::AssocFn | DefKind::AssocTy =
-                        tcx.def_kind(tcx.parent(self.item_def_id().into()))
-                    {
-                        Some(tcx.def_span(tcx.parent(self.item_def_id().into())).shrink_to_lo())
-                    } else {
-                        None
-                    };
-                (item_span, enclosing_span)
-            }
-            _ => (item_span, None),
-        };
         self.dcx().emit_err(diagnostics::AssocKindMismatch {
             span,
-            item_span,
-            enclosing_span,
             expected: assoc_tag_str(expected),
             got: assoc_tag_str(got),
             expected_because_label,
             assoc_kind: assoc_tag_str(assoc_item.tag()),
-            def_span,
+            def_span: tcx.def_span(assoc_item.def_id),
             bound_on_assoc_const_label,
             wrap_in_braces_sugg,
         })
@@ -744,7 +718,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
             .resolutions(())
             .confused_type_with_std_module
             .keys()
-            .any(|full_span| full_span.span().contains(span))
+            .any(|full_span| full_span.contains(span))
         {
             err.span_suggestion_verbose(
                 span.shrink_to_lo(),
@@ -969,22 +943,22 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
             return err.emit_err();
         }
 
-        let mut bound_spans: SortedMap<OrdSpan, Vec<String>> = Default::default();
+        let mut bound_spans: SortedMap<Span, Vec<String>> = Default::default();
 
         let mut bound_span_label = |self_ty: Ty<'_>, obligation: &str, quiet: &str| {
             let msg = format!("`{}`", if obligation.len() > 50 { quiet } else { obligation });
             match self_ty.kind() {
                 // Point at the type that couldn't satisfy the bound.
-                ty::Adt(def, _) => bound_spans
-                    .get_mut_or_insert_default(OrdSpan(tcx.def_span(def.did())))
-                    .push(msg),
+                ty::Adt(def, _) => {
+                    bound_spans.get_mut_or_insert_default(tcx.def_span(def.did())).push(msg)
+                }
                 // Point at the trait object that couldn't satisfy the bound.
                 ty::Dynamic(preds, _) => {
                     for pred in preds.iter() {
                         match pred.skip_binder() {
                             ty::ExistentialPredicate::Trait(tr) => {
                                 bound_spans
-                                    .get_mut_or_insert_default(OrdSpan(tcx.def_span(tr.def_id)))
+                                    .get_mut_or_insert_default(tcx.def_span(tr.def_id))
                                     .push(msg.clone());
                             }
                             ty::ExistentialPredicate::Projection(_)
@@ -995,7 +969,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                 // Point at the closure that couldn't satisfy the bound.
                 ty::Closure(def_id, _) => {
                     bound_spans
-                        .get_mut_or_insert_default(OrdSpan(tcx.def_span(def_id)))
+                        .get_mut_or_insert_default(tcx.def_span(*def_id))
                         .push(format!("`{quiet}`"));
                 }
                 _ => {}
@@ -1060,7 +1034,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         );
 
         for (span, mut bounds) in bound_spans {
-            if !tcx.sess.source_map().is_span_accessible(span.0) {
+            if !tcx.sess.source_map().is_span_accessible(span) {
                 continue;
             }
             bounds.sort();
@@ -1071,7 +1045,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                 [bounds @ .., last] => format!("doesn't satisfy {} or {last}", bounds.join(", ")),
                 [] => unreachable!(),
             };
-            err.span_label(span.0, msg);
+            err.span_label(span, msg);
         }
         add_def_label(&mut err);
         err.emit_err()
@@ -1341,7 +1315,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                 );
             }
         }
-        suggestions.sort_by_key(|&(span, _)| span.lo_hi());
+        suggestions.sort_by_key(|&(span, _)| span);
         // There are cases where one bound points to a span within another bound's span, like when
         // you have code like the following (#115019), so we skip providing a suggestion in those
         // cases to avoid having a malformed suggestion.
@@ -1963,7 +1937,7 @@ fn generics_args_err_extend<'a>(
         GenericsArgsErrExtend::SelfTyAlias { def_id, span } => {
             let ty = tcx.at(span).type_of(def_id).instantiate_identity().skip_norm_wip();
             let span_of_impl = tcx.span_of_impl(def_id);
-            let ty::Adt(self_def, _) = ty.kind() else { return };
+            let ty::Adt(self_def, _) = *ty.kind() else { return };
             let def_id = self_def.did();
 
             let type_name = tcx.item_name(def_id);

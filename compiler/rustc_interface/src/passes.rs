@@ -6,7 +6,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use std::{env, fs, iter};
 
 use rustc_ast as ast;
-use rustc_attr_ir::{Attribute, AttributeKind, find_attr};
 use rustc_attr_parsing::{AttributeParser, ShouldEmit};
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
@@ -22,14 +21,15 @@ use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic, Level};
 use rustc_expand::base::{ExtCtxt, LintStoreExpand};
 use rustc_feature::Features;
 use rustc_fs_util::try_canonicalize;
+use rustc_hir::attrs::AttributeKind;
 use rustc_hir::def_id::{LOCAL_CRATE, StableCrateId, StableCrateIdMap};
 use rustc_hir::definitions::Definitions;
+use rustc_hir::{Attribute, find_attr};
 use rustc_incremental::setup_dep_graph;
 use rustc_lint::{BufferedEarlyLint, EarlyCheckNode, LintStore, unerased_lint_store};
 use rustc_metadata::EncodedMetadata;
 use rustc_metadata::creader::CStore;
 use rustc_middle::arena::Arena;
-use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::middle::resolve::{ResolverAstLowering, ResolverGlobalCtxt};
 use rustc_middle::ty::{self, RegisteredTools, TyCtxt};
 use rustc_middle::util::Providers;
@@ -37,16 +37,15 @@ use rustc_parse::lexer::StripTokens;
 use rustc_parse::{new_parser_from_file, new_parser_from_source_str, unwrap_or_emit_fatal};
 use rustc_passes::{abi_test, input_stats, layout_test};
 use rustc_resolve::{Resolver, ResolverOutputs};
-use rustc_session::Session;
-use rustc_session::config::{Input, Offload, OutFileName, OutputFilenames};
+use rustc_session::config::{Input, OutFileName, OutputFilenames, OutputType};
 use rustc_session::diagnostics::feature_err;
-use rustc_session::output::{OutputType, filename_for_input, invalid_output_for_target};
+use rustc_session::output::{filename_for_input, invalid_output_for_target};
 use rustc_session::search_paths::PathKind;
+use rustc_session::{IncrCompSession, Session};
 use rustc_span::{
-    DUMMY_SP, ErrorGuaranteed, ExpnKind, FileName, SourceFileHash, SourceFileHashAlgorithm, Span,
-    Symbol, sym,
+    DUMMY_SP, ErrorGuaranteed, ExpnKind, SourceFileHash, SourceFileHashAlgorithm, Span, Symbol, sym,
 };
-use rustc_structures::CrateType;
+use rustc_structures::{CrateType, Limit};
 use rustc_trait_selection::{solve, traits};
 use tracing::{info, instrument};
 
@@ -63,14 +62,12 @@ pub fn parse<'a>(sess: &'a Session) -> ast::Crate {
                     StripTokens::ShebangAndFrontmatter,
                     None,
                 ),
-                instr @ (Input::Str { input, .. } | Input::DocTestStr { input, .. }) => {
-                    new_parser_from_source_str(
-                        &sess.psess,
-                        instr.file_name(sess),
-                        input.clone(),
-                        StripTokens::ShebangAndFrontmatter,
-                    )
-                }
+                Input::Str { input, name } => new_parser_from_source_str(
+                    &sess.psess,
+                    name.clone(),
+                    input.clone(),
+                    StripTokens::ShebangAndFrontmatter,
+                ),
             });
             parser.parse_crate_mod()
         })
@@ -79,14 +76,9 @@ pub fn parse<'a>(sess: &'a Session) -> ast::Crate {
             guar.raise_fatal();
         });
 
-    let crate_root = match sess.io.input.file_name(sess) {
-        FileName::Real(path) | FileName::DocTest(path, _) => Some(path),
-        _ => None,
-    };
     rustc_builtin_macros::cmdline_attrs::inject(
         &mut krate,
         &sess.psess,
-        crate_root,
         &sess.opts.unstable_opts.crate_attr,
     );
 
@@ -208,7 +200,7 @@ fn configure_and_expand(
         }
 
         // Create the config for macro expansion
-        let recursion_limit = tcx.recursion_limit();
+        let recursion_limit = get_recursion_limit(pre_configured_attrs, sess);
         let cfg = rustc_expand::expand::ExpansionConfig {
             crate_name,
             features,
@@ -231,14 +223,9 @@ fn configure_and_expand(
 
         // The rest is error reporting and stats
 
-        sess.psess.buffered_lints.with_lock(
-            |buffered_lints: &mut Option<Vec<BufferedEarlyLint>>| {
-                buffered_lints
-                    .as_mut()
-                    .expect("Buffered lints are not stolen yet")
-                    .append(&mut ecx.buffered_early_lint);
-            },
-        );
+        sess.psess.buffered_lints.with_lock(|buffered_lints: &mut Vec<BufferedEarlyLint>| {
+            buffered_lints.append(&mut ecx.buffered_early_lint);
+        });
 
         sess.time("check_unused_macros", || {
             ecx.check_unused_macros();
@@ -277,10 +264,6 @@ fn configure_and_expand(
             resolver.lint_buffer(),
         )
     });
-
-    if features.rustc_attrs() {
-        rustc_ast_passes::show_spans::check_crate(sess, &krate);
-    }
 
     let crate_types = tcx.crate_types();
     let is_executable_crate = crate_types.contains(&CrateType::Executable);
@@ -442,9 +425,8 @@ fn early_lint_checks(tcx: TyCtxt<'_>, (): ()) {
 
     // Add all buffered lints from the `ParseSess` to the `Session`.
     sess.psess.buffered_lints.with_lock(|buffered_lints| {
-        let buffered_lints = buffered_lints.take().expect("Buffered lints are not stolen yet");
         info!("{} parse sess buffered_lints", buffered_lints.len());
-        for early_lint in buffered_lints {
+        for early_lint in buffered_lints.drain(..) {
             lint_buffer.add_early_lint(early_lint);
         }
     });
@@ -452,7 +434,7 @@ fn early_lint_checks(tcx: TyCtxt<'_>, (): ()) {
     // Gate identifiers containing invalid Unicode codepoints that were recovered during lexing.
     sess.psess.bad_unicode_identifiers.with_lock(|identifiers| {
         for (ident, mut spans) in identifiers.drain(..) {
-            spans.sort_by_key(|span| span.lo_hi());
+            spans.sort();
             if ident == sym::ferris {
                 enum FerrisFix {
                     SnakeCase,
@@ -908,47 +890,23 @@ pub fn write_interface<'tcx>(tcx: TyCtxt<'tcx>) {
     }
 }
 
-pub fn finish_and_emit_metadata<'tcx>(tcx: TyCtxt<'tcx>) -> EncodedMetadata {
-    // Hook for tests.
-    if let Some((def_id, _)) = tcx.entry_fn(())
-        && find_attr!(tcx, def_id, RustcDelayedBugFromInsideQuery)
-    {
-        tcx.ensure_ok().trigger_delayed_bug(def_id);
-    }
-
-    // Don't encode metadata or do code generation if there were any errors.
-    // Likewise if there were any delayed bugs, because both will likely cause
-    // more ICEs, obscuring the original problem.
-    if let Some(guar) = tcx.sess.dcx().has_errors_or_delayed_bugs() {
-        guar.raise_fatal();
-    }
-
-    let metadata = match rustc_metadata::fs::encode_and_write_metadata(tcx) {
-        Ok(metadata) => metadata,
-        Err(guar) => guar.raise_fatal(),
-    };
-
-    metadata
-}
-
 pub static DEFAULT_QUERY_PROVIDERS: LazyLock<Providers> = LazyLock::new(|| {
     let providers = &mut Providers::default();
-    providers.queries.required_analysis = run_required_analyses;
+    providers.queries.analysis = analysis;
     providers.queries.resolver_for_lowering_raw = resolver_for_lowering_raw;
     providers.queries.stripped_cfg_items = |tcx, _| &tcx.resolutions(()).stripped_cfg_items[..];
-    providers.queries.get_lang_items = |tcx, ()| &tcx.resolutions(()).lang_items;
     providers.queries.resolutions = |tcx, ()| tcx.resolver_for_lowering_raw(()).2;
     providers.queries.early_lint_checks = early_lint_checks;
     providers.queries.env_var_os = env_var_os;
     providers.queries.proc_macro_decls_static = |tcx, _| tcx.hir_crate_items(()).proc_macro_decls();
     rustc_ast_lowering::provide(&mut providers.queries);
+    limits::provide(&mut providers.queries);
     rustc_expand_queries::provide(&mut providers.queries);
     rustc_const_eval::provide(providers);
     rustc_middle::hir::provide(&mut providers.queries);
     rustc_borrowck::provide(&mut providers.queries);
     rustc_incremental::provide(providers);
     rustc_mir_build::provide(providers);
-    rustc_mir_dataflow::provide(providers);
     rustc_mir_transform::provide(providers);
     rustc_monomorphize::provide(providers);
     rustc_privacy::provide(&mut providers.queries);
@@ -1015,9 +973,8 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
     // incr. comp. yet.
     dep_graph.assert_ignored();
 
-    let query_result_on_disk_cache = incr_comp_session.as_ref().map(|incr_comp_session| {
-        rustc_incremental::load_query_result_cache(sess, incr_comp_session)
-    });
+    let query_result_on_disk_cache =
+        rustc_incremental::load_query_result_cache(sess, incr_comp_session.as_ref());
 
     let codegen_backend = &compiler.codegen_backend;
     let mut providers = *DEFAULT_QUERY_PROVIDERS;
@@ -1028,10 +985,6 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
     }
 
     let incremental = dep_graph.is_fully_enabled();
-    let track_present = incremental
-        || sess.opts.unstable_opts.incremental_verify_ich
-        || sess.prof.enabled()
-        || cfg!(debug_assertions);
 
     // Note: this function body is the origin point of the widely-used 'tcx lifetime.
     //
@@ -1064,7 +1017,6 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
             providers.extern_queries,
             query_result_on_disk_cache,
             incremental,
-            track_present,
         ),
         providers.hooks,
         compiler.current_gcx.clone(),
@@ -1074,13 +1026,11 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
             feed.crate_name(crate_name);
 
             let feed = tcx.feed_unit_query();
-            let features = tcx.arena.alloc(rustc_expand::config::features(
+            feed.features_query(tcx.arena.alloc(rustc_expand::config::features(
                 tcx.sess,
                 &pre_configured_attrs,
                 crate_name,
-            ));
-            feed.features_query(features);
-            feed.limits(limits::get_limits(&pre_configured_attrs, tcx.sess, features));
+            )));
             feed.crate_for_resolver(tcx.arena.alloc(Steal::new((krate, pre_configured_attrs))));
             feed.output_filenames(Arc::new(outputs));
 
@@ -1140,7 +1090,7 @@ pub fn emit_delayed_lints(tcx: TyCtxt<'_>) {
 
 /// Runs all analyses that we guarantee to run, even if errors were reported in earlier analyses.
 /// This function never fails.
-fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
+fn run_required_analyses(tcx: TyCtxt<'_>) {
     if tcx.sess.opts.unstable_opts.input_stats {
         rustc_passes::input_stats::print_hir_stats(tcx);
     }
@@ -1153,8 +1103,6 @@ fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
     // This is needed since the `hir_id_validator::check_crate` call above is not guaranteed
     // to use `hir_crate_items`.
     tcx.ensure_done().hir_crate_items(());
-
-    tcx.untracked().definitions.write().commit_end_of_determinism();
 
     rustc_passes::delegation::check_glob_and_list_delegations_target_expr(tcx);
 
@@ -1181,6 +1129,13 @@ fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
                     tcx.ensure_ok().check_mod_unstable_api_usage(module);
                 });
             },
+            &mut || {
+                // We force these queries to run,
+                // since they might not otherwise get called.
+                // This marks the corresponding crate-level attributes
+                // as used, and ensures that their values are valid.
+                tcx.ensure_ok().limits(());
+            },
         ]);
     });
 
@@ -1196,18 +1151,15 @@ fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
     // This improves performance by allowing lock-free access to them.
     tcx.untracked().definitions.freeze();
 
-    sess.time("MIR_checking", || {
+    sess.time("MIR_borrow_checking", || {
         tcx.par_hir_body_owners(|def_id| {
-            if tcx.is_intrinsic_that_must_be_overridden(def_id) {
-                return; // there is no MIR body that we can check
-            }
             let not_typeck_child = !tcx.is_typeck_child(def_id.to_def_id());
             if not_typeck_child {
                 // Child unsafety and borrowck happens together with the parent
                 tcx.ensure_ok().check_unsafety(def_id);
             }
             if tcx.is_trivial_const(def_id) {
-                return; // we will never look at the MIR for trivial consts, so avoid building it
+                return;
             }
             if not_typeck_child {
                 tcx.ensure_ok().mir_borrowck(def_id);
@@ -1245,8 +1197,8 @@ fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
 
 /// Runs the type-checking, region checking and other miscellaneous analysis
 /// passes on the crate.
-pub fn full_analysis(tcx: TyCtxt<'_>) {
-    tcx.ensure_ok().required_analysis(());
+fn analysis(tcx: TyCtxt<'_>, (): ()) {
+    run_required_analyses(tcx);
 
     let sess = tcx.sess;
 
@@ -1321,9 +1273,7 @@ pub fn full_analysis(tcx: TyCtxt<'_>) {
     if tcx.sess.opts.unstable_opts.validate_mir {
         sess.time("ensuring_final_MIR_is_computable", || {
             tcx.par_hir_body_owners(|def_id| {
-                if !tcx.is_trivial_const(def_id)
-                    && !tcx.is_intrinsic_that_must_be_overridden(def_id)
-                {
+                if !tcx.is_trivial_const(def_id) {
                     tcx.instance_mir(ty::InstanceKind::Item(def_id.into()));
                 }
             });
@@ -1336,50 +1286,55 @@ pub fn full_analysis(tcx: TyCtxt<'_>) {
 pub(crate) fn start_codegen<'tcx>(
     codegen_backend: &dyn CodegenBackend,
     tcx: TyCtxt<'tcx>,
-) -> (Box<dyn Any>, CrateInfo) {
+) -> (Box<dyn Any>, CrateInfo, EncodedMetadata) {
     tcx.sess.timings.start_section(tcx.sess.dcx(), TimingSection::Codegen);
+
+    // Hook for tests.
+    if let Some((def_id, _)) = tcx.entry_fn(())
+        && find_attr!(tcx, def_id, RustcDelayedBugFromInsideQuery)
+    {
+        tcx.ensure_ok().trigger_delayed_bug(def_id);
+    }
+
     // Don't run this test assertions when not doing codegen. Compiletest tries to build
     // build-fail tests in check mode first and expects it to not give an error in that case.
     if tcx.sess.opts.output_types.should_codegen() {
         rustc_symbol_mangling::test::dump_symbol_names_and_def_paths(tcx);
     }
 
+    // Don't do code generation if there were any errors. Likewise if
+    // there were any delayed bugs, because codegen will likely cause
+    // more ICEs, obscuring the original problem.
+    if let Some(guar) = tcx.sess.dcx().has_errors_or_delayed_bugs() {
+        guar.raise_fatal();
+    }
+
     info!("Pre-codegen\n{:?}", tcx.debug_stats());
 
-    // This is placeholder logic waiting for UI improvements. We emit the host metadata if:
-    // - This is a host metadata only build triggered with a path (`-Zoffload=HostMetadata=<path>`)
-    // - Or to the default path if `-Zoffload=Host` is passed during a build
-    // We also avoid running the codegen backend if this is a host metadata only run.
-    let offload_host_metadata = tcx
+    let metadata = match rustc_metadata::fs::encode_and_write_metadata(tcx) {
+        Ok(metadata) => metadata,
+        Err(guar) => guar.raise_fatal(),
+    };
+
+    let is_host_metadata = tcx
         .sess
         .opts
         .unstable_opts
         .offload
         .iter()
-        .find_map(|o| if let Offload::HostMetadata(path) = o { Some(path) } else { None });
-
-    let run_codegen_backend = !tcx.sess.opts.unstable_opts.no_codegen
-        && tcx.sess.opts.output_types.should_codegen()
-        && offload_host_metadata.is_none();
-
-    let is_offload_host = tcx.sess.opts.unstable_opts.offload.contains(&Offload::Host);
-
-    let offload_path = if let Some(path) = offload_host_metadata {
-        Some(PathBuf::from(path))
-    } else if is_offload_host && run_codegen_backend {
-        Some(tcx.output_filenames(()).with_extension("roffload"))
-    } else {
-        None
-    };
+        .any(|o| matches!(o, rustc_session::config::Offload::HostMetadata(_)));
 
     let codegen = tcx.sess.time("codegen_crate", || {
-        if let Some(path) = offload_path {
-            let partitions = tcx.collect_and_partition_mono_items(());
-            rustc_monomorphize::pick_kernels_and_write_manifest(tcx, partitions, &path);
-        }
-
-        if !run_codegen_backend {
+        if tcx.sess.opts.unstable_opts.no_codegen
+            || !tcx.sess.opts.output_types.should_codegen()
+            || is_host_metadata
+        {
             tcx.sess.dcx().abort_if_errors();
+
+            if is_host_metadata {
+                rustc_monomorphize::write_host_metadata_offload_manifest(tcx);
+            }
+
             // Linker::link will skip join_codegen in case of a `CompiledModules` Any value.
             Box::new(CompiledModules { modules: vec![], allocator_module: None })
         } else {
@@ -1397,7 +1352,7 @@ pub(crate) fn start_codegen<'tcx>(
 
     let crate_info = CrateInfo::new(tcx, codegen_backend.target_cpu(tcx.sess));
 
-    (codegen, crate_info)
+    (codegen, crate_info, metadata)
 }
 
 /// Compute and validate the crate name.
@@ -1453,7 +1408,7 @@ pub(crate) fn parse_crate_name(
     attrs: &[ast::Attribute],
     emit_errors: ShouldEmit,
 ) -> Option<(Symbol, Span)> {
-    let Attribute::Parsed(AttributeKind::CrateName { name, name_span, .. }) =
+    let rustc_hir::Attribute::Parsed(AttributeKind::CrateName { name, name_span, .. }) =
         AttributeParser::parse_limited_sym_should_emit(
             sess,
             attrs,
@@ -1522,16 +1477,6 @@ pub fn collect_crate_types(
         }
     }
 
-    // GPU code is never run as a binary; the offload runtime looks up kernels by
-    // name, and only cdylibs export their symbols.
-    if session.opts.unstable_opts.offload.iter().any(|o| matches!(o, Offload::Device(_))) {
-        for crate_type in &mut base {
-            if *crate_type == CrateType::Executable {
-                *crate_type = CrateType::Cdylib;
-            }
-        }
-    }
-
     base.retain(|crate_type| {
         if invalid_output_for_target(session, *crate_type) {
             session.dcx().emit_warn(diagnostics::UnsupportedCrateTypeForTarget {
@@ -1564,4 +1509,20 @@ pub fn collect_crate_types(
 /// option for now
 fn default_output_for_target(sess: &Session) -> CrateType {
     if !sess.target.executables { CrateType::StaticLib } else { CrateType::Executable }
+}
+
+fn get_recursion_limit(krate_attrs: &[ast::Attribute], sess: &Session) -> Limit {
+    let attr = AttributeParser::parse_limited_sym_should_emit(
+        sess,
+        &krate_attrs,
+        &[sym::recursion_limit],
+        DUMMY_SP,
+        None,
+        // errors are fatal here, but lints aren't.
+        // If things aren't fatal we continue, and will parse this again.
+        // That makes the same lint trigger again.
+        // So, no lints here to avoid duplicates.
+        ShouldEmit::EarlyFatal { also_emit_lints: false },
+    );
+    crate::limits::get_recursion_limit(attr.as_slice(), sess)
 }

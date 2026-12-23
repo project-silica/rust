@@ -101,17 +101,9 @@ pub(crate) mod guard {
             mod apple;
             pub(crate) use apple::enable;
         }
-        all(target_thread_local, target_os = "aix") => {
-            mod aix;
-            pub(crate) use aix::enable;
-        }
         target_os = "windows" => {
             mod windows;
             pub(crate) use windows::enable;
-            #[cfg(not(target_thread_local))]
-            mod retained;
-            #[cfg(not(target_thread_local))]
-            pub(crate) use retained::{LOCAL_POINTER_NEEDS_DTOR, cleanup_pending};
         }
         any(
             all(target_family = "wasm", not(target_os = "wasi")),
@@ -138,10 +130,6 @@ pub(crate) mod guard {
             // `std` is the only runtime, so it just calls the destructor functions
             // itself when the time comes.
             pub(crate) fn enable() {}
-            #[cfg(not(target_thread_local))]
-            mod retained;
-            #[cfg(not(target_thread_local))]
-            pub(crate) use retained::{LOCAL_POINTER_NEEDS_DTOR, cleanup_pending};
         }
         target_os = "solid_asp3" => {
             mod solid;
@@ -150,8 +138,6 @@ pub(crate) mod guard {
         _ => {
             mod key;
             pub(crate) use key::enable;
-            #[cfg(not(target_thread_local))]
-            pub(crate) use key::{LOCAL_POINTER_NEEDS_DTOR, cleanup_pending};
         }
     }
 }

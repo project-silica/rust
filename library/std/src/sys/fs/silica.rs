@@ -5,7 +5,7 @@ use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, Ra
 use crate::path::{Component, Path, PathBuf};
 use crate::sync::Arc;
 use crate::sys::fd::FileDesc;
-pub use crate::sys::fs::common::{Dir, ExtraHomeDirs, ExtraMediaDirs, remove_dir_all};
+pub use crate::sys::fs::common::{Dir, remove_dir_all};
 use crate::sys::helpers::run_path_with_cstr;
 use crate::sys::pal::{abi, cvt_errno, unsupported};
 use crate::sys::time::SystemTime;
@@ -104,7 +104,6 @@ pub struct OpenOptions {
     truncate: bool,
     create: bool,
     create_new: bool,
-    pub nofollow: bool,
 }
 
 #[derive(Debug)]
@@ -218,7 +217,6 @@ impl OpenOptions {
             truncate: false,
             create: false,
             create_new: false,
-            nofollow: false,
         }
     }
 
@@ -239,9 +237,6 @@ impl OpenOptions {
     }
     pub fn create_new(&mut self, create_new: bool) {
         self.create_new = create_new;
-    }
-    pub fn nofollow(&mut self, nofollow: bool) {
-        self.nofollow = nofollow;
     }
 
     fn access_mode(&self) -> io::Result<i32> {
@@ -525,12 +520,6 @@ impl DirBuilder {
         run_path_with_cstr(p, &|cpath| {
             cvt_errno(unsafe { abi::__silica_sys_mkdirat(abi::AT_FDCWD, cpath.as_ptr(), 0o777) })
         })
-    }
-}
-
-impl ReadDir {
-    pub fn dir(&self) -> io::Result<Dir> {
-        Dir::open_for_traversal(&self.root)
     }
 }
 

@@ -139,13 +139,11 @@ pub(super) fn needs_normalization<'tcx, T: TypeVisitable<TyCtxt<'tcx>>>(
     // so we can ignore those.
     match infcx.typing_mode_raw().assert_not_erased() {
         // FIXME(#132279): We likely want to reveal opaques during post borrowck analysis
-        TypingMode::Typeck { .. }
-        | TypingMode::PostTypeckThroughBorrowck { .. }
+        TypingMode::Coherence
+        | TypingMode::Typeck { .. }
+        | TypingMode::PostTypeckUntilBorrowck { .. }
         | TypingMode::PostBorrowck { .. } => flags.remove(ty::TypeFlags::HAS_TY_OPAQUE),
         TypingMode::Reflection | TypingMode::PostAnalysis | TypingMode::Codegen => {}
-        TypingMode::Coherence => {
-            unreachable!("old solver coherence")
-        }
     }
 
     value.has_type_flags(flags)
@@ -398,7 +396,7 @@ impl<'a, 'b, 'tcx> TypeFolder<TyCtxt<'tcx>> for AssocTypeNormalizer<'a, 'b, 'tcx
             return ty;
         }
 
-        let ty::Alias(_, data) = ty.kind() else { return ty.super_fold_with(self) };
+        let ty::Alias(_, data) = *ty.kind() else { return ty.super_fold_with(self) };
 
         // We try to be a little clever here as a performance optimization in
         // cases where there are nested projections under binders.
@@ -428,8 +426,9 @@ impl<'a, 'b, 'tcx> TypeFolder<TyCtxt<'tcx>> for AssocTypeNormalizer<'a, 'b, 'tcx
                 // Only normalize `impl Trait` outside of type inference, usually in codegen.
                 match self.selcx.typing_mode() {
                     // FIXME(#132279): We likely want to reveal opaques during post borrowck analysis
-                    TypingMode::Typeck { .. }
-                    | TypingMode::PostTypeckThroughBorrowck { .. }
+                    TypingMode::Coherence
+                    | TypingMode::Typeck { .. }
+                    | TypingMode::PostTypeckUntilBorrowck { .. }
                     | TypingMode::PostBorrowck { .. } => ty.super_fold_with(self),
                     TypingMode::Reflection | TypingMode::PostAnalysis | TypingMode::Codegen => {
                         let recursion_limit = self.cx().recursion_limit();
@@ -449,9 +448,6 @@ impl<'a, 'b, 'tcx> TypeFolder<TyCtxt<'tcx>> for AssocTypeNormalizer<'a, 'b, 'tcx
                         let folded_ty = self.fold_ty(concrete_ty);
                         self.depth -= 1;
                         folded_ty
-                    }
-                    TypingMode::Coherence => {
-                        unreachable!("old solver coherence")
                     }
                 }
             }

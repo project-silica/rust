@@ -6,8 +6,9 @@ LL |         y
    |
 help: a local variable with a similar name exists
    |
-LL |         y: x
-   |          +++
+LL -         y
+LL +         x
+   |
 
 error: aborting due to 1 previous error
 

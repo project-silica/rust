@@ -37,7 +37,7 @@ declare_clippy_lint! {
 declare_clippy_lint! {
     /// ### What it does
     /// Checks for immediate reassignment of fields initialized
-    /// with `Default::default()`.
+    /// with Default::default().
     ///
     /// ### Why is this bad?
     ///It's more idiomatic to use the [functional update syntax](https://doc.rust-lang.org/reference/expressions/struct-expr.html#functional-update-syntax).
@@ -130,7 +130,7 @@ impl<'tcx> LateLintPass<'tcx> for Default {
                 // only when assigning `... = Default::default()`
                 && is_expr_default(cx, expr)
                 && let binding_type = cx.typeck_results().node_type(binding_id)
-                && let ty::Adt(adt, args) = binding_type.kind()
+                && let ty::Adt(adt, args) = *binding_type.kind()
                 && adt.is_struct()
                 && let variant = adt.non_enum_variant()
                 && !variant.field_list_has_applicable_non_exhaustive()

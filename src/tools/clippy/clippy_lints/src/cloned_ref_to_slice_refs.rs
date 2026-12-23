@@ -11,7 +11,7 @@ use rustc_ast::Mutability;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::Applicability;
 use rustc_hir::{Expr, ExprKind, HirId};
-use rustc_lint::{LateContext, LateLintPass, impl_lint_pass, std_or_core};
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::ty;
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind, OverloadedDeref};
 use rustc_span::Symbol;
@@ -88,7 +88,7 @@ impl<'tcx> LateLintPass<'tcx> for ClonedRefToSliceRefs {
             && (!is_mutable(cx, recv) || is_const_evaluatable(cx.tcx, cx.typeck_results(), recv))
 
             // get appropriate crate for `slice::from_ref`
-            && let Some(builtin_crate) = std_or_core(cx)
+            && let Some(builtin_crate) = clippy_utils::std_or_core(cx)
         {
             let mut applicability = Applicability::MachineApplicable;
             let sugg = Sugg::hir_with_context(cx, recv, expr.span.ctxt(), "_", &mut applicability);
@@ -143,7 +143,7 @@ fn is_needless_clone_or_equivalent<'tcx>(
     // being cloned, except for the following special cases:
     // 1. `OsString`, which is first dereferenced to `OsStr` and the borrowed as `&OsStr`.
     // 2. `PathBuf`, which is first dereferenced to `Path` and then borrowed as `&Path`.
-    let adjust_target_ty = if method_ret_ty == method_recv_ty_inner {
+    let adjust_target_ty = if method_ret_ty == *method_recv_ty_inner {
         method_ret_ty
     } else if let Some(after_special_case_ty_name @ (sym::OsStr | sym::Path)) = method_recv_ty_inner.opt_diag_name(cx)
         // Looking for the `OSString -> OSStr` or `PathBuf -> Path` adjustment in the abovementioned special cases

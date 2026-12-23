@@ -9,7 +9,7 @@
 //      12
 //      1
 
-#![feature(no_core, rustc_private)]
+#![feature(no_core)]
 #![no_std]
 #![no_core]
 #![no_main]

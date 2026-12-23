@@ -627,17 +627,17 @@ impl EverInitializedPlaces<'_, '_> {
         if init_loc.statement_index < init_block_data.statements.len() {
             // This case mirrors `apply_primary_statement_effect`.
             queue.push(init_loc.successor_within_block());
-        } else if init.kind == InitKind::OnReturn {
+        } else if init.kind == InitKind::NonPanicPathOnly {
             // This case mirrors `apply_call_return_effect`.
             let TerminatorEdges::AssignOnReturn { return_, .. } =
-                init_block_data.terminator.edges()
+                init_block_data.terminator().edges()
             else {
                 bug!("`NonPanicPathOnly` should only be seen on terminators with return edges");
             };
             queue.extend(return_.into_iter().map(BasicBlock::start_location));
         } else {
             // This case mirrors `apply_primary_terminator_effect`.
-            queue.extend(init_block_data.terminator.successors().map(BasicBlock::start_location));
+            queue.extend(init_block_data.terminator().successors().map(BasicBlock::start_location));
         }
 
         let mut visited = FxIndexSet::default();
@@ -659,7 +659,7 @@ impl EverInitializedPlaces<'_, '_> {
                 }
             }
 
-            queue.extend(block_data.terminator.successors().map(BasicBlock::start_location));
+            queue.extend(block_data.terminator().successors().map(BasicBlock::start_location));
         }
         false
     }
@@ -725,9 +725,10 @@ impl<'tcx> Analysis<'tcx> for EverInitializedPlaces<'_, 'tcx> {
         // Record inits of locals. Projections can be ignored.
         state.gen_all(init_loc_map[location].iter().copied().filter_map(|ii| {
             let init = &move_data.inits[ii];
-            match init.kind {
-                InitKind::Unconditional => move_data.move_paths[init.path].place.as_local(),
-                InitKind::OnReturn => None,
+            if init.kind != InitKind::NonPanicPathOnly {
+                move_data.move_paths[init.path].place.as_local()
+            } else {
+                None
             }
         }));
     }
@@ -745,9 +746,10 @@ impl<'tcx> Analysis<'tcx> for EverInitializedPlaces<'_, 'tcx> {
         let call_loc = self.body.terminator_loc(block);
         state.gen_all(init_loc_map[call_loc].iter().copied().filter_map(|ii| {
             let init = &move_data.inits[ii];
-            match init.kind {
-                InitKind::Unconditional => None,
-                InitKind::OnReturn => move_data.move_paths[init.path].place.as_local(),
+            if init.kind == InitKind::NonPanicPathOnly {
+                move_data.move_paths[init.path].place.as_local()
+            } else {
+                None
             }
         }));
     }

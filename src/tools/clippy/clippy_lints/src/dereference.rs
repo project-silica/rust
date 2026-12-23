@@ -379,10 +379,8 @@ impl<'tcx> LateLintPass<'tcx> for Dereferencing<'tcx> {
                                 if let Some(fn_id) = typeck.type_dependent_def_id(hir_id)
                                     && let Some(trait_id) = cx.tcx.trait_of_assoc(fn_id)
                                     && let arg_ty = cx.tcx.erase_and_anonymize_regions(adjusted_ty)
-                                    && let ty::Ref(_, sub_ty, _) = arg_ty.kind()
-                                    && let args = typeck
-                                        .node_args_opt(hir_id)
-                                        .map_or_default(|args| cx.tcx.mk_args(&args.as_slice()[1..]))
+                                    && let ty::Ref(_, sub_ty, _) = *arg_ty.kind()
+                                    && let args = typeck.node_args_opt(hir_id).map_or_default(|args| &args[1..])
                                     && let impl_ty = if cx
                                         .tcx
                                         .fn_sig(fn_id)
@@ -406,7 +404,7 @@ impl<'tcx> LateLintPass<'tcx> for Dereferencing<'tcx> {
                                             cx,
                                             impl_ty,
                                             trait_id,
-                                            &args.as_slice()[..cx.tcx.generics_of(trait_id).own_params.len() - 1],
+                                            &args[..cx.tcx.generics_of(trait_id).own_params.len() - 1],
                                         ))
                                         // If there's an inherent method, or a method from another trait,
                                         // with the same name that's also implemented on this same type,
@@ -671,9 +669,9 @@ impl<'tcx> LateLintPass<'tcx> for Dereferencing<'tcx> {
             }
 
             if !pat.span.from_expansion()
-                && let ty::Ref(_, tam, _) = cx.typeck_results().pat_ty(pat).kind()
+                && let ty::Ref(_, tam, _) = *cx.typeck_results().pat_ty(pat).kind()
                 // only lint immutable refs, because borrowed `&mut T` cannot be moved out
-                && let ty::Ref(_, _, Mutability::Not) = tam.kind()
+                && let ty::Ref(_, _, Mutability::Not) = *tam.kind()
             {
                 let mut app = Applicability::MachineApplicable;
                 let snip = snippet_with_context(cx, name.span, pat.span.ctxt(), "..", &mut app).0;
@@ -802,7 +800,7 @@ fn is_in_method_chain<'tcx>(cx: &LateContext<'tcx>, e: &'tcx Expr<'tcx>) -> bool
     }
 
     if let Some(parent) = get_parent_expr(cx, e)
-        && parent.span.ctxt() == e.span.ctxt()
+        && parent.span.eq_ctxt(e.span)
     {
         match parent.kind {
             ExprKind::Call(child, _) | ExprKind::MethodCall(_, child, _, _) | ExprKind::Index(child, _, _)
@@ -855,14 +853,14 @@ impl TyCoercionStability {
     // Here `y1` and `y2` would resolve to different types, so the type `&Box<_>` is not stable when
     // switching to auto-dereferencing.
     fn for_hir_ty<'tcx>(ty: &'tcx hir::Ty<'tcx>) -> Self {
-        let TyKind::Ref(_, ty, _) = ty.kind else {
+        let TyKind::Ref(_, ty) = &ty.kind else {
             return Self::None;
         };
         let mut ty = ty;
 
         loop {
-            break match ty.kind {
-                TyKind::Ref(_, ref_ty, _) => {
+            break match ty.ty.kind {
+                TyKind::Ref(_, ref ref_ty) => {
                     ty = ref_ty;
                     continue;
                 },
@@ -889,7 +887,7 @@ impl TyCoercionStability {
                 },
                 TyKind::Slice(_)
                 | TyKind::Array(..)
-                | TyKind::Ptr(..)
+                | TyKind::Ptr(_)
                 | TyKind::FnPtr(_)
                 | TyKind::Pat(..)
                 | TyKind::FieldOf(..)
@@ -912,7 +910,7 @@ impl TyCoercionStability {
     }
 
     fn for_mir_ty<'tcx>(tcx: TyCtxt<'tcx>, def_site_def_id: Option<DefId>, ty: Ty<'tcx>, for_return: bool) -> Self {
-        let ty::Ref(_, mut ty, _) = ty.kind() else {
+        let ty::Ref(_, mut ty, _) = *ty.kind() else {
             return Self::None;
         };
 
@@ -923,7 +921,7 @@ impl TyCoercionStability {
                 .unwrap_or(ty);
         }
         loop {
-            break match ty.kind() {
+            break match *ty.kind() {
                 ty::Ref(_, ref_ty, _) => {
                     ty = ref_ty;
                     continue;
@@ -956,7 +954,7 @@ impl TyCoercionStability {
                 | ty::Placeholder(_)
                 | ty::Dynamic(..)
                 | ty::Param(_) => Self::Reborrow,
-                ty::Adt(_, args) | ty::View(_, args, _)
+                ty::Adt(_, args)
                     if ty.has_placeholders()
                         || ty.has_opaque_types()
                         || (!for_return && args.has_non_region_param()) =>
@@ -990,8 +988,7 @@ impl TyCoercionStability {
                         ..
                     },
                 )
-                | ty::UnsafeBinder(_)
-                | ty::View(..) => Self::Deref,
+                | ty::UnsafeBinder(_) => Self::Deref,
             };
         }
     }
@@ -1023,7 +1020,7 @@ fn ty_contains_infer(ty: &hir::Ty<'_>) -> bool {
 }
 
 fn ty_contains_field(ty: Ty<'_>, name: Symbol) -> bool {
-    if let ty::Adt(adt, _) = ty.kind() {
+    if let ty::Adt(adt, _) = *ty.kind() {
         adt.is_struct() && adt.all_fields().any(|f| f.name == name)
     } else {
         false

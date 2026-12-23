@@ -11,7 +11,7 @@ struct Foo;
 #[diagnostic::on_move(
     message="Foo for {X}",
     label="Bar for {X}",
-    note = "This is `{this}`",
+    note = "This is `{This}`",
 )]
 struct MyType<X> {
     _x: X,

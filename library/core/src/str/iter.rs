@@ -661,9 +661,7 @@ impl<'a, P: Pattern> SplitInternal<'a, P> {
 
         let haystack = self.matcher.haystack();
         match self.matcher.next_match() {
-            // SAFETY: `Searcher` guarantees that:
-            // - `a` and `b` lie on unicode boundaries.
-            // - `a <= b <= haystack().len()` is satisfied.
+            // SAFETY: `Searcher` guarantees that `a` and `b` lie on unicode boundaries.
             Some((a, b)) => unsafe {
                 let elt = haystack.get_unchecked(self.start..a);
                 self.start = b;
@@ -681,11 +679,9 @@ impl<'a, P: Pattern> SplitInternal<'a, P> {
 
         let haystack = self.matcher.haystack();
         match self.matcher.next_match() {
-            // SAFETY: `Searcher` guarantees that:
-            // - `b` lies on unicode boundary.
-            // - `self.start` is either the start of the original string,
+            // SAFETY: `Searcher` guarantees that `b` lies on unicode boundary,
+            // and self.start is either the start of the original string,
             // or `b` was assigned to it, so it also lies on unicode boundary.
-            // - `self.start <= b <= haystack().len()` is satisfied.
             Some((_, b)) => unsafe {
                 let elt = haystack.get_unchecked(self.start..b);
                 self.start = b;
@@ -718,11 +714,7 @@ impl<'a, P: Pattern> SplitInternal<'a, P> {
 
         let haystack = self.matcher.haystack();
         match self.matcher.next_match_back() {
-            // SAFETY: `Searcher` guarantees that:
-            // - `a` and `b` lie on unicode boundaries.
-            // - `self.end` is either the end of the original string,
-            // or `a` was assigned to it, so it also lies on unicode boundary.
-            // - `a <= b <= haystack().len()` is satisfied.
+            // SAFETY: `Searcher` guarantees that `a` and `b` lie on unicode boundaries.
             Some((a, b)) => unsafe {
                 let elt = haystack.get_unchecked(b..self.end);
                 self.end = a;
@@ -759,11 +751,9 @@ impl<'a, P: Pattern> SplitInternal<'a, P> {
 
         let haystack = self.matcher.haystack();
         match self.matcher.next_match_back() {
-            // SAFETY: `Searcher` guarantees that:
-            // - `b` lies on unicode boundary.
-            // - self.end is either the end of the original string,
+            // SAFETY: `Searcher` guarantees that `b` lies on unicode boundary,
+            // and self.end is either the end of the original string,
             // or `b` was assigned to it, so it also lies on unicode boundary.
-            // - `self.end <= b <= haystack.len()` is satisfied.
             Some((_, b)) => unsafe {
                 let elt = haystack.get_unchecked(b..self.end);
                 self.end = b;
@@ -1294,7 +1284,7 @@ pub struct SplitAsciiWhitespace<'a> {
 }
 
 /// An iterator over the substrings of a string,
-/// terminated by a substring matching to a predicate function.
+/// terminated by a substring matching to a predicate function
 /// Unlike `Split`, it contains the matched part as a terminator
 /// of the subslice.
 ///
@@ -1597,18 +1587,6 @@ pub struct EscapeDebug<'a> {
 #[derive(Clone, Debug)]
 pub struct EscapeDefault<'a> {
     pub(super) inner: FlatMap<Chars<'a>, char_mod::EscapeDefault, CharEscapeDefault>,
-}
-
-impl<'a> EscapeDefault<'a> {
-    /// Disassembles the iterator into its internal state.
-    /// Used by alloc for an optimized to_string impl.
-    #[unstable(feature = "std_internals", issue = "none")]
-    pub fn into_parts(
-        self,
-    ) -> (Option<impl Iterator<Item = char>>, Option<Chars<'a>>, Option<impl Iterator<Item = char>>)
-    {
-        self.inner.into_parts()
-    }
 }
 
 /// The return type of [`str::escape_unicode`].

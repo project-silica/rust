@@ -12,12 +12,11 @@ Rust lexer used by rustc. No stability guarantees are provided.
 # This will be used when publishing this crate as `rustc-ap-rustc_lexer`.
 [lib]
 
-# Note that this crate purposefully does not depend on other rustc crates other than `rustc-unicode`
-# This is because all rustc dependencies of rust-analyzer must be added to
-# <https://github.com/rust-analyzer/rustc-auto-publish>.
+# Note that this crate purposefully does not depend on other rustc crates
 [dependencies]
 memchr = "2.7.6"
-rustc_unicode = { path = "../rustc_unicode" }
+unicode-properties = { version = "0.1.4", default-features = false, features = ["emoji"] }
+unicode-ident = "1.0.22"
 
 [dev-dependencies]
 expect-test = "1.4.0"

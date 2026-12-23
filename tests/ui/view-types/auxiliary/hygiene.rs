@@ -1,6 +1,6 @@
 //@ edition:2015
 
-#![feature(view_types)]
+#![feature(view_types, view_type_macro)]
 
 pub use std::view::view_type;
 

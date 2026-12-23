@@ -1,8 +1,8 @@
 use rustc_abi::FieldIdx;
-use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap, IndexEntry};
 use rustc_hir::def::{CtorKind, DefKind};
 use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::find_attr;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_lint_defs::builtin::{UNUSED_ASSIGNMENTS, UNUSED_VARIABLES};
@@ -91,7 +91,7 @@ pub(crate) fn check_liveness<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> Den
         let mut self_ty = body.local_decls[ty::CAPTURE_STRUCT_LOCAL].ty;
         let mut self_is_ref = false;
         if let ty::Ref(_, ty, _) = self_ty.kind() {
-            self_ty = ty;
+            self_ty = *ty;
             self_is_ref = true;
         }
 
@@ -99,8 +99,8 @@ pub(crate) fn check_liveness<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> Den
             ty::Closure(_, args) => {
                 (CaptureKind::Closure(args.as_closure().kind()), ty::UpvarArgs::Closure(args))
             }
-            ty::Coroutine(_, args) => (CaptureKind::Coroutine, ty::UpvarArgs::Coroutine(args)),
-            ty::CoroutineClosure(_, args) => {
+            &ty::Coroutine(_, args) => (CaptureKind::Coroutine, ty::UpvarArgs::Coroutine(args)),
+            &ty::CoroutineClosure(_, args) => {
                 (CaptureKind::CoroutineClosure, ty::UpvarArgs::CoroutineClosure(args))
             }
             _ => bug!("expected closure or generator, found {:?}", self_ty),
@@ -118,9 +118,9 @@ pub(crate) fn check_liveness<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> Den
             for bbdata in body_mem.basic_blocks_mut() {
                 // We can call a closure again, either after a normal return or an unwind.
                 if let TerminatorKind::Return | TerminatorKind::UnwindResume =
-                    bbdata.terminator.kind
+                    bbdata.terminator().kind
                 {
-                    bbdata.terminator.kind = TerminatorKind::goto(START_BLOCK);
+                    bbdata.terminator_mut().kind = TerminatorKind::Goto { target: START_BLOCK };
                 }
             }
             body = &body_mem;
@@ -141,9 +141,7 @@ pub(crate) fn check_liveness<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> Den
             .iterate_to_fixpoint(tcx, body, None)
             .into_results_cursor(body);
 
-    // FIXME: We could use the rigid alias invalidating variant here, since
-    // we reset rigidness later, but doing so caused a perf regression.
-    let typing_env = ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, body.source.def_id());
+    let typing_env = ty::TypingEnv::post_analysis(tcx, body.source.def_id());
 
     let mut assignments =
         AssignmentResult::find_dead_assignments(tcx, typing_env, &checked_places, &mut live, body);
@@ -295,7 +293,7 @@ fn annotate_mut_binding_to_immutable_binding<'tcx>(
         local.as_usize() - if tcx.is_closure_like(body_def_id.to_def_id()) { 2 } else { 1 };
     let fn_decl = tcx.hir_node_by_def_id(body_def_id).fn_decl()?;
     let ty = fn_decl.inputs[hir_param_index];
-    let hir::TyKind::Ref(lt, inner_ty, mutbl) = ty.kind else { return None };
+    let hir::TyKind::Ref(lt, mut_ty) = ty.kind else { return None };
 
     // ... as a binding pattern.
     let hir_body = tcx.hir_maybe_body_owned_by(body_def_id)?;
@@ -314,12 +312,12 @@ fn annotate_mut_binding_to_immutable_binding<'tcx>(
 
     // Changes to the parameter's type.
     let pre = if lt.ident.span.is_empty() { "" } else { " " };
-    let ty_span = if mutbl.is_mut() {
+    let ty_span = if mut_ty.mutbl.is_mut() {
         // Leave `&'name mut Ty` and `&mut Ty` as they are (#136028).
         None
     } else {
         // `&'name Ty` -> `&'name mut Ty` or `&Ty` -> `&mut Ty`
-        Some(inner_ty.span.shrink_to_lo())
+        Some(mut_ty.ty.span.shrink_to_lo())
     };
 
     return Some(diagnostics::UnusedAssignSuggestion {
@@ -389,7 +387,7 @@ fn find_self_assignments<'tcx>(
 
                     let TerminatorKind::Assert {
                         cond, target, msg: AssertKind::Overflow(..), ..
-                    } = &bb_data.terminator.kind
+                    } = &bb_data.terminator().kind
                     else {
                         continue;
                     };
@@ -417,7 +415,7 @@ fn find_self_assignments<'tcx>(
                     // We ignore indirect self-assignment, because both occurrences of `dest` are uses.
                     let is_indirect = checked_places
                         .get(dest.as_ref())
-                        .is_some_and(|(_, projections)| is_indirect(projections));
+                        .map_or(false, |(_, projections)| is_indirect(projections));
                     if is_indirect {
                         continue;
                     }
@@ -436,7 +434,7 @@ fn find_self_assignments<'tcx>(
                             statement_index: bb_data.statements.len(),
                         });
                         // Target block
-                        self_assign.insert(target.start_location());
+                        self_assign.insert(Location { block: *target, statement_index: 0 });
                     }
                 }
                 // Straight self-assignment.
@@ -461,7 +459,7 @@ fn find_self_assignments<'tcx>(
                         && statement_index == 0
                         && let &[pred] = body.basic_blocks.predecessors()[bb].as_slice()
                         && let TerminatorKind::Assert { msg, .. } =
-                            &body.basic_blocks[pred].terminator.kind
+                            &body.basic_blocks[pred].terminator().kind
                         && let AssertKind::Overflow(..) = **msg
                         && let len = body.basic_blocks[pred].statements.len()
                         && len >= 2
@@ -689,7 +687,7 @@ impl<'a, 'tcx> AssignmentResult<'a, 'tcx> {
             let live = cursor.get();
             ever_live.union(live);
 
-            let terminator = &bb_data.terminator;
+            let terminator = bb_data.terminator();
             match &terminator.kind {
                 TerminatorKind::Call { destination: place, .. }
                 | TerminatorKind::Yield { resume_arg: place, .. } => {
@@ -745,8 +743,7 @@ impl<'a, 'tcx> AssignmentResult<'a, 'tcx> {
                             live,
                         );
                     }
-                    StatementKind::StorageAlloc(_)
-                    | StatementKind::StorageLive(_)
+                    StatementKind::StorageLive(_)
                     | StatementKind::StorageDead(_)
                     | StatementKind::Coverage(_)
                     | StatementKind::Intrinsic(_)
@@ -977,7 +974,7 @@ impl<'a, 'tcx> AssignmentResult<'a, 'tcx> {
                 impl<'tcx> Visitor<'tcx> for LiteralFinder {
                     fn visit_const_operand(&mut self, constant: &ConstOperand<'tcx>, _: Location) {
                         if let ty::Ref(_, ref_ty, _) = constant.ty().kind()
-                            && ref_ty.kind() == ty::Str
+                            && ref_ty.kind() == &ty::Str
                         {
                             let rendered_constant = constant.const_.to_string();
                             self.found.push((constant.span, rendered_constant));
@@ -1033,7 +1030,7 @@ impl<'a, 'tcx> AssignmentResult<'a, 'tcx> {
             // #117284, when `ident_span` and `def_span` have different contexts
             // we can't provide a good suggestion, instead we pointed out the spans from macro
             let from_macro = def_span.from_expansion()
-                && introductions.iter().any(|intro| intro.span.ctxt() == def_span.ctxt());
+                && introductions.iter().any(|intro| intro.span.eq_ctxt(def_span));
 
             let maybe_suggest_typo = || {
                 if let LocalKind::Arg = self.body.local_kind(local) {
@@ -1103,7 +1100,7 @@ impl<'a, 'tcx> AssignmentResult<'a, 'tcx> {
                     let outer_initializer_span =
                         initializer_span.find_ancestor_in_same_ctxt(source_info.span);
                     within.is_none()
-                        && outer_initializer_span.is_none_or(|s| !s.contains(source_info.span))
+                        && outer_initializer_span.map_or(true, |s| !s.contains(source_info.span))
                 });
             }
 
@@ -1186,9 +1183,7 @@ impl<'a, 'tcx> AssignmentResult<'a, 'tcx> {
         let tcx = self.tcx;
 
         for (index, statements) in self.assignments.into_iter_enumerated() {
-            // Only dead accesses are reported below, and most places have none,
-            // so skip them early.
-            if statements.values().all(|access| access.live) {
+            if statements.is_empty() {
                 continue;
             }
 
@@ -1423,7 +1418,7 @@ impl<'tcx> Visitor<'tcx> for TransferFunction<'_, 'tcx> {
         match terminator.kind {
             TerminatorKind::Return
             | TerminatorKind::Yield { .. }
-            | TerminatorKind::Goto { target: START_BLOCK, .. } // Inserted for the `FnMut` case.
+            | TerminatorKind::Goto { target: START_BLOCK } // Inserted for the `FnMut` case.
             | TerminatorKind::Call { target: None, .. } // unwinding could be caught
                 if self.capture_kind != CaptureKind::None =>
             {
@@ -1566,7 +1561,6 @@ impl DefUse {
 
             PlaceContext::NonUse(
                 NonUseContext::StorageLive
-                | NonUseContext::StorageAlloc
                 | NonUseContext::StorageDead
                 | NonUseContext::AscribeUserTy(_)
                 | NonUseContext::BackwardIncompatibleDropHint

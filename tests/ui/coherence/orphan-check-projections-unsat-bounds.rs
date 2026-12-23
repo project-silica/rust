@@ -4,7 +4,6 @@
 // unsatisfied bounds while normalization outside of orphan checking succeeds.
 
 //@ revisions: classic next
-//@ ignore-compare-mode-next-solver (explicit revisions)
 //@[next] compile-flags: -Znext-solver
 
 //@ check-pass

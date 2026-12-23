@@ -167,7 +167,6 @@ macro_rules! assert_ne {
 /// // assert_matches!(a, Some(x) if x < 100); // panics
 /// ```
 #[stable(feature = "assert_matches", since = "1.96.0")]
-#[rustc_diagnostic_item = "assert_matches_macro"]
 #[allow_internal_unstable(panic_internals)]
 #[rustc_macro_transparency = "semiopaque"]
 pub macro assert_matches {
@@ -397,7 +396,6 @@ macro_rules! debug_assert_ne {
 /// // debug_assert_matches!(a, Some(x) if x < 100); // panics
 /// ```
 #[stable(feature = "assert_matches", since = "1.96.0")]
-#[rustc_diagnostic_item = "debug_assert_matches_macro"]
 #[allow_internal_unstable(assert_matches)]
 #[rustc_macro_transparency = "semiopaque"]
 pub macro debug_assert_matches($($arg:tt)*) {
@@ -804,7 +802,7 @@ macro_rules! unreachable {
 #[rustc_diagnostic_opaque]
 macro_rules! unimplemented {
     () => {
-        $crate::panicking::unimplemented_default_msg()
+        $crate::panicking::panic("not implemented")
     };
     ($($arg:tt)+) => {
         $crate::panic!("not implemented: {}", $crate::format_args!($($arg)+))
@@ -885,7 +883,7 @@ macro_rules! unimplemented {
 #[rustc_diagnostic_opaque]
 macro_rules! todo {
     () => {
-        $crate::panicking::todo_default_msg()
+        $crate::panicking::panic("not yet implemented")
     };
     ($($arg:tt)+) => {
         $crate::panic!("not yet implemented: {}", $crate::format_args!($($arg)+))
@@ -1786,7 +1784,7 @@ pub(crate) mod builtin {
     /// See [the reference] for more info.
     ///
     /// [the reference]: ../../../reference/attributes/derive.html
-    #[unstable(feature = "derive_const", issue = "143874")]
+    #[unstable(feature = "derive_const", issue = "118304")]
     #[rustc_builtin_macro]
     pub macro derive_const($item:item) {
         /* compiler built-in */
@@ -1909,19 +1907,19 @@ pub(crate) mod builtin {
     }
 
     /// Unstable placeholder for type ascription.
-    #[allow_internal_unstable(internal_syntax)]
+    #[allow_internal_unstable(builtin_syntax)]
     #[unstable(
         feature = "type_ascription",
-        issue = "101728",
+        issue = "23416",
         reason = "placeholder syntax for type ascription"
     )]
     #[diagnostic::opaque]
     pub macro type_ascribe($expr:expr, $ty:ty) {
-        k#type_ascribe($expr, $ty)
+        builtin # type_ascribe($expr, $ty)
     }
 
     /// Unstable placeholder for deref patterns.
-    #[allow_internal_unstable(internal_syntax)]
+    #[allow_internal_unstable(builtin_syntax)]
     #[unstable(
         feature = "deref_patterns",
         issue = "87121",
@@ -1929,7 +1927,7 @@ pub(crate) mod builtin {
     )]
     #[diagnostic::opaque]
     pub macro deref($pat:pat) {
-        k#deref($pat)
+        builtin # deref($pat)
     }
 
     /// Derive macro generating an impl of the trait `From`.

@@ -196,7 +196,7 @@ pub(crate) struct ExplicitDestructorCall {
     #[label("explicit destructor calls not allowed")]
     pub span: Span,
     #[subdiagnostic]
-    pub sugg: Option<ExplicitDestructorCallSugg>,
+    pub sugg: ExplicitDestructorCallSugg,
 }
 
 #[derive(Subdiagnostic)]
@@ -687,30 +687,6 @@ pub(crate) struct SuggestPtrNullMut {
     pub span: Span,
 }
 
-#[derive(Subdiagnostic)]
-#[suggestion(
-    "consider using `&mut` instead",
-    applicability = "maybe-incorrect",
-    style = "verbose",
-    code = "&mut "
-)]
-pub(crate) struct SuggestRefMut {
-    #[primary_span]
-    pub span: Span,
-}
-
-#[derive(Subdiagnostic)]
-#[suggestion(
-    "consider using `&raw mut` instead",
-    applicability = "maybe-incorrect",
-    style = "verbose",
-    code = "&raw mut "
-)]
-pub(crate) struct SuggestRawMut {
-    #[primary_span]
-    pub span: Span,
-}
-
 #[derive(Diagnostic)]
 #[diag(
     "trivial {$numeric ->
@@ -894,7 +870,7 @@ pub(crate) struct NoAssociatedItem<'tcx> {
 )]
 pub(crate) struct CandidateTraitNote {
     #[primary_span]
-    pub span: MultiSpan,
+    pub span: Span,
     pub trait_name: String,
     pub item_name: Ident,
     pub action_or_ty: String,
@@ -1354,12 +1330,10 @@ pub(crate) struct FloatLiteralF32Fallback {
 
 #[derive(Subdiagnostic)]
 #[multipart_suggestion(
-    "parentheses are required to parse this as {$an} {$op} expression",
+    "parentheses are required to parse this as an expression",
     applicability = "machine-applicable"
 )]
 pub(crate) struct ExprParenthesesNeeded {
-    an: &'static str,
-    op: &'static str,
     #[suggestion_part(code = "(")]
     left: Span,
     #[suggestion_part(code = ")")]
@@ -1367,52 +1341,7 @@ pub(crate) struct ExprParenthesesNeeded {
 }
 
 impl ExprParenthesesNeeded {
-    pub(crate) fn surrounding(s: Span, an: &'static str, op: &'static str) -> Self {
-        ExprParenthesesNeeded { an, op, left: s.shrink_to_lo(), right: s.shrink_to_hi() }
+    pub(crate) fn surrounding(s: Span) -> Self {
+        ExprParenthesesNeeded { left: s.shrink_to_lo(), right: s.shrink_to_hi() }
     }
-}
-
-#[derive(Diagnostic)]
-#[diag("`#[panic_handler]` functions can't be `unsafe`")]
-pub(crate) struct UnsafePanicHandlers;
-
-#[derive(Diagnostic)]
-#[diag("comptime functions can only be called at compile time")]
-pub(crate) struct ComptimeFnCalledOutsideConstContext {
-    #[primary_span]
-    pub span: Span,
-    #[subdiagnostic]
-    pub const_block: WrapConstBlock,
-}
-
-#[derive(Subdiagnostic)]
-#[multipart_suggestion(
-    "wrap the call in a const block to force compile time evaluation",
-    applicability = "maybe-incorrect"
-)]
-pub(crate) struct WrapConstBlock {
-    #[suggestion_part(code = "const {{ ")]
-    pub left: Span,
-    #[suggestion_part(code = " }}")]
-    pub right: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("the `{$adt_name}` must contain one field for wrapping the return value in delegation")]
-pub(crate) struct DelegationInvalidAdtForReturnWrapping {
-    #[primary_span]
-    pub span: Span,
-    pub adt_name: String,
-}
-
-#[derive(Diagnostic)]
-#[diag("field `{$field}` cannot be accessed")]
-pub(crate) struct FieldNotPartOfView<'tcx> {
-    pub(crate) field: Symbol,
-    #[primary_span]
-    pub(crate) span: Span,
-    #[note("this expression has type {$ty}, of which only {$fields} can be accessed")]
-    pub(crate) note: Span,
-    pub(crate) ty: Ty<'tcx>,
-    pub(crate) fields: DiagSymbolList,
 }

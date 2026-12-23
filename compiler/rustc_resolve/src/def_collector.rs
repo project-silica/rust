@@ -2,7 +2,7 @@ use std::mem;
 
 use rustc_ast::visit::FnKind;
 use rustc_ast::*;
-use rustc_attr_ir::target::AstTarget;
+use rustc_attr_ir::target::Target;
 use rustc_attr_parsing::{AttributeParser, ShouldEmit};
 use rustc_expand::expand::AstFragment;
 use rustc_hir as hir;
@@ -170,17 +170,26 @@ impl<'a, 'ra, 'tcx> visit::Visitor<'a> for DefCollector<'a, 'ra, 'tcx> {
             ItemKind::MacroDef(ident, def) => {
                 let edition = i.span.edition();
 
-                let attrs = AttributeParser::parse_limited_all(
+                // FIXME(jdonszelmann) make one of these in the resolver?
+                // FIXME(jdonszelmann) don't care about tools here maybe? Just parse what we can.
+                // Does that prevents errors from happening? maybe
+                let mut parser = AttributeParser::new(
                     &self.r.tcx.sess,
+                    self.r.features,
+                    self.r.tcx().registered_attr_tools(()),
+                    ShouldEmit::Nothing,
+                );
+                let attrs = parser.parse_attribute_list(
                     &i.attrs,
-                    None,
-                    AstTarget::from_ast_item(&i.kind),
                     i.span,
-                    i.id,
-                    Some(self.r.features),
-                    ShouldEmit::Nothing { no_bug: None },
-                    Some(self.r.tcx().registered_attr_tools(())),
-                    Some(self.r.tcx().registered_lint_tools(())),
+                    Target::MacroDef,
+                    None,
+                    std::convert::identity,
+                    |_lint_id, _span, _kind| {
+                        // FIXME(jdonszelmann): emit lints here properly
+                        // NOTE that before new attribute parsing, they didn't happen either
+                        // but it would be nice if we could change that.
+                    },
                 );
 
                 let ext = self.r.compile_macro(def, *ident, &attrs, i.span, i.id, edition);
@@ -515,9 +524,6 @@ impl<'a, 'ra, 'tcx> visit::Visitor<'a> for DefCollector<'a, 'ra, 'tcx> {
             self.visit_macro_invoc(p.id);
             self.visit_invoc(p.id);
         } else {
-            if let Some(ident) = p.const_param_ident() {
-                self.create_def(p.id, Some(ident.name), DefKind::ConstParam, ident.span);
-            }
             self.with_impl_trait(ImplTraitContext::Universal, |this| visit::walk_param(this, p))
         }
     }
@@ -559,9 +565,8 @@ impl<'a, 'ra, 'tcx> visit::Visitor<'a> for DefCollector<'a, 'ra, 'tcx> {
                         .push((normal.item.path.segments[0].ident, self.parent_scope));
                 }
             }
-            AttrKind::Synthetic(CfgTrace(_) | CfgAttrTrace(_) | TestEntrypoint) => {}
+            AttrKind::Synthetic(CfgTrace(_) | CfgAttrTrace(_)) => {}
             AttrKind::DocComment(..) => {}
-            AttrKind::Generated(..) => {}
         }
         visit::walk_attribute(self, attr);
         self.invocation_parent.in_attr = orig_in_attr;

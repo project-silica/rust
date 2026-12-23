@@ -143,8 +143,16 @@ where
     for ii in &move_data.init_loc_map[loc] {
         let init = move_data.inits[*ii];
         match init.kind {
-            InitKind::Unconditional => on_all_children_bits(move_data, init.path, &mut callback),
-            InitKind::OnReturn => (),
+            InitKind::Deep => {
+                let path = init.path;
+
+                on_all_children_bits(move_data, path, &mut callback)
+            }
+            InitKind::Shallow => {
+                let mpi = init.path;
+                callback(mpi);
+            }
+            InitKind::NonPanicPathOnly => (),
         }
     }
 }

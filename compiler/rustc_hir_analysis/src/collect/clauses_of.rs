@@ -7,8 +7,7 @@ use rustc_hir as hir;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::{
-    self, GenericClauses, ImplTraitInTraitData, IncludeSizedImplicitBounds, Ty, TyCtxt,
-    TypeVisitable, TypeVisitor, Upcast,
+    self, GenericClauses, ImplTraitInTraitData, Ty, TyCtxt, TypeVisitable, TypeVisitor, Upcast,
 };
 use rustc_span::{DUMMY_SP, Ident, Span, bug, span_bug};
 use tracing::{debug, instrument, trace};
@@ -196,13 +195,19 @@ fn gather_explicit_clauses_of(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::Generi
             PredicateFilter::All,
             OverlappingAsssocItemConstraints::Allowed,
         );
-        icx.lowerer().add_implicit_bounds(
+        icx.lowerer().add_implicit_sizedness_bounds(
             &mut bounds,
             tcx.types.self_param,
             self_bounds,
             ImpliedBoundsContext::TraitDef(def_id),
             span,
-            IncludeSizedImplicitBounds::Yes,
+        );
+        icx.lowerer().add_default_traits(
+            &mut bounds,
+            tcx.types.self_param,
+            self_bounds,
+            ImpliedBoundsContext::TraitDef(def_id),
+            span,
         );
         clauses.extend(bounds);
     }
@@ -229,13 +234,19 @@ fn gather_explicit_clauses_of(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::Generi
                 let param_ty = icx.lowerer().lower_ty_param(param.hir_id);
                 let mut bounds = Vec::new();
                 // Implicit bounds are added to type params unless a `?Trait` bound is found
-                icx.lowerer().add_implicit_bounds(
+                icx.lowerer().add_implicit_sizedness_bounds(
                     &mut bounds,
                     param_ty,
                     &[],
                     ImpliedBoundsContext::TyParam(param.def_id, hir_generics.predicates),
                     param.span,
-                    IncludeSizedImplicitBounds::Yes,
+                );
+                icx.lowerer().add_default_traits(
+                    &mut bounds,
+                    param_ty,
+                    &[],
+                    ImpliedBoundsContext::TyParam(param.def_id, hir_generics.predicates),
+                    param.span,
                 );
                 trace!(?bounds);
                 clauses.extend(bounds);
@@ -512,7 +523,7 @@ pub(super) fn explicit_clauses_of<'tcx>(
             //     identity args of the trait.
             // * It must be an associated type for this trait (*not* a
             //   supertrait).
-            if let ty::Alias(
+            if let &ty::Alias(
                 _,
                 ty::AliasTy { kind: ty::Projection { def_id: projection_def_id }, args, .. },
             ) = ty.kind()
@@ -679,13 +690,19 @@ pub(super) fn implied_clauses_with_filter<'tcx>(
         | PredicateFilter::SelfOnly
         | PredicateFilter::SelfTraitThatDefines(_)
         | PredicateFilter::SelfAndAssociatedTypeBounds => {
-            icx.lowerer().add_implicit_bounds(
+            icx.lowerer().add_implicit_sizedness_bounds(
                 &mut bounds,
                 self_param_ty,
                 superbounds,
                 ImpliedBoundsContext::TraitDef(trait_def_id),
                 item.span,
-                IncludeSizedImplicitBounds::Yes,
+            );
+            icx.lowerer().add_default_traits(
+                &mut bounds,
+                self_param_ty,
+                superbounds,
+                ImpliedBoundsContext::TraitDef(trait_def_id),
+                item.span,
             );
         }
         //`ConstIfConst` is only interested in `[const]` bounds.
@@ -780,7 +797,6 @@ pub(super) fn assert_only_contains_clauses_from<'tcx>(
                             `{filter:?}` implied bounds: {clause:?}"
                         );
                     }
-                    ty::ClauseKind::CompressedTrait(_) => unreachable!(),
 
                     ty::ClauseKind::RegionOutlives(_)
                     | ty::ClauseKind::ConstArgHasType(_, _)
@@ -806,7 +822,6 @@ pub(super) fn assert_only_contains_clauses_from<'tcx>(
                             `{filter:?}` implied bounds: {clause:?}"
                         );
                     }
-                    ty::ClauseKind::CompressedTrait(_) => unreachable!(),
 
                     ty::ClauseKind::Projection(_)
                     | ty::ClauseKind::TypeOutlives(_)
@@ -977,13 +992,19 @@ impl<'tcx> ItemCtxt<'tcx> {
                 match param.kind {
                     hir::GenericParamKind::Type { .. } => {
                         let param_ty = self.lowerer().lower_ty_param(param.hir_id);
-                        self.lowerer().add_implicit_bounds(
+                        self.lowerer().add_implicit_sizedness_bounds(
                             &mut bounds,
                             param_ty,
                             &[],
                             ImpliedBoundsContext::TyParam(param.def_id, hir_generics.predicates),
                             param.span,
-                            IncludeSizedImplicitBounds::Yes,
+                        );
+                        self.lowerer().add_default_traits(
+                            &mut bounds,
+                            param_ty,
+                            &[],
+                            ImpliedBoundsContext::TyParam(param.def_id, hir_generics.predicates),
+                            param.span,
                         );
                     }
                     hir::GenericParamKind::Lifetime { .. }

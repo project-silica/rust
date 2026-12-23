@@ -5,7 +5,7 @@ use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_middle::query::Providers;
 use rustc_middle::ty::util::{AlwaysRequiresDrop, needs_drop_components};
-use rustc_middle::ty::{self, EarlyBinder, GenericArgs, Ty, TyCtxt, Unnormalized};
+use rustc_middle::ty::{self, EarlyBinder, GenericArgsRef, Ty, TyCtxt, Unnormalized};
 use rustc_span::bug;
 use rustc_structures::Limit;
 use tracing::{debug, instrument};
@@ -71,7 +71,7 @@ fn filter_array_elements<'tcx>(
     typing_env: ty::TypingEnv<'tcx>,
 ) -> impl Fn(&Result<Ty<'tcx>, AlwaysRequiresDrop>) -> bool {
     move |ty| match ty {
-        Ok(ty) => match ty.kind() {
+        Ok(ty) => match *ty.kind() {
             ty::Array(elem, _) => tcx.needs_drop_raw(typing_env.as_query_input(elem)),
             _ => true,
         },
@@ -83,7 +83,7 @@ fn filter_array_elements_async<'tcx>(
     typing_env: ty::TypingEnv<'tcx>,
 ) -> impl Fn(&Result<Ty<'tcx>, AlwaysRequiresDrop>) -> bool {
     move |ty| match ty {
-        Ok(ty) => match ty.kind() {
+        Ok(ty) => match *ty.kind() {
             ty::Array(elem, _) => tcx.needs_async_drop_raw(typing_env.as_query_input(elem)),
             _ => true,
         },
@@ -167,7 +167,7 @@ impl<'tcx, F> NeedsDropTypes<'tcx, F> {
 
 impl<'tcx, F, I> Iterator for NeedsDropTypes<'tcx, F>
 where
-    F: Fn(ty::AdtDef<'tcx>, GenericArgs<'tcx>) -> NeedsDropResult<I>,
+    F: Fn(ty::AdtDef<'tcx>, GenericArgsRef<'tcx>) -> NeedsDropResult<I>,
     I: Iterator<Item = Ty<'tcx>>,
 {
     type Item = NeedsDropResult<Ty<'tcx>>;
@@ -199,7 +199,7 @@ where
             };
 
             for component in components {
-                match component.kind() {
+                match *component.kind() {
                     // The information required to determine whether a coroutine has drop is
                     // computed on MIR, while this very method is used to build MIR.
                     // To avoid cycles, we consider that coroutines always require drop.
@@ -313,9 +313,6 @@ where
                     | ty::Error(_) => {
                         bug!("unexpected type returned by `needs_drop_components`: {component}")
                     }
-
-                    // FIXME(scrabsha)
-                    ty::View(..) => unimplemented!(),
                 }
             }
         }
@@ -388,7 +385,7 @@ fn drop_tys_helper<'tcx>(
         })
     }
 
-    let adt_components = move |adt_def: ty::AdtDef<'tcx>, args: GenericArgs<'tcx>| {
+    let adt_components = move |adt_def: ty::AdtDef<'tcx>, args: GenericArgsRef<'tcx>| {
         if adt_def.is_manually_drop() {
             debug!("drop_tys_helper: `{:?}` is manually drop", adt_def);
             Ok(Vec::new())

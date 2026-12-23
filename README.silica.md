@@ -72,9 +72,10 @@ matching runtime libraries for the selected target.
 
 ## Freestanding links
 
-Silica kernel profiles set `target_env="kernel"`. They supply their own entry
-point and never link the hosted C runtime. A raw task on a built-in Silica
-target supplies its own entry and panic handler and opts out of native
-libraries with `-Zlink-native-libraries=no`. For fixed-address tasks use
+A program that supplies its own entry point and panic handler says so with
+`-Clink-self-contained=no`: the startup objects and C library, which are the
+target's self-contained parts, stay out of its link. A program that loads at a
+fixed address also uses
 `-Cpanic=abort -Crelocation-model=static -Clink-arg=--image-base=0x400000`.
+The kernel and loader use Rust's own bare-metal and UEFI targets.
 Hosted programs retain the usual startup objects and runtime libraries.

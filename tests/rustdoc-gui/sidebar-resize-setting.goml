@@ -5,7 +5,8 @@ assert-property: (".sidebar", {"clientWidth": "199"})
 show-text: true
 
 // Verify that the "hide" option is unchecked
-call-function: ("change-settings-tab", {'tab_name': 'Interface'})
+call-function: ("open-settings-menu", {})
+assert-css: ("#settings", {"display": "block"})
 assert-property: ("#hide-sidebar", {"checked": "false"})
 press-key: "Escape"
 wait-for-css: ("#settings", {"display": "none"})
@@ -27,7 +28,7 @@ go-to: "file://" + |DOC_PATH| + "/test_docs/index.html"
 set-window-size: (600, 600)
 focus: "rustdoc-topbar .settings-menu a"
 press-key: "Enter"
-call-function: ("change-settings-tab", {'tab_name': 'Interface'})
+wait-for-css: ("#settings", {"display": "block"})
 wait-for-css: ("#sidebar-button", {"position": "static"})
 assert-property: ("#hide-sidebar", {"checked": "false"})
 click: "#hide-sidebar"

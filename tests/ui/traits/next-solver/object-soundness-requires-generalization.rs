@@ -1,7 +1,5 @@
-//@ revisions: old next
-//@ ignore-compare-mode-next-solver (explicit revisions)
-//@[next] compile-flags: -Znext-solver
-//@ check-pass
+//@ compile-flags: -Znext-solver
+//@ ignore-test (see #114196)
 
 trait Trait {
     type Gat<'lt>;

@@ -7,8 +7,9 @@ use std::sync::mpsc::{Receiver, channel};
 
 use askama::Template;
 use rustc_ast::join_path_syms;
-use rustc_attr_ir::{Attribute, AttributeKind};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet};
+use rustc_hir::Attribute;
+use rustc_hir::attrs::AttributeKind;
 use rustc_hir::def_id::{DefIdMap, LOCAL_CRATE};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
@@ -22,7 +23,7 @@ use super::sidebar::{ModuleLike, Sidebar, print_sidebar, sidebar_module_like};
 use super::{AllTypes, StylePath};
 use crate::clean::types::ExternalLocation;
 use crate::clean::utils::has_doc_flag;
-use crate::clean::{self, ExternalCrate, ItemKind};
+use crate::clean::{self, ExternalCrate};
 use crate::config::{EmitType, ModuleSorting, RenderOptions};
 use crate::docfs::{DocFS, PathError};
 use crate::error::Error;
@@ -42,6 +43,10 @@ use crate::try_err;
 /// Major driving force in all rustdoc rendering. This contains information
 /// about where in the tree-like hierarchy rendering is occurring and controls
 /// how the current page is being rendered.
+///
+/// It is intended that this context is a lightweight object which can be fairly
+/// easily cloned because it is cloned per work-job (about once per item in the
+/// rustdoc tree).
 pub(crate) struct Context<'tcx> {
     /// Current hierarchy of components leading down to what's currently being
     /// rendered
@@ -54,17 +59,51 @@ pub(crate) struct Context<'tcx> {
     pub(super) deref_id_map: RefCell<DefIdMap<String>>,
     /// The map used to ensure all generated 'id=' attributes are unique.
     pub(super) id_map: RefCell<IdMap>,
+    /// Shared mutable state.
+    ///
+    /// Issue for improving the situation: [#82381][]
+    ///
+    /// [#82381]: https://github.com/rust-lang/rust/issues/82381
+    pub(crate) shared: SharedContext<'tcx>,
     /// Collection of all types with notable traits referenced in the current module.
     pub(crate) types_with_notable_traits: RefCell<FxIndexSet<clean::Type>>,
     /// Contains information that needs to be saved and reset after rendering an item which is
     /// not a module.
     pub(crate) info: ContextInfo,
+}
+
+/// This struct contains the information that needs to be reset between each
+/// [`FormatRenderer::item`] call.
+///
+/// When we enter a new module, we set these values for the whole module but they might be updated
+/// in each child item (especially if it's a module). So to prevent these changes to impact other
+/// items rendering in the same module, we need to reset them to the module's set values.
+#[derive(Clone, Copy)]
+pub(crate) struct ContextInfo {
+    /// A flag, which when `true`, will render pages which redirect to the
+    /// real location of an item. This is used to allow external links to
+    /// publicly reused items to redirect to the right location.
+    pub(super) render_redirect_pages: bool,
+    /// This flag indicates whether source links should be generated or not. If
+    /// the source files are present in the html rendering, then this will be
+    /// `true`.
+    pub(crate) include_sources: bool,
+    /// Field used during rendering, to know if we're inside an inlined item.
+    pub(crate) is_inside_inlined_module: bool,
+}
+
+impl ContextInfo {
+    fn new(include_sources: bool) -> Self {
+        Self { render_redirect_pages: false, include_sources, is_inside_inlined_module: false }
+    }
+}
+
+/// Shared mutable state used in [`Context`] and elsewhere.
+pub(crate) struct SharedContext<'tcx> {
     pub(crate) tcx: TyCtxt<'tcx>,
-    /// The local source root, used to determine which files belong in the source sidebar.
-    pub(crate) local_src_root: PathBuf,
-    /// The crate's source root after documentation-scoped remapping.
-    /// Used to construct source pages and links.
-    pub(crate) doc_src_root: PathBuf,
+    /// The path to the crate root source minus the file name.
+    /// Used for simplifying paths to the highlighted source code files.
+    pub(crate) src_root: PathBuf,
     /// This describes the layout of each page, and is not modified after
     /// creation of the context (contains info like the favicon and added html).
     pub(crate) layout: layout::Layout,
@@ -111,29 +150,19 @@ pub(crate) struct Context<'tcx> {
     pub(crate) call_locations: AllCallLocations,
 }
 
-/// This struct contains the information that needs to be reset between each
-/// [`FormatRenderer::item`] call.
-///
-/// When we enter a new module, we set these values for the whole module but they might be updated
-/// in each child item (especially if it's a module). So to prevent these changes to impact other
-/// items rendering in the same module, we need to reset them to the module's set values.
-#[derive(Clone, Copy)]
-pub(crate) struct ContextInfo {
-    /// A flag, which when `true`, will render pages which redirect to the
-    /// real location of an item. This is used to allow external links to
-    /// publicly reused items to redirect to the right location.
-    pub(super) render_redirect_pages: bool,
-    /// This flag indicates whether source links should be generated or not. If
-    /// the source files are present in the html rendering, then this will be
-    /// `true`.
-    pub(crate) include_sources: bool,
-    /// Field used during rendering, to know if we're inside an inlined item.
-    pub(crate) is_inside_inlined_module: bool,
-}
+impl SharedContext<'_> {
+    pub(crate) fn ensure_dir(&self, dst: &Path) -> Result<(), Error> {
+        let mut dirs = self.created_dirs.borrow_mut();
+        if !dirs.contains(dst) {
+            try_err!(self.fs.create_dir_all(dst), dst);
+            dirs.insert(dst.to_path_buf());
+        }
 
-impl ContextInfo {
-    fn new(include_sources: bool) -> Self {
-        Self { render_redirect_pages: false, include_sources, is_inside_inlined_module: false }
+        Ok(())
+    }
+
+    pub(crate) fn edition(&self) -> Edition {
+        self.tcx.sess.edition()
     }
 }
 
@@ -162,22 +191,16 @@ impl serde::Serialize for SidebarItem {
 }
 
 impl<'tcx> Context<'tcx> {
-    pub(crate) fn ensure_dir(&self, dst: &Path) -> Result<(), Error> {
-        let mut dirs = self.created_dirs.borrow_mut();
-        if !dirs.contains(dst) {
-            try_err!(self.fs.create_dir_all(dst), dst);
-            dirs.insert(dst.to_path_buf());
-        }
-
-        Ok(())
+    pub(crate) fn tcx(&self) -> TyCtxt<'tcx> {
+        self.shared.tcx
     }
 
-    pub(crate) fn edition(&self) -> Edition {
-        self.sess().edition()
+    pub(crate) fn cache(&self) -> &Cache {
+        &self.shared.cache
     }
 
     pub(super) fn sess(&self) -> &'tcx Session {
-        self.tcx.sess
+        self.shared.tcx.sess
     }
 
     pub(super) fn derive_id<S: AsRef<str> + ToString>(&self, id: S) -> String {
@@ -197,7 +220,8 @@ impl<'tcx> Context<'tcx> {
         if it.is_stripped()
             && let Some(def_id) = it.def_id()
             && def_id.is_local()
-            && (self.info.is_inside_inlined_module || self.cache.inlined_items.contains(&def_id))
+            && (self.info.is_inside_inlined_module
+                || self.shared.cache.inlined_items.contains(&def_id))
         {
             // For now we're forced to generate a redirect page for stripped items until
             // `record_extern_fqn` correctly points to external items.
@@ -230,16 +254,16 @@ impl<'tcx> Context<'tcx> {
             };
             title.push_str(" - Rust");
             let tyname = it.type_();
-            let desc = plain_text_summary(&it.doc_value(), &it.link_names(&self.cache));
+            let desc = plain_text_summary(&it.doc_value(), &it.link_names(self.cache()));
             let desc = if !desc.is_empty() {
                 desc
             } else if it.is_crate() {
-                format!("API documentation for the Rust `{}` crate.", self.layout.krate)
+                format!("API documentation for the Rust `{}` crate.", self.shared.layout.krate)
             } else {
                 format!(
                     "API documentation for the Rust `{name}` {tyname} in crate `{krate}`.",
                     name = it.name.as_ref().unwrap(),
-                    krate = self.layout.krate,
+                    krate = self.shared.layout.krate,
                 )
             };
 
@@ -255,24 +279,24 @@ impl<'tcx> Context<'tcx> {
             let page = layout::Page {
                 css_class: tyname_s,
                 root_path: &self.root_path(),
-                static_root_path: self.static_root_path.as_deref(),
+                static_root_path: self.shared.static_root_path.as_deref(),
                 title: &title,
                 short_title,
                 description: &desc,
-                resource_suffix: &self.resource_suffix,
-                rust_logo: has_doc_flag(self.tcx, LOCAL_CRATE.as_def_id(), |d| {
+                resource_suffix: &self.shared.resource_suffix,
+                rust_logo: has_doc_flag(self.tcx(), LOCAL_CRATE.as_def_id(), |d| {
                     d.rust_logo.is_some()
                 }),
             };
             layout::render(
-                &self.layout,
+                &self.shared.layout,
                 &page,
                 fmt::from_fn(|f| print_sidebar(self, it, f)),
                 content,
-                &self.style_files,
+                &self.shared.style_files,
             )
         } else {
-            if let Some(info) = self.cache.paths.get(&it.item_id.expect_def_id())
+            if let Some(info) = self.cache().paths.get(&it.item_id.expect_def_id())
                 && (self.current.len() + 1 != info.parts.len()
                     || self.current.iter().zip(info.parts.iter()).any(|(a, b)| a != b))
             {
@@ -286,7 +310,7 @@ impl<'tcx> Context<'tcx> {
                     }
                     write!(f, "{}", print_ty_path(info.ty, info.parts.last().unwrap().as_str()))
                 });
-                match self.redirections {
+                match self.shared.redirections {
                     Some(ref redirections) => {
                         let mut current_path = String::new();
                         for name in &self.current {
@@ -334,7 +358,7 @@ impl<'tcx> Context<'tcx> {
             }
         }
 
-        match self.module_sorting {
+        match self.shared.module_sorting {
             ModuleSorting::Alphabetical => {
                 for items in map.values_mut() {
                     items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -355,50 +379,69 @@ impl<'tcx> Context<'tcx> {
     /// may happen, for example, with externally inlined items where the source
     /// of their crate documentation isn't known.
     pub(super) fn src_href(&self, item: &clean::Item) -> Option<String> {
-        self.href_from_span(item.span(self.tcx)?, true)
+        self.href_from_span(item.span(self.tcx())?, true)
     }
 
     pub(crate) fn href_from_span(&self, span: clean::Span, with_lines: bool) -> Option<String> {
         let mut root = self.root_path();
-        let path: String;
+        let mut path: String;
         let cnum = span.cnum(self.sess());
 
         // We can safely ignore synthetic `SourceFile`s.
-        let FileName::Real(file) = span.filename(self.sess()) else {
-            return None;
+        let file = match span.filename(self.sess()) {
+            FileName::Real(ref path) => path
+                .local_path()
+                .unwrap_or(path.path(RemapPathScopeComponents::DOCUMENTATION))
+                .to_path_buf(),
+            _ => return None,
         };
+        let file = &file;
 
         let krate_sym;
         let (krate, path) = if cnum == LOCAL_CRATE {
-            // Local source pages are indexed by their local filesystem paths.
-            if let Some(path) = self.local_sources.get(file.local_path()?) {
-                (self.layout.krate.as_str(), path)
+            if let Some(path) = self.shared.local_sources.get(file) {
+                (self.shared.layout.krate.as_str(), path)
             } else {
                 return None;
             }
         } else {
-            let (krate, src_root) = match *self.cache.extern_locations.get(&cnum)? {
+            let (krate, src_root) = match *self.cache().extern_locations.get(&cnum)? {
                 ExternalLocation::Local => {
                     let e = ExternalCrate { crate_num: cnum };
-                    (e.name(self.tcx), e.src_root(self.tcx))
+                    (e.name(self.tcx()), e.src_root(self.tcx()))
                 }
                 ExternalLocation::Remote { ref url, .. } => {
                     // FIXME: relative extern URLs are not depth-adjusted for source pages
                     root = url.to_string();
                     let e = ExternalCrate { crate_num: cnum };
-                    (e.name(self.tcx), e.src_root(self.tcx))
+                    (e.name(self.tcx()), e.src_root(self.tcx()))
                 }
                 ExternalLocation::Unknown => return None,
             };
 
-            path = sources::source_page_path(
+            let href = RefCell::new(PathBuf::new());
+            sources::clean_path(
                 &src_root,
-                file.path(RemapPathScopeComponents::DOCUMENTATION),
-            )?
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
+                file,
+                |component| {
+                    href.borrow_mut().push(component);
+                },
+                || {
+                    href.borrow_mut().pop();
+                },
+            );
+
+            path = href.into_inner().to_string_lossy().into_owned();
+
+            if let Some(c) = path.as_bytes().last()
+                && *c != b'/'
+            {
+                path.push('/');
+            }
+
+            let mut fname = file.file_name().expect("source has no filename").to_os_string();
+            fname.push(".html");
+            path.push_str(&fname.to_string_lossy());
             krate_sym = krate;
             (krate_sym.as_str(), &path)
         };
@@ -483,7 +526,7 @@ impl<'tcx> Context<'tcx> {
             ..
         } = options;
 
-        let local_src_root = match krate.src(tcx) {
+        let src_root = match krate.src(tcx) {
             FileName::Real(ref p) => {
                 match p
                     .local_path()
@@ -496,7 +539,6 @@ impl<'tcx> Context<'tcx> {
             }
             _ => PathBuf::new(),
         };
-        let doc_src_root = krate.src_root(tcx);
         // If user passed in `--playground-url` arg, we fill in crate name here
         let mut playground = None;
         if let Some(url) = playground_url {
@@ -543,23 +585,15 @@ impl<'tcx> Context<'tcx> {
         let (local_sources, matches) = collect_spans_and_sources(
             tcx,
             &krate,
-            &doc_src_root,
+            &src_root,
             include_sources,
             generate_link_to_definition,
         );
 
         let (sender, receiver) = channel();
-
-        let mut cx = Context {
-            current: Vec::new(),
-            dst: output,
-            id_map: RefCell::new(id_map),
-            deref_id_map: Default::default(),
-            types_with_notable_traits: RefCell::new(FxIndexSet::default()),
-            info: ContextInfo::new(include_sources),
+        let scx = SharedContext {
             tcx,
-            local_src_root,
-            doc_src_root,
+            src_root,
             local_sources,
             issue_tracker_base_url,
             layout,
@@ -580,7 +614,19 @@ impl<'tcx> Context<'tcx> {
             call_locations,
             expanded_codes,
         };
-        cx.ensure_dir(&cx.dst)?;
+
+        let dst = output;
+        scx.ensure_dir(&dst)?;
+
+        let mut cx = Context {
+            current: Vec::new(),
+            dst,
+            id_map: RefCell::new(id_map),
+            deref_id_map: Default::default(),
+            shared: scx,
+            types_with_notable_traits: RefCell::new(FxIndexSet::default()),
+            info: ContextInfo::new(include_sources),
+        };
 
         if emit.contains(&EmitType::HtmlNonStaticFiles) {
             sources::render(&mut cx, &krate)?;
@@ -614,20 +660,21 @@ impl<'tcx> FormatRenderer<'tcx> for Context<'tcx> {
     }
 
     fn after_krate(mut self) -> Result<(), Error> {
-        let crate_name = self.tcx.crate_name(LOCAL_CRATE);
+        let crate_name = self.tcx().crate_name(LOCAL_CRATE);
         let final_file = self.dst.join(crate_name.as_str()).join("all.html");
 
+        let shared = &self.shared;
         let page = layout::Page {
             title: "List of all items in this crate",
             short_title: "All",
             css_class: "mod sys",
             root_path: "../",
-            static_root_path: self.static_root_path.as_deref(),
+            static_root_path: shared.static_root_path.as_deref(),
             description: "List of all items in this crate",
-            resource_suffix: &self.resource_suffix,
-            rust_logo: has_doc_flag(self.tcx, LOCAL_CRATE.as_def_id(), |d| d.rust_logo.is_some()),
+            resource_suffix: &shared.resource_suffix,
+            rust_logo: has_doc_flag(self.tcx(), LOCAL_CRATE.as_def_id(), |d| d.rust_logo.is_some()),
         };
-        let all = self.all.replace(AllTypes::new());
+        let all = shared.all.replace(AllTypes::new());
         let mut sidebar = String::new();
 
         // all.html is not customizable, so a blank id map is fine
@@ -644,21 +691,21 @@ impl<'tcx> FormatRenderer<'tcx> for Context<'tcx> {
 
         bar.render_into(&mut sidebar).unwrap();
 
-        let v = layout::render(&self.layout, &page, sidebar, all.print(), &self.style_files);
-        self.fs.write(final_file, v)?;
+        let v = layout::render(&shared.layout, &page, sidebar, all.print(), &shared.style_files);
+        shared.fs.write(final_file, v)?;
 
-        if let Some(ref redirections) = self.redirections
+        if let Some(ref redirections) = shared.redirections
             && !redirections.borrow().is_empty()
         {
             let redirect_map_path = self.dst.join(crate_name.as_str()).join("redirect-map.json");
             let paths = serde_json::to_string(&*redirections.borrow()).unwrap();
-            self.ensure_dir(&self.dst.join(crate_name.as_str()))?;
-            self.fs.write(redirect_map_path, paths)?;
+            shared.ensure_dir(&self.dst.join(crate_name.as_str()))?;
+            shared.fs.write(redirect_map_path, paths)?;
         }
 
         // Flush pending errors.
-        self.fs.close();
-        let nb_errors = self.errors.iter().map(|err| self.tcx.dcx().err(err)).count();
+        self.shared.fs.close();
+        let nb_errors = self.shared.errors.iter().map(|err| self.tcx().dcx().err(err)).count();
         if nb_errors > 0 { Err(Error::new(io::Error::other("I/O error"), "")) } else { Ok(()) }
     }
 
@@ -679,31 +726,37 @@ impl<'tcx> FormatRenderer<'tcx> for Context<'tcx> {
 
         info!("Recursing into {}", self.dst.display());
 
-        let buf = self.render_item(item, true);
-        // buf will be empty if the module is stripped and there is no redirect for it
-        if !buf.is_empty() {
-            self.ensure_dir(&self.dst)?;
-            let joint_dst = self.dst.join("index.html");
-            self.fs.write(joint_dst, buf)?;
+        if !item.is_stripped() {
+            let buf = self.render_item(item, true);
+            // buf will be empty if the module is stripped and there is no redirect for it
+            if !buf.is_empty() {
+                self.shared.ensure_dir(&self.dst)?;
+                let joint_dst = self.dst.join("index.html");
+                self.shared.fs.write(joint_dst, buf)?;
+            }
         }
         if !self.info.is_inside_inlined_module {
             if let Some(def_id) = item.def_id()
-                && self.cache.inlined_items.contains(&def_id)
+                && self.cache().inlined_items.contains(&def_id)
             {
                 self.info.is_inside_inlined_module = true;
             }
-        } else if !self.cache.document_hidden && item.is_doc_hidden() {
+        } else if !self.cache().document_hidden && item.is_doc_hidden() {
             // We're not inside an inlined module anymore since this one cannot be re-exported.
             self.info.is_inside_inlined_module = false;
         }
 
         // Render sidebar-items.js used throughout this module.
         if !self.info.render_redirect_pages {
-            let ItemKind::Module(module) = item.kind.unstripped() else { unreachable!() };
+            let (clean::StrippedItem(clean::ModuleItem(ref module))
+            | clean::ModuleItem(ref module)) = item.kind
+            else {
+                unreachable!()
+            };
             let items = self.build_sidebar_items(module);
-            let js_dst = self.dst.join(format!("sidebar-items{}.js", self.resource_suffix));
+            let js_dst = self.dst.join(format!("sidebar-items{}.js", self.shared.resource_suffix));
             let v = format!("window.SIDEBAR_ITEMS = {};", serde_json::to_string(&items).unwrap());
-            self.fs.write(js_dst, v)?;
+            self.shared.fs.write(js_dst, v)?;
         }
         Ok(())
     }
@@ -733,21 +786,21 @@ impl<'tcx> FormatRenderer<'tcx> for Context<'tcx> {
         // buf will be empty if the item is stripped and there is no redirect for it
         if !buf.is_empty() {
             if !self.info.render_redirect_pages {
-                self.all.borrow_mut().append(full_path(self, item), &item);
+                self.shared.all.borrow_mut().append(full_path(self, item), &item);
             }
 
             let file_name = print_item_path(item).to_string();
-            self.ensure_dir(&self.dst)?;
+            self.shared.ensure_dir(&self.dst)?;
             let joint_dst = self.dst.join(&file_name);
-            self.fs.write(joint_dst, buf)?;
+            self.shared.fs.write(joint_dst, buf)?;
             // If the item is a macro, redirect from the old macro URL (with !)
             // to the new one (without).
             let item_type = item.type_();
             if item_type == ItemType::Macro {
                 let name = item.name.as_ref().unwrap();
                 let redir_name = format!("{item_type}.{name}!.html");
-                if let Some(ref redirections) = self.redirections {
-                    let crate_name = &self.layout.krate;
+                if let Some(ref redirections) = self.shared.redirections {
+                    let crate_name = &self.shared.layout.krate;
                     redirections.borrow_mut().insert(
                         format!("{crate_name}/{redir_name}"),
                         format!("{crate_name}/{file_name}"),
@@ -755,7 +808,7 @@ impl<'tcx> FormatRenderer<'tcx> for Context<'tcx> {
                 } else {
                     let v = layout::redirect(&file_name);
                     let redir_dst = self.dst.join(redir_name);
-                    self.fs.write(redir_dst, v)?;
+                    self.shared.fs.write(redir_dst, v)?;
                 }
             }
         }

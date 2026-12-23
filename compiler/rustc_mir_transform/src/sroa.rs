@@ -1,11 +1,11 @@
 use rustc_abi::FieldIdx;
 use rustc_data_structures::flat_map_in_place::FlatMapInPlace;
+use rustc_hir::attrs::lang_items::LangItem;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::{DenseBitSet, GrowableBitSet};
 use rustc_middle::mir::visit::*;
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Ty, TyCtxt};
-use rustc_mir_dataflow::impls::DefUse;
 use rustc_mir_dataflow::value_analysis::{excluded_locals, iter_fields};
 use rustc_span::bug;
 use tracing::{debug, instrument};
@@ -63,13 +63,17 @@ fn escaping_locals<'tcx>(
         if ty.is_union() || ty.is_enum() {
             return true;
         }
-        // Types like MaybeDangling relax validity requirements of inner references.
-        if ty.is_like_maybe_dangling() {
-            return true;
-        }
         if let ty::Adt(def, _args) = ty.kind()
-            && !def.can_project_fields(tcx)
+            && (def.repr().simd()
+                || def.repr().scalable()
+                || tcx.is_lang_item(def.did(), LangItem::DynMetadata))
         {
+            // Exclude #[repr(simd)] types so that they are not de-optimized into an array
+            // (MCP#838 banned projections into SIMD types, but if the value is unused
+            // this pass sees "all the uses are of the fields" and expands it.)
+
+            // codegen wants to see the `DynMetadata<T>`,
+            // not the inner reference-to-opaque-type.
             return true;
         }
         // Default for non-ADTs
@@ -126,9 +130,7 @@ fn escaping_locals<'tcx>(
         fn visit_statement(&mut self, statement: &Statement<'tcx>, location: Location) {
             match statement.kind {
                 // Storage statements are expanded in run_pass.
-                StatementKind::StorageLive(..)
-                | StatementKind::StorageDead(..)
-                | StatementKind::StorageAlloc(..) => return,
+                StatementKind::StorageLive(..) | StatementKind::StorageDead(..) => return,
                 _ => self.super_statement(statement, location),
             }
         }
@@ -295,34 +297,9 @@ impl<'tcx, 'll> MutVisitor<'tcx> for ReplacementVisitor<'tcx, 'll> {
 
     fn visit_place(&mut self, place: &mut Place<'tcx>, context: PlaceContext, location: Location) {
         if let Some(repl) = self.replacements.replace_place(self.tcx, place.as_ref()) {
-            // Under RFC 3943, a write has the side effect of allocating the
-            // underlying local. When splitting, we need to replicate this
-            // effect for all other fields using StorageAlloc.
-            if matches!(DefUse::for_place(*place, context), DefUse::Def | DefUse::PartialWrite) {
-                let fragments = self.replacements.place_fragments(place.local.into()).unwrap();
-                for (_, _, local) in fragments {
-                    if local != repl.local {
-                        self.patch.add_statement(location, StatementKind::StorageAlloc(local));
-                    }
-                }
-            }
-
             *place = repl
         } else {
             self.super_place(place, context, location)
-        }
-    }
-
-    fn visit_operand(&mut self, operand: &mut Operand<'tcx>, location: Location) {
-        if let Operand::Move(place) = *operand
-            && let Some(repl) = self.replacements.replace_place(self.tcx, place.as_ref())
-        {
-            // Under RFC 3943, a projected move does not free the underlying
-            // local. Preserve this behavior if we are replacing such a move
-            // with an unprojected one.
-            *operand = Operand::Copy(repl);
-        } else {
-            self.super_operand(operand, location);
         }
     }
 
@@ -343,15 +320,6 @@ impl<'tcx, 'll> MutVisitor<'tcx> for ReplacementVisitor<'tcx, 'll> {
                 if let Some(final_locals) = self.replacements.place_fragments(l.into()) {
                     for (_, _, fl) in final_locals {
                         self.patch.add_statement(location, StatementKind::StorageDead(fl));
-                    }
-                    statement.make_nop(true);
-                }
-                return;
-            }
-            StatementKind::StorageAlloc(l) => {
-                if let Some(final_locals) = self.replacements.place_fragments(l.into()) {
-                    for (_, _, fl) in final_locals {
-                        self.patch.add_statement(location, StatementKind::StorageAlloc(fl));
                     }
                     statement.make_nop(true);
                 }

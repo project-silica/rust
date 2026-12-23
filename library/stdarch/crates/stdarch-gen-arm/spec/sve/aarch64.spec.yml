@@ -11,10 +11,6 @@ generate_load_store_tests: true
 sve-unstable: &sve-unstable
   FnCall: [unstable, ['feature = "stdarch_aarch64_sve"', 'issue= "145052"']]
 
-# MSVC dumpbin cannot decode these BF16 SVE instructions for assert_instr.
-non-msvc: &non-msvc
-  FnCall: [cfg, [{FnCall: [not, ['target_env = "msvc"']]}]]
-
 intrinsics:
   - name: svacge[{_n}_{type}]
     attr: [*sve-unstable]
@@ -135,20 +131,7 @@ intrinsics:
     return_type: "{sve_type}"
     types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     zeroing_method: { select: op1 }
-    assert_instr: ["{type_kind.Bf}add"]
-    n_variant_op: op2
-    compose:
-      - LLVMLink: { name: "{type_kind.f}add.{sve_type}" }
-
-  - name: svadd[{_n}_{type}]{_mxz}
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Add
-    arguments: ["pg: {predicate}", "op1: {sve_type}", "op2: {sve_type}"]
-    return_type: "{sve_type}"
-    types: [bf16]
-    zeroing_method: { select: op1 }
-    assert_instr: ["{type_kind.Bf}add"]
+    assert_instr: ["{type_kind.f}add"]
     n_variant_op: op2
     compose:
       - LLVMLink: { name: "{type_kind.f}add.{sve_type}" }
@@ -181,7 +164,6 @@ intrinsics:
       - [u16, u16]
       - [u32, u32]
       - [u64, u64]
-      - [bf16, u16]
     zeroing_method: { drop: inactive }
     assert_instr: [cnt]
     compose:
@@ -486,7 +468,7 @@ intrinsics:
     doc: Count the number of elements in a full vector
     arguments: ["_op: {sve_type}"]
     return_type: "u64"
-    types: [i8, u8, i16, u16, i32, u32, f32, i64, u64, f64, bf16]
+    types: [i8, u8, i16, u16, i32, u32, f32, i64, u64, f64]
     assert_instr: [{ default: { default: "cnt{size_literal}", byte: rdvl } }]
     compose:
       - FnCall: ["svcnt{size_literal}", []]
@@ -496,7 +478,7 @@ intrinsics:
     doc: Broadcast a scalar value
     arguments: ["op: {type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [mov]
     compose:
       - LLVMLink: { name: "dup.x.{sve_type}" }
@@ -506,7 +488,7 @@ intrinsics:
     doc: Broadcast a scalar value
     arguments: ["inactive: {sve_type}", "pg: {predicate}", "op: {type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     zeroing_method: { drop: inactive }
     assert_instr: [mov]
     compose:
@@ -538,7 +520,6 @@ intrinsics:
       - [u16, u16]
       - [u32, u32]
       - [u64, u64]
-      - [bf16, u16]
     assert_instr: [tbl]
     compose:
       - FnCall:
@@ -551,7 +532,7 @@ intrinsics:
     doc: Broadcast a quadword of scalars
     arguments: ["data: {sve_type}", "index: u64"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [tbl]
     compose:
       - LLVMLink: { name: "dupq.lane.{sve_type}" }
@@ -692,50 +673,6 @@ intrinsics:
   - name: svdupq[_n]_{type}
     attr: [*sve-unstable]
     doc: Broadcast a quadword of scalars
-    arguments:
-      - "x0: {type}"
-      - "x1: {type}"
-      - "x2: {type}"
-      - "x3: {type}"
-      - "x4: {type}"
-      - "x5: {type}"
-      - "x6: {type}"
-      - "x7: {type}"
-    return_type: "{sve_type}"
-    types: [bf16]
-    assert_instr: []
-    compose:
-      - Let:
-          - op
-          - FnCall:
-              - "vector_insert_nxv8bf16_v8bf16"
-              - - FnCall: ["svundef_{type}", [], [], true]
-                - FnCall:
-                    - "crate::mem::transmute"
-                    - - [$x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7]
-      - FnCall: ["svdupq_lane_{type}", [$op, 0]]
-
-  - name: "vector_insert_nxv8bf16_v8bf16"
-    attr: [*sve-unstable]
-    visibility: private
-    doc: Internal vector insert for bf16
-    arguments: ["op0: {sve_type[0]}", "op1: {neon_type[1]}"]
-    return_type: '{sve_type[0]}'
-    types:
-      - [bf16, bfloat16x8_t, i64]
-    assert_instr: []
-    safety:
-      unsafe: [{ custom: "LLVM link" }]
-    compose:
-      - LLVMLink:
-          name: llvm.vector.insert.{sve_type[0]}.{neon_type[1]}
-          arguments: ["op0: {sve_type[0]}", "op1: {neon_type[1]}", "idx: {type[2]}"]
-      # These bridges only access the first quadword; LLVM requires an immediate index.
-      - FnCall: ["{llvm_link}", [$op0, $op1, 0]]
-
-  - name: svdupq[_n]_{type}
-    attr: [*sve-unstable]
-    doc: Broadcast a quadword of scalars
     types: [b16]
     arguments:
       - "x0: bool"
@@ -851,7 +788,7 @@ intrinsics:
     doc: Create a tuple of two vectors
     arguments: ["x0: {sve_type}", "x1: {sve_type}"]
     return_type: "{sve_type_x2}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: []
     compose:
       - FnCall: ["crate::intrinsics::simd::scalable::sve_tuple_create2", [$x0, $x1], [], true]
@@ -861,7 +798,7 @@ intrinsics:
     doc: Create a tuple of three vectors
     arguments: ["x0: {sve_type}", "x1: {sve_type}", "x2: {sve_type}"]
     return_type: "{sve_type_x3}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: []
     compose:
       - FnCall: ["crate::intrinsics::simd::scalable::sve_tuple_create3", [$x0, $x1, $x2], [], true]
@@ -869,9 +806,10 @@ intrinsics:
   - name: svcreate4[_{type}]
     attr: [*sve-unstable]
     doc: Create a tuple of four vectors
-    arguments: ["x0: {sve_type}", "x1: {sve_type}", "x2: {sve_type}", "x3: {sve_type}"]
+    arguments:
+      ["x0: {sve_type}", "x1: {sve_type}", "x2: {sve_type}", "x3: {sve_type}"]
     return_type: "{sve_type_x4}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: []
     compose:
       - FnCall: ["crate::intrinsics::simd::scalable::sve_tuple_create4", [$x0, $x1, $x2, $x3], [], true]
@@ -900,18 +838,6 @@ intrinsics:
     compose:
       - FnCall: ["svdup_n_{type}", ["0{type}"]]
 
-  - name: svundef_{type}
-    attr: [*sve-unstable]
-    safety:
-      unsafe: [uninitialized]
-    doc: Create an uninitialized vector
-    arguments: []
-    return_type: "{sve_type}"
-    types: [bf16]
-    assert_instr: []
-    compose:
-      - FnCall: ["svdup_n_{type}", [FnCall: ['f16b::from_bits', ['0x0']]]]
-
   - name: svundef2_{type}
     attr: [*sve-unstable]
     safety:
@@ -941,21 +867,6 @@ intrinsics:
         - "svcreate2_{type}"
         - - FnCall: ["svdup_n_{type}", ["0{type}"]]
           - FnCall: ["svdup_n_{type}", ["0{type}"]]
-
-  - name: svundef2_{type}
-    attr: [*sve-unstable]
-    safety:
-      unsafe: [uninitialized]
-    doc: Create an uninitialized tuple of two vectors
-    arguments: []
-    return_type: "{sve_type_x2}"
-    types: [bf16]
-    assert_instr: []
-    compose:
-      - FnCall:
-        - "svcreate2_{type}"
-        - - FnCall: ["svdup_n_{type}", [FnCall: ['f16b::from_bits', ['0x0']]]]
-          - FnCall: ["svdup_n_{type}", [FnCall: ['f16b::from_bits', ['0x0']]]]
 
   - name: svundef3_{type}
     attr: [*sve-unstable]
@@ -988,22 +899,6 @@ intrinsics:
         - - FnCall: ["svdup_n_{type}", ["0{type}"]]
           - FnCall: ["svdup_n_{type}", ["0{type}"]]
           - FnCall: ["svdup_n_{type}", ["0{type}"]]
-
-  - name: svundef3_{type}
-    attr: [*sve-unstable]
-    safety:
-      unsafe: [uninitialized]
-    doc: Create an uninitialized tuple of three vectors
-    arguments: []
-    return_type: "{sve_type_x3}"
-    types: [bf16]
-    assert_instr: []
-    compose:
-      - FnCall:
-        - "svcreate3_{type}"
-        - - FnCall: ["svdup_n_{type}", [FnCall: ['f16b::from_bits', ['0x0']]]]
-          - FnCall: ["svdup_n_{type}", [FnCall: ['f16b::from_bits', ['0x0']]]]
-          - FnCall: ["svdup_n_{type}", [FnCall: ['f16b::from_bits', ['0x0']]]]
 
   - name: svundef4_{type}
     attr: [*sve-unstable]
@@ -1038,23 +933,6 @@ intrinsics:
           - FnCall: ["svdup_n_{type}", ["0{type}"]]
           - FnCall: ["svdup_n_{type}", ["0{type}"]]
           - FnCall: ["svdup_n_{type}", ["0{type}"]]
-
-  - name: svundef4_{type}
-    attr: [*sve-unstable]
-    safety:
-      unsafe: [uninitialized]
-    doc: Create an uninitialized tuple of four vectors
-    arguments: []
-    return_type: "{sve_type_x4}"
-    types: [bf16]
-    assert_instr: []
-    compose:
-      - FnCall:
-        - "svcreate4_{type}"
-        - - FnCall: ["svdup_n_{type}", [FnCall: ['f16b::from_bits', ['0x0']]]]
-          - FnCall: ["svdup_n_{type}", [FnCall: ['f16b::from_bits', ['0x0']]]]
-          - FnCall: ["svdup_n_{type}", [FnCall: ['f16b::from_bits', ['0x0']]]]
-          - FnCall: ["svdup_n_{type}", [FnCall: ['f16b::from_bits', ['0x0']]]]
 
   - name: svindex_{type}
     attr: [*sve-unstable]
@@ -1073,7 +951,7 @@ intrinsics:
     static_defs: ["const IMM_INDEX: i32"]
     constraints: [{ variable: IMM_INDEX, range: [0, 1] }]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: []
     compose:
       - FnCall: ["crate::intrinsics::simd::scalable::sve_tuple_get", [$tuple], ["_", "_", "{{IMM_INDEX}}"], true]
@@ -1085,7 +963,7 @@ intrinsics:
     static_defs: ["const IMM_INDEX: i32"]
     constraints: [{ variable: IMM_INDEX, range: [0, 2] }]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: []
     compose:
       - FnCall: ["crate::intrinsics::simd::scalable::sve_tuple_get", [$tuple], ["_", "_", "{{IMM_INDEX}}"], true]
@@ -1097,7 +975,7 @@ intrinsics:
     static_defs: ["const IMM_INDEX: i32"]
     constraints: [{ variable: IMM_INDEX, range: [0, 3] }]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: []
     compose:
       - FnCall: ["crate::intrinsics::simd::scalable::sve_tuple_get", [$tuple], ["_", "_", "{{IMM_INDEX}}"], true]
@@ -1109,7 +987,7 @@ intrinsics:
     static_defs: ["const IMM_INDEX: i32"]
     constraints: [{ variable: IMM_INDEX, range: [0, 1] }]
     return_type: "{sve_type_x2}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: []
     compose:
       - FnCall: ["crate::intrinsics::simd::scalable::sve_tuple_set", [$tuple, $x], ["_", "_", "{{IMM_INDEX}}"], true]
@@ -1121,7 +999,7 @@ intrinsics:
     static_defs: ["const IMM_INDEX: i32"]
     constraints: [{ variable: IMM_INDEX, range: [0, 2] }]
     return_type: "{sve_type_x3}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: []
     compose:
       - FnCall: ["crate::intrinsics::simd::scalable::sve_tuple_set", [$tuple, $x], ["_", "_", "{{IMM_INDEX}}"], true]
@@ -1133,7 +1011,7 @@ intrinsics:
     static_defs: ["const IMM_INDEX: i32"]
     constraints: [{ variable: IMM_INDEX, range: [0, 3] }]
     return_type: "{sve_type_x4}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: []
     compose:
       - FnCall: ["crate::intrinsics::simd::scalable::sve_tuple_set", [$tuple, $x], ["_", "_", "{{IMM_INDEX}}"], true]
@@ -1143,7 +1021,7 @@ intrinsics:
     doc: Interleave elements from low halves of two inputs
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [zip1]
     compose:
       - LLVMLink: { name: "zip1.{sve_type}" }
@@ -1167,7 +1045,7 @@ intrinsics:
     target_features: [f64mm]
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [zip1]
     compose:
       - LLVMLink: { name: "zip1q.{sve_type}" }
@@ -1177,7 +1055,7 @@ intrinsics:
     doc: Interleave elements from high halves of two inputs
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [zip2]
     compose:
       - LLVMLink: { name: "zip2.{sve_type}" }
@@ -1201,7 +1079,7 @@ intrinsics:
     target_features: [f64mm]
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [zip2]
     compose:
       - LLVMLink: { name: "zip2q.{sve_type}" }
@@ -1211,7 +1089,7 @@ intrinsics:
     doc: Concatenate even elements from two inputs
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [uzp1]
     compose:
       - LLVMLink: { name: "uzp1.{sve_type}" }
@@ -1235,7 +1113,7 @@ intrinsics:
     target_features: [f64mm]
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [uzp1]
     compose:
       - LLVMLink: { name: "uzp1q.{sve_type}" }
@@ -1245,7 +1123,7 @@ intrinsics:
     doc: Concatenate odd elements from two inputs
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [uzp2]
     compose:
       - LLVMLink: { name: "uzp2.{sve_type}" }
@@ -1269,7 +1147,7 @@ intrinsics:
     target_features: [f64mm]
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [uzp2]
     compose:
       - LLVMLink: { name: "uzp2q.{sve_type}" }
@@ -1279,7 +1157,7 @@ intrinsics:
     doc: Interleave even elements from two inputs
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [trn1]
     compose:
       - LLVMLink: { name: "trn1.{sve_type}" }
@@ -1303,7 +1181,7 @@ intrinsics:
     target_features: [f64mm]
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [trn1]
     compose:
       - LLVMLink: { name: "trn1q.{sve_type}" }
@@ -1313,7 +1191,7 @@ intrinsics:
     doc: Interleave odd elements from two inputs
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [trn2]
     compose:
       - LLVMLink: { name: "trn2.{sve_type}" }
@@ -1337,7 +1215,7 @@ intrinsics:
     target_features: [f64mm]
     arguments: ["op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [trn2]
     compose:
       - LLVMLink: { name: "trn2q.{sve_type}" }
@@ -1347,7 +1225,7 @@ intrinsics:
     doc: Reverse all elements
     arguments: ["op: {sve_type}"]
     return_type: "{sve_type}"
-    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [b8, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [rev]
     compose:
       - LLVMLink: { name: "llvm.vector.reverse.{sve_type}" }
@@ -1416,7 +1294,7 @@ intrinsics:
     return_type: "{sve_type}"
     static_defs: ["const IMM3: i32"]
     constraints: [{ variable: IMM3, sve_max_elems_type: "{type}" }]
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [[ext, "IMM3 = 1"]]
     compose:
       - LLVMLink:
@@ -1429,7 +1307,7 @@ intrinsics:
     doc: Splice two vectors under predicate control
     arguments: ["pg: {predicate}", "op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [splice]
     compose:
       - LLVMLink: { name: "splice.{sve_type}" }
@@ -1439,7 +1317,7 @@ intrinsics:
     doc: Insert scalar in shifted vector
     arguments: ["op1: {sve_type}", "op2: {type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [insr]
     compose:
       - LLVMLink: { name: "insr.{sve_type}" }
@@ -1453,11 +1331,11 @@ intrinsics:
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *{type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ld1{size_literal}"]
     test: { load: 0 }
     compose:
-      - LLVMLink: { name: "ld1.{sve_type}.p0" }
+      - LLVMLink: { name: "ld1.{sve_type}" }
 
   - name: svld1_vnum[_{type}]
     attr: [*sve-unstable]
@@ -1468,7 +1346,7 @@ intrinsics:
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *{type}", "vnum: i64"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ld1{size_literal}"]
     test: { load: 0 }
     compose:
@@ -1502,10 +1380,10 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ld1.gather.{type_kind[0].su}xtw.index.{sve_type[1]}.p0"
+                name: "ld1.gather.{type_kind[0].su}xtw.index.{sve_type[1]}"
             doubleword:
               LLVMLink:
-                name: "ld1.gather.index.{sve_type[1]}.p0"
+                name: "ld1.gather.index.{sve_type[1]}"
 
   - name: svld1_gather_[{type[0]}]offset[_{type[1]}]
     attr: [*sve-unstable]
@@ -1527,10 +1405,10 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ld1.gather.{type_kind[0].su}xtw.{sve_type[1]}.p0"
+                name: "ld1.gather.{type_kind[0].su}xtw.{sve_type[1]}"
             doubleword:
               LLVMLink:
-                name: "ld1.gather.{sve_type[1]}.p0"
+                name: "ld1.gather.{sve_type[1]}"
 
   - name: svld1_gather[_{type[0]}base]_offset_{type[1]}
     attr: [*sve-unstable]
@@ -1615,11 +1493,11 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ld1.gather.{type_kind[0].su}xtw.index.{sve_type[1] as {type[2]}}.p0"
+                name: "ld1.gather.{type_kind[0].su}xtw.index.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
             doubleword:
               LLVMLink:
-                name: "ld1.gather.index.{sve_type[1] as {type[2]}}.p0"
+                name: "ld1.gather.index.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
       - FnCall:
           - crate::intrinsics::simd::simd_cast
@@ -1645,11 +1523,11 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ld1.gather.{type_kind[0].su}xtw.index.{sve_type[1] as {type[2]}}.p0"
+                name: "ld1.gather.{type_kind[0].su}xtw.index.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
             doubleword:
               LLVMLink:
-                name: "ld1.gather.index.{sve_type[1] as {type[2]}}.p0"
+                name: "ld1.gather.index.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
       - FnCall:
           - crate::intrinsics::simd::simd_cast
@@ -1677,11 +1555,11 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ld1.gather.{type_kind[0].su}xtw.{sve_type[1] as {type[2]}}.p0"
+                name: "ld1.gather.{type_kind[0].su}xtw.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
             doubleword:
               LLVMLink:
-                name: "ld1.gather.{sve_type[1] as {type[2]}}.p0"
+                name: "ld1.gather.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
       - FnCall:
           - crate::intrinsics::simd::simd_cast
@@ -1707,11 +1585,11 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ld1.gather.{type_kind[0].su}xtw.{sve_type[1] as {type[2]}}.p0"
+                name: "ld1.gather.{type_kind[0].su}xtw.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
             doubleword:
               LLVMLink:
-                name: "ld1.gather.{sve_type[1] as {type[2]}}.p0"
+                name: "ld1.gather.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
       - FnCall:
           - crate::intrinsics::simd::simd_cast
@@ -1865,11 +1743,11 @@ intrinsics:
         - non_temporal
     arguments: ["pg: {predicate}", "base: *{type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ldnt1{size_literal}"]
     test: { load: 0 }
     compose:
-      - LLVMLink: { name: "ldnt1.{sve_type}.p0" }
+      - LLVMLink: { name: "ldnt1.{sve_type}" }
 
   - name: svldnt1_vnum[_{type}]
     attr: [*sve-unstable]
@@ -1881,7 +1759,7 @@ intrinsics:
         - non_temporal
     arguments: ["pg: {predicate}", "base: *{type}", "vnum: i64"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ldnt1{size_literal}"]
     test: { load: 0 }
     compose:
@@ -1912,7 +1790,7 @@ intrinsics:
     test: { load: 1 }
     compose:
       - LLVMLink:
-          name: "ld1.{sve_type[0] as {type[1]}}.p0"
+          name: "ld1.{sve_type[0] as {type[1]}}"
           arguments: ["pg: {predicate[0]}", "base: *{type[1]}"]
           return_type: "{sve_type[0] as {type[1]}}"
       - FnCall:
@@ -1936,7 +1814,7 @@ intrinsics:
     test: { load: 1 }
     compose:
       - LLVMLink:
-          name: "ld1.{sve_type[0] as {type[1]}}.p0"
+          name: "ld1.{sve_type[0] as {type[1]}}"
           arguments: ["pg: {predicate[0]}", "base: *{type[1]}"]
           return_type: "{sve_type[0] as {type[1]}}"
       - FnCall:
@@ -2007,11 +1885,11 @@ intrinsics:
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *{type}"]
     return_type: "{sve_type_x2}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ld2{size_literal}"]
     test: { load: 0 }
     compose:
-      - LLVMLink: { name: "ld2.sret.{sve_type}.p0" }
+      - LLVMLink: { name: "ld2.sret.{sve_type}" }
 
   - name: svld2_vnum[_{type}]
     attr: [*sve-unstable]
@@ -2022,7 +1900,7 @@ intrinsics:
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *{type}", "vnum: i64"]
     return_type: "{sve_type_x2}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ld2{size_literal}"]
     test: { load: 0 }
     compose:
@@ -2045,11 +1923,11 @@ intrinsics:
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *{type}"]
     return_type: "{sve_type_x3}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ld3{size_literal}"]
     test: { load: 0 }
     compose:
-      - LLVMLink: { name: "ld3.sret.{sve_type}.p0" }
+      - LLVMLink: { name: "ld3.sret.{sve_type}" }
 
   - name: svld3_vnum[_{type}]
     attr: [*sve-unstable]
@@ -2060,7 +1938,7 @@ intrinsics:
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *{type}", "vnum: i64"]
     return_type: "{sve_type_x3}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ld3{size_literal}"]
     test: { load: 0 }
     compose:
@@ -2083,11 +1961,11 @@ intrinsics:
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *{type}"]
     return_type: "{sve_type_x4}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ld4{size_literal}"]
     test: { load: 0 }
     compose:
-      - LLVMLink: { name: "ld4.sret.{sve_type}.p0" }
+      - LLVMLink: { name: "ld4.sret.{sve_type}" }
 
   - name: svld4_vnum[_{type}]
     attr: [*sve-unstable]
@@ -2098,7 +1976,7 @@ intrinsics:
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *{type}", "vnum: i64"]
     return_type: "{sve_type_x4}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ld4{size_literal}"]
     test: { load: 0 }
     compose:
@@ -2121,11 +1999,11 @@ intrinsics:
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *{type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ld1rq{size_literal}"]
     test: { load: 0 }
     compose:
-      - LLVMLink: { name: "ld1rq.{sve_type}.p0" }
+      - LLVMLink: { name: "ld1rq.{sve_type}" }
 
   - name: svld1ro[_{type}]
     attr: [*sve-unstable]
@@ -2137,11 +2015,11 @@ intrinsics:
     target_features: [f64mm]
     arguments: ["pg: {predicate}", "base: *{type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ld1ro{size_literal}"]
     test: { load: 0 }
     compose:
-      - LLVMLink: { name: "ld1ro.{sve_type}.p0" }
+      - LLVMLink: { name: "ld1ro.{sve_type}" }
 
   - name: svldnf1[_{type}]
     attr: [*sve-unstable]
@@ -2153,11 +2031,11 @@ intrinsics:
         - unpredictable_on_fault
     arguments: ["pg: {predicate}", "base: *{type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ldnf1{size_literal}"]
     test: { load: 0 }
     compose:
-      - LLVMLink: { name: "ldnf1.{sve_type}.p0" }
+      - LLVMLink: { name: "ldnf1.{sve_type}" }
 
   - name: svldnf1_vnum[_{type}]
     attr: [*sve-unstable]
@@ -2169,7 +2047,7 @@ intrinsics:
         - unpredictable_on_fault
     arguments: ["pg: {predicate}", "base: *{type}", "vnum: i64"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ldnf1{size_literal}"]
     test: { load: 0 }
     compose:
@@ -2201,7 +2079,7 @@ intrinsics:
     test: { load: 1 }
     compose:
       - LLVMLink:
-          name: "ldnf1.{sve_type[0] as {type[1]}}.p0"
+          name: "ldnf1.{sve_type[0] as {type[1]}}"
           arguments: ["pg: {predicate[0]}", "base: *{type[1]}"]
           return_type: "{sve_type[0] as {type[1]}}"
       - FnCall:
@@ -2226,7 +2104,7 @@ intrinsics:
     test: { load: 1 }
     compose:
       - LLVMLink:
-          name: "ldnf1.{sve_type[0] as {type[1]}}.p0"
+          name: "ldnf1.{sve_type[0] as {type[1]}}"
           arguments: ["pg: {predicate[0]}", "base: *{type[1]}"]
           return_type: "{sve_type[0] as {type[1]}}"
       - FnCall:
@@ -2300,11 +2178,11 @@ intrinsics:
         - unpredictable_on_fault
     arguments: ["pg: {predicate}", "base: *{type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ldff1{size_literal}"]
     test: { load: 0 }
     compose:
-      - LLVMLink: { name: "ldff1.{sve_type}.p0" }
+      - LLVMLink: { name: "ldff1.{sve_type}" }
 
   - name: svldff1_vnum[_{type}]
     attr: [*sve-unstable]
@@ -2316,7 +2194,7 @@ intrinsics:
         - unpredictable_on_fault
     arguments: ["pg: {predicate}", "base: *{type}", "vnum: i64"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["ldff1{size_literal}"]
     test: { load: 0 }
     compose:
@@ -2348,7 +2226,7 @@ intrinsics:
     test: { load: 1 }
     compose:
       - LLVMLink:
-          name: "ldff1.{sve_type[0] as {type[1]}}.p0"
+          name: "ldff1.{sve_type[0] as {type[1]}}"
           arguments: ["pg: {predicate[0]}", "base: *{type[1]}"]
           return_type: "{sve_type[0] as {type[1]}}"
       - FnCall:
@@ -2373,7 +2251,7 @@ intrinsics:
     test: { load: 1 }
     compose:
       - LLVMLink:
-          name: "ldff1.{sve_type[0] as {type[1]}}.p0"
+          name: "ldff1.{sve_type[0] as {type[1]}}"
           arguments: ["pg: {predicate[0]}", "base: *{type[1]}"]
           return_type: "{sve_type[0] as {type[1]}}"
       - FnCall:
@@ -2458,10 +2336,10 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ldff1.gather.{type_kind[0].su}xtw.index.{sve_type[1]}.p0"
+                name: "ldff1.gather.{type_kind[0].su}xtw.index.{sve_type[1]}"
             doubleword:
               LLVMLink:
-                name: "ldff1.gather.index.{sve_type[1]}.p0"
+                name: "ldff1.gather.index.{sve_type[1]}"
 
   - name: svldff1_gather_[{type[0]}]offset[_{type[1]}]
     attr: [*sve-unstable]
@@ -2484,10 +2362,10 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ldff1.gather.{type_kind[0].su}xtw.{sve_type[1]}.p0"
+                name: "ldff1.gather.{type_kind[0].su}xtw.{sve_type[1]}"
             doubleword:
               LLVMLink:
-                name: "ldff1.gather.{sve_type[1]}.p0"
+                name: "ldff1.gather.{sve_type[1]}"
 
   - name: svldff1_gather[_{type[0]}base]_offset_{type[1]}
     attr: [*sve-unstable]
@@ -2576,11 +2454,11 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ldff1.gather.{type_kind[0].su}xtw.index.{sve_type[1] as {type[2]}}.p0"
+                name: "ldff1.gather.{type_kind[0].su}xtw.index.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
             doubleword:
               LLVMLink:
-                name: "ldff1.gather.index.{sve_type[1] as {type[2]}}.p0"
+                name: "ldff1.gather.index.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
       - FnCall:
           - crate::intrinsics::simd::simd_cast
@@ -2607,11 +2485,11 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ldff1.gather.{type_kind[0].su}xtw.index.{sve_type[1] as {type[2]}}.p0"
+                name: "ldff1.gather.{type_kind[0].su}xtw.index.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
             doubleword:
               LLVMLink:
-                name: "ldff1.gather.index.{sve_type[1] as {type[2]}}.p0"
+                name: "ldff1.gather.index.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
       - FnCall:
           - crate::intrinsics::simd::simd_cast
@@ -2640,11 +2518,11 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ldff1.gather.{type_kind[0].su}xtw.{sve_type[1] as {type[2]}}.p0"
+                name: "ldff1.gather.{type_kind[0].su}xtw.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
             doubleword:
               LLVMLink:
-                name: "ldff1.gather.{sve_type[1] as {type[2]}}.p0"
+                name: "ldff1.gather.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
       - FnCall:
           - crate::intrinsics::simd::simd_cast
@@ -2671,11 +2549,11 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "ldff1.gather.{type_kind[0].su}xtw.{sve_type[1] as {type[2]}}.p0"
+                name: "ldff1.gather.{type_kind[0].su}xtw.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
             doubleword:
               LLVMLink:
-                name: "ldff1.gather.{sve_type[1] as {type[2]}}.p0"
+                name: "ldff1.gather.{sve_type[1] as {type[2]}}"
                 return_type: "{sve_type[1] as {type[2]}}"
       - FnCall:
           - crate::intrinsics::simd::simd_cast
@@ -3053,12 +2931,12 @@ intrinsics:
         - pointer_offset: predicated
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *mut {type}", "data: {sve_type}"]
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["st1{size_literal}"]
     test: { store: 0 }
     compose:
       - LLVMLink:
-          name: "st1.{sve_type}.p0"
+          name: "st1.{sve_type}"
           arguments:
             - "data: {sve_type}"
             - "pg: {predicate}"
@@ -3087,7 +2965,7 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "st1.scatter.{type_kind[0].su}xtw.index.{sve_type[1]}.p0"
+                name: "st1.scatter.{type_kind[0].su}xtw.index.{sve_type[1]}"
                 arguments:
                   - "data: {sve_type[1]}"
                   - "pg: {predicate[0]}"
@@ -3095,7 +2973,7 @@ intrinsics:
                   - "indices: {sve_type[0]}"
             doubleword:
               LLVMLink:
-                name: "st1.scatter.index.{sve_type[1]}.p0"
+                name: "st1.scatter.index.{sve_type[1]}"
                 arguments:
                   - "data: {sve_type[1]}"
                   - "pg: {predicate[0]}"
@@ -3125,7 +3003,7 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "st1.scatter.{type_kind[0].su}xtw.{sve_type[1]}.p0"
+                name: "st1.scatter.{type_kind[0].su}xtw.{sve_type[1]}"
                 arguments:
                   - "data: {sve_type[1]}"
                   - "pg: {predicate[0]}"
@@ -3133,7 +3011,7 @@ intrinsics:
                   - "offsets: {sve_type[0]}"
             doubleword:
               LLVMLink:
-                name: "st1.scatter.{sve_type[1]}.p0"
+                name: "st1.scatter.{sve_type[1]}"
                 arguments:
                   - "data: {sve_type[1]}"
                   - "pg: {predicate[0]}"
@@ -3242,7 +3120,7 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "st1.scatter.{type_kind[0].su}xtw.index.{sve_type[1] as {type[2]}}.p0"
+                name: "st1.scatter.{type_kind[0].su}xtw.index.{sve_type[1] as {type[2]}}"
                 arguments:
                   - "data: {sve_type[1] as {type[2]}}"
                   - "pg: {predicate[0]}"
@@ -3250,7 +3128,7 @@ intrinsics:
                   - "indices: {sve_type[0]}"
             doubleword:
               LLVMLink:
-                name: "st1.scatter.index.{sve_type[1] as {type[2]}}.p0"
+                name: "st1.scatter.index.{sve_type[1] as {type[2]}}"
                 arguments:
                   - "data: {sve_type[1] as {type[2]}}"
                   - "pg: {predicate[0]}"
@@ -3284,7 +3162,7 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "st1.scatter.{type_kind[0].su}xtw.{sve_type[1] as {type[2]}}.p0"
+                name: "st1.scatter.{type_kind[0].su}xtw.{sve_type[1] as {type[2]}}"
                 arguments:
                   - "data: {sve_type[1] as {type[2]}}"
                   - "pg: {predicate[0]}"
@@ -3292,7 +3170,7 @@ intrinsics:
                   - "offsets: {sve_type[0]}"
             doubleword:
               LLVMLink:
-                name: "st1.scatter.{sve_type[1] as {type[2]}}.p0"
+                name: "st1.scatter.{sve_type[1] as {type[2]}}"
                 arguments:
                   - "data: {sve_type[1] as {type[2]}}"
                   - "pg: {predicate[0]}"
@@ -3390,12 +3268,12 @@ intrinsics:
         - dereference: predicated
         - non_temporal
     arguments: ["pg: {predicate}", "base: *mut {type}", "data: {sve_type}"]
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["stnt1{size_literal}"]
     test: { store: 0 }
     compose:
       - LLVMLink:
-          name: "stnt1.{sve_type}.p0"
+          name: "stnt1.{sve_type}"
           arguments:
             - "data: {sve_type}"
             - "pg: {predicate}"
@@ -3412,7 +3290,7 @@ intrinsics:
         - non_temporal
     arguments:
       ["pg: {predicate}", "base: *mut {type}", "vnum: i64", "data: {sve_type}"]
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["stnt1{size_literal}"]
     test: { store: 0 }
     compose:
@@ -3447,7 +3325,7 @@ intrinsics:
     test: { store: 1 }
     compose:
       - LLVMLink:
-          name: "st1.{sve_type[0] as {type[1]}}.p0"
+          name: "st1.{sve_type[0] as {type[1]}}"
           arguments:
             - "data: {sve_type[0] as {type[1]}}"
             - "pg: {predicate[0]}"
@@ -3499,7 +3377,7 @@ intrinsics:
         - dereference: predicated
     arguments:
       ["pg: {predicate}", "base: *mut {type}", "vnum: i64", "data: {sve_type}"]
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["st1{size_literal}"]
     test: { store: 0 }
     compose:
@@ -3522,12 +3400,12 @@ intrinsics:
         - pointer_offset: predicated
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *mut {type}", "data: {sve_type_x2}"]
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["st2{size_literal}"]
     test: { store: 0 }
     compose:
       - LLVMLink:
-          name: "st2.{sve_type}.p0"
+          name: "st2.{sve_type}"
           arguments:
             - "data0: {sve_type}"
             - "data1: {sve_type}"
@@ -3552,7 +3430,7 @@ intrinsics:
       - "base: *mut {type}"
       - "vnum: i64"
       - "data: {sve_type_x2}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["st2{size_literal}"]
     test: { store: 0 }
     compose:
@@ -3575,12 +3453,12 @@ intrinsics:
         - pointer_offset: predicated
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *mut {type}", "data: {sve_type_x3}"]
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["st3{size_literal}"]
     test: { store: 0 }
     compose:
       - LLVMLink:
-          name: "st3.{sve_type}.p0"
+          name: "st3.{sve_type}"
           arguments:
             - "data0: {sve_type}"
             - "data1: {sve_type}"
@@ -3607,7 +3485,7 @@ intrinsics:
       - "base: *mut {type}"
       - "vnum: i64"
       - "data: {sve_type_x3}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["st3{size_literal}"]
     test: { store: 0 }
     compose:
@@ -3630,12 +3508,12 @@ intrinsics:
         - pointer_offset: predicated
         - dereference: predicated
     arguments: ["pg: {predicate}", "base: *mut {type}", "data: {sve_type_x4}"]
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["st4{size_literal}"]
     test: { store: 0 }
     compose:
       - LLVMLink:
-          name: "st4.{sve_type}.p0"
+          name: "st4.{sve_type}"
           arguments:
             - "data0: {sve_type}"
             - "data1: {sve_type}"
@@ -3664,7 +3542,7 @@ intrinsics:
       - "base: *mut {type}"
       - "vnum: i64"
       - "data: {sve_type_x4}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: ["st4{size_literal}"]
     test: { store: 0 }
     compose:
@@ -3696,7 +3574,6 @@ intrinsics:
       - [u16, u16]
       - [u32, u32]
       - [u64, u64]
-      - [bf16, u16]
     compose:
       - LLVMLink: { name: "tbl.{sve_type[0]}" }
 
@@ -3738,19 +3615,6 @@ intrinsics:
     compose:
       - LLVMLink: { name: "{type_kind.fsu}max.{sve_type}" }
 
-  - name: svmax[{_n}_{type}]{_mxz}
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Maximum
-    arguments: ["pg: {predicate}", "op1: {sve_type}", "op2: {sve_type}"]
-    return_type: "{sve_type}"
-    types: [bf16]
-    zeroing_method: { select: op1 }
-    assert_instr: ["bfmax"]
-    n_variant_op: op2
-    compose:
-      - LLVMLink: { name: "fmax.{sve_type}" }
-
   - name: svmaxnm[{_n}_{type}]{_mxz}
     attr: [*sve-unstable]
     doc: Maximum number
@@ -3758,20 +3622,7 @@ intrinsics:
     return_type: "{sve_type}"
     types: [f32, f64]
     zeroing_method: { select: op1 }
-    assert_instr: ["{type_kind.Bf}maxnm"]
-    n_variant_op: op2
-    compose:
-      - LLVMLink: { name: "{type_kind.f}maxnm.{sve_type}" }
-
-  - name: svmaxnm[{_n}_{type}]{_mxz}
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Maximum number
-    arguments: ["pg: {predicate}", "op1: {sve_type}", "op2: {sve_type}"]
-    return_type: "{sve_type}"
-    types: [bf16]
-    zeroing_method: { select: op1 }
-    assert_instr: ["{type_kind.Bf}maxnm"]
+    assert_instr: [fmaxnm]
     n_variant_op: op2
     compose:
       - LLVMLink: { name: "{type_kind.f}maxnm.{sve_type}" }
@@ -3951,7 +3802,7 @@ intrinsics:
     doc: Conditionally select elements
     arguments: ["pg: svbool_t", "op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [sel]
     compose:
       - FnCall:
@@ -3975,20 +3826,7 @@ intrinsics:
     arguments: ["pg: {predicate}", "op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
     types: [i8, i16, i32, i64, u8, u16, u32, u64, f32, f64]
-    assert_instr: ["{type_kind.Bf}sub"]
-    zeroing_method: { select: op1 }
-    n_variant_op: op2
-    compose:
-      - LLVMLink: { name: "{type_kind.f}sub.{sve_type}" }
-
-  - name: svsub[{_n}_{type}]{_mxz}
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Subtract
-    arguments: ["pg: {predicate}", "op1: {sve_type}", "op2: {sve_type}"]
-    return_type: "{sve_type}"
-    types: [bf16]
-    assert_instr: ["{type_kind.Bf}sub"]
+    assert_instr: ["{type_kind.f}sub"]
     zeroing_method: { select: op1 }
     n_variant_op: op2
     compose:
@@ -4031,7 +3869,7 @@ intrinsics:
     doc: Extract element after last
     arguments: ["pg: {predicate}", "op: {sve_type}"]
     return_type: "{type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [lasta]
     compose:
       - LLVMLink: { name: "lasta.{sve_type}" }
@@ -4041,7 +3879,7 @@ intrinsics:
     doc: Conditionally extract element after last
     arguments: ["pg: {predicate}", "fallback: {sve_type}", "data: {sve_type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [clasta]
     compose:
       - LLVMLink: { name: "clasta.{sve_type}" }
@@ -4051,7 +3889,7 @@ intrinsics:
     doc: Conditionally extract element after last
     arguments: ["pg: {predicate}", "fallback: {type}", "data: {sve_type}"]
     return_type: "{type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [clasta]
     compose:
       - LLVMLink: { name: "clasta.n.{sve_type}" }
@@ -4061,7 +3899,7 @@ intrinsics:
     doc: Extract last element
     arguments: ["pg: {predicate}", "op: {sve_type}"]
     return_type: "{type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [lastb]
     compose:
       - LLVMLink: { name: "lastb.{sve_type}" }
@@ -4071,7 +3909,7 @@ intrinsics:
     doc: Conditionally extract last element
     arguments: ["pg: {predicate}", "fallback: {sve_type}", "data: {sve_type}"]
     return_type: "{sve_type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [clastb]
     compose:
       - LLVMLink: { name: "clastb.{sve_type}" }
@@ -4081,7 +3919,7 @@ intrinsics:
     doc: Conditionally extract last element
     arguments: ["pg: {predicate}", "fallback: {type}", "data: {sve_type}"]
     return_type: "{type}"
-    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+    types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     assert_instr: [clastb]
     compose:
       - LLVMLink: { name: "clastb.n.{sve_type}" }
@@ -4190,7 +4028,7 @@ intrinsics:
     test: { load: 0 }
     compose:
       - LLVMLink:
-          name: "prf.{sve_type}.p0"
+          name: "prf.{sve_type}"
           arguments:
             ["pg: {predicate}", "base: *crate::ffi::c_void", "op: svprfop"]
       - FnCall:
@@ -4261,7 +4099,7 @@ intrinsics:
           - "{type[0]}"
           - default:
               LLVMLink:
-                name: "prf{size_literal[1]}.gather.{type_kind[0].su}xtw.index.p0.{sve_type[0]}"
+                name: "prf{size_literal[1]}.gather.{type_kind[0].su}xtw.index.{sve_type[0]}"
                 arguments:
                   - "pg: {predicate[0]}"
                   - "base: *crate::ffi::c_void"
@@ -4269,7 +4107,7 @@ intrinsics:
                   - "op: svprfop"
             doubleword:
               LLVMLink:
-                name: "prf{size_literal[1]}.gather.index.p0.{sve_type[0]}"
+                name: "prf{size_literal[1]}.gather.index.{sve_type[0]}"
                 arguments:
                   - "pg: {predicate[0]}"
                   - "base: *crate::ffi::c_void"
@@ -4433,18 +4271,6 @@ intrinsics:
     compose:
       - LLVMLink: { name: "fcvt.{type[0]}{type[1]}" }
 
-  - name: svcvt_{type[0]}[_{type[1]}]{_mxz}
-    attr: [*sve-unstable]
-    doc: Floating-point convert
-    arguments:
-      ["inactive: {sve_type[0]}", "pg: {max_predicate}", "op: {sve_type[1]}"]
-    return_type: "{sve_type[0]}"
-    types: [[bf16, f32]]
-    zeroing_method: { drop: inactive }
-    assert_instr: [bfcvt]
-    compose:
-      - LLVMLink: { name: "fcvt.bf16f32.v2" }
-
   - name: svreinterpret_{type[0]}[_{type[1]}]
     attr: [*sve-unstable]
     doc: Reinterpret vector contents
@@ -4452,8 +4278,8 @@ intrinsics:
     return_type: "{sve_type[0]}"
     assert_instr: []
     types:
-      - - [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
-        - [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bf16]
+      - - [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
+        - [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     compose:
       - FnCall: ["crate::intrinsics::transmute_unchecked", [$op], [], true]
 
@@ -4919,21 +4745,8 @@ intrinsics:
     doc: Multiply
     arguments: ["pg: {predicate}", "op1: {sve_type}", "op2: {sve_type}"]
     return_type: "{sve_type}"
-    assert_instr: ["{type_kind.Bf}mul"]
+    assert_instr: ["{type_kind.f}mul"]
     types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
-    zeroing_method: { select: op1 }
-    n_variant_op: op2
-    compose:
-      - LLVMLink: { name: "{type_kind.f}mul.{sve_type}" }
-
-  - name: svmul[{_n}_{type}]{_mxz}
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Multiply
-    arguments: ["pg: {predicate}", "op1: {sve_type}", "op2: {sve_type}"]
-    return_type: "{sve_type}"
-    assert_instr: ["{type_kind.Bf}mul"]
-    types: [bf16]
     zeroing_method: { select: op1 }
     n_variant_op: op2
     compose:
@@ -5042,24 +4855,7 @@ intrinsics:
     types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     zeroing_method: { select: op1 }
     n_variant_op: op3
-    assert_instr: ["{type_kind.Bf}mla"]
-    compose:
-      - LLVMLink: { name: "{type_kind.f}mla.{sve_type}" }
-
-  - name: svmla[{_n}_{type}]{_mxz}
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Multiply-add, addend first
-    arguments:
-      - "pg: {predicate}"
-      - "op1: {sve_type}"
-      - "op2: {sve_type}"
-      - "op3: {sve_type}"
-    return_type: "{sve_type}"
-    types: [bf16]
-    zeroing_method: { select: op1 }
-    n_variant_op: op3
-    assert_instr: ["{type_kind.Bf}mla"]
+    assert_instr: ["{type_kind.f}mla"]
     compose:
       - LLVMLink: { name: "{type_kind.f}mla.{sve_type}" }
 
@@ -5071,27 +4867,7 @@ intrinsics:
     static_defs: ["const IMM_INDEX: i32"]
     constraints: [{ variable: IMM_INDEX, vec_max_elems_type: "{type}" }]
     types: [f32, f64]
-    assert_instr: [["{type_kind.Bf}mla", "IMM_INDEX = 0"]]
-    compose:
-      - LLVMLink:
-          name: "fmla.lane.{sve_type}"
-          arguments:
-            - "op1: {sve_type}"
-            - "op2: {sve_type}"
-            - "op3: {sve_type}"
-            - "IMM_INDEX: i32"
-      - FnCall: ["{llvm_link}", [$op1, $op2, $op3, $IMM_INDEX]]
-
-  - name: svmla_lane[_{type}]
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Multiply-add, addend first
-    arguments: ["op1: {sve_type}", "op2: {sve_type}", "op3: {sve_type}"]
-    return_type: "{sve_type}"
-    static_defs: ["const IMM_INDEX: i32"]
-    constraints: [{ variable: IMM_INDEX, vec_max_elems_type: "{type}" }]
-    types: [bf16]
-    assert_instr: [["{type_kind.Bf}mla", "IMM_INDEX = 0"]]
+    assert_instr: [[fmla, "IMM_INDEX = 0"]]
     compose:
       - LLVMLink:
           name: "fmla.lane.{sve_type}"
@@ -5114,24 +4890,7 @@ intrinsics:
     types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     zeroing_method: { select: op1 }
     n_variant_op: op3
-    assert_instr: ["{type_kind.Bf}mls"]
-    compose:
-      - LLVMLink: { name: "{type_kind.f}mls.{sve_type}" }
-
-  - name: svmls[{_n}_{type}]{_mxz}
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Multiply-subtract, minuend first
-    arguments:
-      - "pg: {predicate}"
-      - "op1: {sve_type}"
-      - "op2: {sve_type}"
-      - "op3: {sve_type}"
-    return_type: "{sve_type}"
-    types: [bf16]
-    zeroing_method: { select: op1 }
-    n_variant_op: op3
-    assert_instr: ["{type_kind.Bf}mls"]
+    assert_instr: ["{type_kind.f}mls"]
     compose:
       - LLVMLink: { name: "{type_kind.f}mls.{sve_type}" }
 
@@ -5143,27 +4902,7 @@ intrinsics:
     static_defs: ["const IMM_INDEX: i32"]
     constraints: [{ variable: IMM_INDEX, vec_max_elems_type: "{type}" }]
     types: [f32, f64]
-    assert_instr: [["{type_kind.Bf}mls", "IMM_INDEX = 0"]]
-    compose:
-      - LLVMLink:
-          name: "fmls.lane.{sve_type}"
-          arguments:
-            - "op1: {sve_type}"
-            - "op2: {sve_type}"
-            - "op3: {sve_type}"
-            - "IMM_INDEX: i32"
-      - FnCall: ["{llvm_link}", [$op1, $op2, $op3, $IMM_INDEX]]
-
-  - name: svmls_lane[_{type}]
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Multiply-subtract, minuend first
-    arguments: ["op1: {sve_type}", "op2: {sve_type}", "op3: {sve_type}"]
-    return_type: "{sve_type}"
-    static_defs: ["const IMM_INDEX: i32"]
-    constraints: [{ variable: IMM_INDEX, vec_max_elems_type: "{type}" }]
-    types: [bf16]
-    assert_instr: [["{type_kind.Bf}mls", "IMM_INDEX = 0"]]
+    assert_instr: [[fmls, "IMM_INDEX = 0"]]
     compose:
       - LLVMLink:
           name: "fmls.lane.{sve_type}"
@@ -5441,8 +5180,7 @@ intrinsics:
       ["pg: {predicate[0]}", "op1: {sve_type[0]}", "op2: {sve_type[1]}"]
     return_type: "{sve_type[0]}"
     types: [[f32, i32], [f64, i64]]
-    # [bf16, i16] requires sve-bfscale, unavailable in Rust target_feature attributes.
-    assert_instr: ["{type_kind[0].Bf}scale"]
+    assert_instr: [fscale]
     zeroing_method: { select: op1 }
     n_variant_op: op2
     compose:
@@ -5501,20 +5239,7 @@ intrinsics:
     return_type: "{sve_type}"
     types: [f32, f64, i8, i16, i32, i64, u8, u16, u32, u64]
     zeroing_method: { select: op1 }
-    assert_instr: ["{type_kind.Bfsu}min"]
-    n_variant_op: op2
-    compose:
-      - LLVMLink: { name: "{type_kind.fsu}min.{sve_type}" }
-
-  - name: svmin[{_n}_{type}]{_mxz}
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Minimum
-    arguments: ["pg: {predicate}", "op1: {sve_type}", "op2: {sve_type}"]
-    return_type: "{sve_type}"
-    types: [bf16]
-    zeroing_method: { select: op1 }
-    assert_instr: ["{type_kind.Bfsu}min"]
+    assert_instr: ["{type_kind.fsu}min"]
     n_variant_op: op2
     compose:
       - LLVMLink: { name: "{type_kind.fsu}min.{sve_type}" }
@@ -5526,179 +5251,7 @@ intrinsics:
     return_type: "{sve_type}"
     types: [f32, f64]
     zeroing_method: { select: op1 }
-    assert_instr: ["{type_kind.Bf}minnm"]
+    assert_instr: [fminnm]
     n_variant_op: op2
     compose:
       - LLVMLink: { name: "fminnm.{sve_type}" }
-
-  - name: svminnm[{_n}_{type}]{_mxz}
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: Minimum number
-    arguments: ["pg: {predicate}", "op1: {sve_type}", "op2: {sve_type}"]
-    return_type: "{sve_type}"
-    types: [bf16]
-    zeroing_method: { select: op1 }
-    assert_instr: ["{type_kind.Bf}minnm"]
-    n_variant_op: op2
-    compose:
-      - LLVMLink: { name: "fminnm.{sve_type}" }
-
-  - name: svclamp[_{type}]
-    target_features: [sve-b16b16]
-    attr: [*sve-unstable, *non-msvc]
-    doc: "BFloat16 clamp to minimum/maximum number"
-    arguments: ["op: {sve_type}", "min: {sve_type}", "max: {sve_type}"]
-    return_type: "{sve_type}"
-    types: [bf16]
-    assert_instr: ["bfclamp"]
-    compose:
-      - LLVMLink: { name: "fclamp.{sve_type}" }
-
-  - name: svbfmmla[_{type[0]}]
-    attr: [*sve-unstable]
-    doc: "BFloat16 matrix multiply-accumulate"
-    arguments: ["op1: {sve_type[0]}", "op2: {sve_type[1]}", "op3: {sve_type[1]}"]
-    return_type: "{sve_type[0]}"
-    types:
-      - [f32, bf16]
-    assert_instr: ["bfmmla"]
-    compose:
-      - LLVMLink: { name: "fmmla.{sve_type[0]}.{sve_type[1]}" }
-
-  - name: svbfdot[{_n}_{type[0]}]
-    attr: [*sve-unstable]
-    doc: "BFloat16 dot product"
-    arguments: ["op1: {sve_type[0]}", "op2: {sve_type[1]}", "op3: {sve_type[1]}"]
-    return_type: "{sve_type[0]}"
-    types:
-      - [f32, bf16]
-    n_variant_op: op3
-    assert_instr: ["bfdot"]
-    compose:
-      - LLVMLink: { name: "bfdot" }
-
-  - name: svbfdot_lane[_{type[0]}]
-    attr: [*sve-unstable]
-    doc: "BFloat16 dot product"
-    arguments: ["op1: {sve_type[0]}", "op2: {sve_type[1]}", "op3: {sve_type[1]}"]
-    return_type: "{sve_type[0]}"
-    types:
-      - [f32, bf16]
-    static_defs: ["const IMM_INDEX: i32"]
-    constraints: [{ variable: IMM_INDEX, range: [0, 3] }]
-    assert_instr: [[bfdot, "IMM_INDEX = 0"]]
-    compose:
-      - LLVMLink:
-          name: "bfdot.lane.v2"
-          arguments:
-            - "op1: {sve_type[0]}"
-            - "op2: {sve_type[1]}"
-            - "op3: {sve_type[1]}"
-            - "imm_index: i32"
-      - FnCall: ["{llvm_link}", [$op1, $op2, $op3, $IMM_INDEX]]
-
-  - name: svbfmlalb[{_n}_{type[0]}]
-    attr: [*sve-unstable]
-    doc: "BFloat16 multiply-add long to single-precision (bottom)"
-    arguments: ["op1: {sve_type[0]}", "op2: {sve_type[1]}", "op3: {sve_type[1]}"]
-    return_type: "{sve_type[0]}"
-    types:
-      - [f32, bf16]
-    n_variant_op: op3
-    assert_instr: ["bfmlalb"]
-    compose:
-      - LLVMLink: { name: "bfmlalb" }
-
-  - name: svbfmlalb_lane[_{type[0]}]
-    attr: [*sve-unstable]
-    doc: "BFloat16 multiply-add long to single-precision (bottom)"
-    arguments: ["op1: {sve_type[0]}", "op2: {sve_type[1]}", "op3: {sve_type[1]}"]
-    return_type: "{sve_type[0]}"
-    types:
-      - [f32, bf16]
-    static_defs: ["const IMM_INDEX: i32"]
-    constraints: [{ variable: IMM_INDEX, range: [0, 7] }]
-    assert_instr: [[bfmlalb, "IMM_INDEX = 0"]]
-    compose:
-      - LLVMLink:
-          name: "bfmlalb.lane.v2"
-          arguments:
-            - "op1: {sve_type[0]}"
-            - "op2: {sve_type[1]}"
-            - "op3: {sve_type[1]}"
-            - "imm_index: i32"
-      - FnCall: ["{llvm_link}", [$op1, $op2, $op3, $IMM_INDEX]]
-
-  - name: svbfmlalt[{_n}_{type[0]}]
-    attr: [*sve-unstable]
-    doc: "BFloat16 multiply-add long to single-precision (top)"
-    arguments: ["op1: {sve_type[0]}", "op2: {sve_type[1]}", "op3: {sve_type[1]}"]
-    return_type: "{sve_type[0]}"
-    types:
-      - [f32, bf16]
-    n_variant_op: op3
-    assert_instr: ["bfmlalt"]
-    compose:
-      - LLVMLink: { name: "bfmlalt" }
-
-  - name: svbfmlalt_lane[_{type[0]}]
-    attr: [*sve-unstable]
-    doc: "BFloat16 multiply-add long to single-precision (top)"
-    arguments: ["op1: {sve_type[0]}", "op2: {sve_type[1]}", "op3: {sve_type[1]}"]
-    return_type: "{sve_type[0]}"
-    types:
-      - [f32, bf16]
-    static_defs: ["const IMM_INDEX: i32"]
-    constraints: [{ variable: IMM_INDEX, range: [0, 7] }]
-    assert_instr: [[bfmlalt, "IMM_INDEX = 0"]]
-    compose:
-      - LLVMLink:
-          name: "bfmlalt.lane.v2"
-          arguments:
-            - "op1: {sve_type[0]}"
-            - "op2: {sve_type[1]}"
-            - "op3: {sve_type[1]}"
-            - "imm_index: i32"
-      - FnCall: ["{llvm_link}", [$op1, $op2, $op3, $IMM_INDEX]]
-
-  - name: svdup_neonq[_{type}]
-    attr: [*sve-unstable]
-    doc: "This instruction unconditionally broadcasts the SIMD&FP source into each element of the destination SVE vector"
-    arguments: ["vec: {neon_type}"]
-    return_type: "{sve_type}"
-    types:
-      - [bf16]
-    assert_instr: [mov]
-    compose:
-      - Let: [a, svbfloat16_t, FnCall: [vector_insert_nxv8bf16_v8bf16, [FnCall: [svundef_bf16, [], [], true], vec], [], true]]
-      - FnCall: [svdupq_lane_bf16, [a, 0]]
-
-  - name: "vector_extract_v8bf16_nxv8bf16"
-    attr: [*sve-unstable]
-    visibility: private
-    doc: Internal vector extract for bf16
-    arguments: ["op0: {sve_type}"]
-    return_type: '{neon_type}'
-    types:
-      - [bf16]
-    assert_instr: []
-    safety:
-      unsafe: [{ custom: "LLVM link" }]
-    compose:
-      - LLVMLink:
-          name: llvm.vector.extract.{neon_type}.{sve_type}
-          arguments: ["op0: {sve_type}", "idx: i64"]
-      # These bridges only access the first quadword; LLVM requires an immediate index.
-      - FnCall: ["{llvm_link}", [$op0, 0]]
-
-  - name: svget_neonq[_{type}]
-    attr: [*sve-unstable]
-    doc: Get the first 128-bit subvector of SVE vector vec as a Neon vector.
-    arguments: ["vec: {sve_type}"]
-    return_type: "{neon_type}"
-    types:
-      - [bf16]
-    assert_instr: [nop]
-    compose:
-      - FnCall: [vector_extract_v8bf16_nxv8bf16, [vec], [], true]

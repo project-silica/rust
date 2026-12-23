@@ -6,7 +6,6 @@
       let mut _0: ();
   
       bb0: {
-          _0 = const ();
           return;
       }
   }

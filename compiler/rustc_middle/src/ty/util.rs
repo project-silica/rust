@@ -4,7 +4,7 @@ use std::{fmt, iter};
 
 use rustc_abi::{Float, Integer, IntegerType, Size};
 use rustc_apfloat::Float as _;
-use rustc_attr_ir::{NotableTraitColor, find_attr};
+use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_errors::ErrorGuaranteed;
@@ -26,10 +26,10 @@ use crate::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use crate::mir;
 use crate::query::Providers;
 use crate::traits::ObligationCause;
-use crate::ty::intrinsic::Intrinsic;
+use crate::ty::consts::ConstExt;
 use crate::ty::layout::{FloatExt, IntegerExt};
 use crate::ty::{
-    self, Asyncness, FallibleTypeFolder, GenericArgKind, GenericArgs, Ty, TyCtxt, TypeFoldable,
+    self, Asyncness, FallibleTypeFolder, GenericArgKind, GenericArgsRef, Ty, TyCtxt, TypeFoldable,
     TypeFolder, TypeSuperFoldable, TypeVisitableExt, Unnormalized,
 };
 
@@ -62,7 +62,7 @@ pub enum NotUniqueParam<'tcx> {
 
 impl<'tcx> fmt::Display for Discr<'tcx> {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.ty.kind() {
+        match *self.ty.kind() {
             ty::Int(ity) => {
                 let size = ty::tls::with(|tcx| Integer::from_int_ty(&tcx, ity).size());
                 let x = self.val;
@@ -277,7 +277,7 @@ impl<'tcx> TyCtxt<'tcx> {
                 });
                 return Ty::new_error(self, reported);
             }
-            match ty.kind() {
+            match *ty.kind() {
                 ty::Adt(def, args) => {
                     if !def.is_struct() {
                         break;
@@ -349,7 +349,7 @@ impl<'tcx> TyCtxt<'tcx> {
         let (mut a, mut b) = (source, target);
         loop {
             match (a.kind(), b.kind()) {
-                (ty::Adt(a_def, a_args), ty::Adt(b_def, b_args))
+                (&ty::Adt(a_def, a_args), &ty::Adt(b_def, b_args))
                     if a_def == b_def && a_def.is_struct() =>
                 {
                     if let Some(f) = a_def.non_enum_variant().tail_opt() {
@@ -359,7 +359,7 @@ impl<'tcx> TyCtxt<'tcx> {
                         break;
                     }
                 }
-                (ty::Tuple(a_tys), ty::Tuple(b_tys)) if a_tys.len() == b_tys.len() => {
+                (&ty::Tuple(a_tys), &ty::Tuple(b_tys)) if a_tys.len() == b_tys.len() => {
                     if let Some(&a_last) = a_tys.last() {
                         a = a_last;
                         b = *b_tys.last().unwrap();
@@ -497,7 +497,7 @@ impl<'tcx> TyCtxt<'tcx> {
         // parameters marked as pure.
 
         let impl_args =
-            match self.type_of(impl_def_id).instantiate_identity().skip_norm_wip().kind() {
+            match *self.type_of(impl_def_id).instantiate_identity().skip_norm_wip().kind() {
                 ty::Adt(def_, args) if def_ == def => args,
                 _ => span_bug!(
                     self.def_span(impl_def_id),
@@ -517,7 +517,7 @@ impl<'tcx> TyCtxt<'tcx> {
                         // Error: not a region param
                         _ => false,
                     },
-                    GenericArgKind::Type(ty) => match ty.kind() {
+                    GenericArgKind::Type(ty) => match *ty.kind() {
                         ty::Param(pt) => !impl_generics.type_param(pt, self).pure_wrt_drop,
                         // Error: not a type param
                         _ => false,
@@ -773,7 +773,7 @@ impl<'tcx> TyCtxt<'tcx> {
     pub fn try_expand_impl_trait_type(
         self,
         def_id: DefId,
-        args: GenericArgs<'tcx>,
+        args: GenericArgsRef<'tcx>,
     ) -> Result<Ty<'tcx>, Ty<'tcx>> {
         let mut visitor = OpaqueTypeExpander {
             seen_opaque_tys: FxHashSet::default(),
@@ -936,7 +936,7 @@ impl<'tcx> TyCtxt<'tcx> {
         let limit = self.recursion_limit();
         let mut depth = 0;
 
-        while let ty::Alias(_, ty::AliasTy { kind: ty::Free { def_id }, args, .. }) = ty.kind() {
+        while let &ty::Alias(_, ty::AliasTy { kind: ty::Free { def_id }, args, .. }) = ty.kind() {
             if !limit.value_within_limit(depth) {
                 let guar = self.dcx().delayed_bug("overflow expanding free alias type");
                 return Ty::new_error(self, guar);
@@ -983,7 +983,7 @@ struct OpaqueTypeExpander<'tcx> {
     seen_opaque_tys: FxHashSet<DefId>,
     // Cache of all expansions we've seen so far. This is a critical
     // optimization for some large types produced by async fn trees.
-    expanded_cache: FxHashMap<(DefId, GenericArgs<'tcx>), Ty<'tcx>>,
+    expanded_cache: FxHashMap<(DefId, GenericArgsRef<'tcx>), Ty<'tcx>>,
     primary_def_id: Option<DefId>,
     found_recursion: bool,
     found_any_recursion: bool,
@@ -995,7 +995,7 @@ struct OpaqueTypeExpander<'tcx> {
 }
 
 impl<'tcx> OpaqueTypeExpander<'tcx> {
-    fn expand_opaque_ty(&mut self, def_id: DefId, args: GenericArgs<'tcx>) -> Option<Ty<'tcx>> {
+    fn expand_opaque_ty(&mut self, def_id: DefId, args: GenericArgsRef<'tcx>) -> Option<Ty<'tcx>> {
         if self.found_any_recursion {
             return None;
         }
@@ -1031,7 +1031,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for OpaqueTypeExpander<'tcx> {
     }
 
     fn fold_ty(&mut self, t: Ty<'tcx>) -> Ty<'tcx> {
-        if let ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) = t.kind() {
+        if let ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) = *t.kind() {
             self.expand_opaque_ty(def_id, args).unwrap_or(t)
         } else if t.has_opaque_types() {
             t.super_fold_with(self)
@@ -1050,7 +1050,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for OpaqueTypeExpander<'tcx> {
                 projection_term: projection_clause.projection_term.fold_with(self),
                 // Don't fold the term on the RHS of the projection predicate.
                 // This is because for default trait methods with RPITITs, we
-                // install a `SelectAssocCandidate(Projection(RPITIT) -> Opaque(RPITIT))`
+                // install a `NormalizesTo(Projection(RPITIT) -> Opaque(RPITIT))`
                 // predicate, which would trivially cause a cycle when we do
                 // anything that requires `TypingEnv::with_post_analysis_normalized`.
                 term: projection_clause.term,
@@ -1074,7 +1074,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for FreeAliasTypeExpander<'tcx> {
         if !ty.has_type_flags(ty::TypeFlags::HAS_TY_FREE_ALIAS) {
             return ty;
         }
-        let ty::Alias(_, ty::AliasTy { kind: ty::Free { def_id }, args, .. }) = ty.kind() else {
+        let &ty::Alias(_, ty::AliasTy { kind: ty::Free { def_id }, args, .. }) = ty.kind() else {
             return ty.super_fold_with(self);
         };
         if !self.tcx.recursion_limit().value_within_limit(self.depth) {
@@ -1104,7 +1104,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for FreeAliasTypeExpander<'tcx> {
 impl<'tcx> Ty<'tcx> {
     /// Returns the `Size` for primitive types (bool, uint, int, char, float).
     pub fn primitive_size(self, tcx: TyCtxt<'tcx>) -> Size {
-        match self.kind() {
+        match *self.kind() {
             ty::Bool => Size::from_bytes(1),
             ty::Char => Size::from_bytes(4),
             ty::Int(ity) => Integer::from_int_ty(&tcx, ity).size(),
@@ -1115,7 +1115,7 @@ impl<'tcx> Ty<'tcx> {
     }
 
     pub fn int_size_and_signed(self, tcx: TyCtxt<'tcx>) -> (Size, bool) {
-        match self.kind() {
+        match *self.kind() {
             ty::Int(ity) => (Integer::from_int_ty(&tcx, ity).size(), true),
             ty::Uint(uty) => (Integer::from_uint_ty(&tcx, uty).size(), false),
             _ => bug!("non integer discriminant"),
@@ -1218,9 +1218,6 @@ impl<'tcx> Ty<'tcx> {
             | ty::Alias(..)
             | ty::Param(_)
             | ty::Placeholder(_) => false,
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1271,9 +1268,6 @@ impl<'tcx> Ty<'tcx> {
             | ty::Alias(..)
             | ty::Param(_)
             | ty::Placeholder(_) => false,
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1328,9 +1322,6 @@ impl<'tcx> Ty<'tcx> {
             | ty::Alias(..)
             | ty::Param(_)
             | ty::Placeholder(_) => false,
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1500,9 +1491,6 @@ impl<'tcx> Ty<'tcx> {
             }
 
             ty::Foreign(_) | ty::CoroutineWitness(..) | ty::Error(_) | ty::UnsafeBinder(_) => false,
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1519,7 +1507,7 @@ impl<'tcx> Ty<'tcx> {
     pub fn peel_refs(self) -> Ty<'tcx> {
         let mut ty = self;
         while let ty::Ref(_, inner_ty, _) = ty.kind() {
-            ty = inner_ty;
+            ty = *inner_ty;
         }
         ty
     }
@@ -1547,7 +1535,7 @@ pub fn needs_drop_components_with_async<'tcx>(
     ty: Ty<'tcx>,
     asyncness: Asyncness,
 ) -> Result<SmallVec<[Ty<'tcx>; 2]>, AlwaysRequiresDrop> {
-    match ty.kind() {
+    match *ty.kind() {
         ty::Infer(ty::FreshIntTy(_))
         | ty::Infer(ty::FreshFloatTy(_))
         | ty::Bool
@@ -1608,16 +1596,14 @@ pub fn needs_drop_components_with_async<'tcx>(
         | ty::Coroutine(..)
         | ty::CoroutineWitness(..)
         | ty::UnsafeBinder(_) => Ok(smallvec![ty]),
-
-        // FIXME(scrabsha)
-        ty::View(..) => unimplemented!(),
     }
 }
 
-/// Folds `list` and interns the result if it is different to `list`.
-///
-/// This function is performance-sensitive, being both hot and instantiated many times. Modify it
-/// with care.
+/// Does the equivalent of
+/// ```ignore (illustrative)
+/// let v = self.iter().map(|p| p.fold_with(folder)).collect::<SmallVec<[_; 8]>>();
+/// folder.tcx().intern_*(&v)
+/// ```
 pub fn fold_list<'tcx, F, L, T>(
     list: L,
     folder: &mut F,
@@ -1629,27 +1615,31 @@ where
     T: TypeFoldable<TyCtxt<'tcx>> + PartialEq + Copy,
 {
     let slice = list.as_ref();
-    for (i, &t) in slice.iter().enumerate() {
+    let mut iter = slice.iter().copied();
+    // Look for the first element that changed
+    match iter.by_ref().enumerate().find_map(|(i, t)| {
         let new_t = t.fold_with(folder);
-        if new_t != t {
-            // An element changed. Copy all elements to `vec`, overwrite the first changed element
-            // (at index `i`) with `new_t`, and fold the remaining elements in place.
-            let mut vec = SmallVec::<[_; 8]>::from_slice(slice);
-            vec[i] = new_t;
-            for t in vec[i + 1..].iter_mut() {
-                *t = t.fold_with(folder);
+        if new_t != t { Some((i, new_t)) } else { None }
+    }) {
+        Some((i, new_t)) => {
+            // An element changed, prepare to intern the resulting list
+            let mut new_list = SmallVec::<[_; 8]>::with_capacity(slice.len());
+            new_list.extend_from_slice(&slice[..i]);
+            new_list.push(new_t);
+            for t in iter {
+                new_list.push(t.fold_with(folder))
             }
-            return intern(folder.cx(), &vec);
+            intern(folder.cx(), &new_list)
         }
+        None => list,
     }
-
-    // No elements changed. Return the original list.
-    list
 }
 
-/// Folds `list` and interns the result if it is different to `list`.
-///
-/// This function is performance-sensitive, though less so than `fold_list`.
+/// Does the equivalent of
+/// ```ignore (illustrative)
+/// let v = self.iter().map(|p| p.try_fold_with(folder)).collect::<SmallVec<[_; 8]>>();
+/// folder.tcx().intern_*(&v)
+/// ```
 pub fn try_fold_list<'tcx, F, L, T>(
     list: L,
     folder: &mut F,
@@ -1661,22 +1651,27 @@ where
     T: TypeFoldable<TyCtxt<'tcx>> + PartialEq + Copy,
 {
     let slice = list.as_ref();
-    for (i, &t) in slice.iter().enumerate() {
-        let new_t = t.try_fold_with(folder)?;
-        if new_t != t {
-            // An element changed. Copy all elements to `vec`, overwrite the first changed element
-            // (at index `i`) with `new_t`, and fold the remaining elements in place.
-            let mut vec = SmallVec::<[_; 8]>::from_slice(slice);
-            vec[i] = new_t;
-            for t in vec[i + 1..].iter_mut() {
-                *t = t.try_fold_with(folder)?;
+    let mut iter = slice.iter().copied();
+    // Look for the first element that changed
+    match iter.by_ref().enumerate().find_map(|(i, t)| match t.try_fold_with(folder) {
+        Ok(new_t) if new_t == t => None,
+        new_t => Some((i, new_t)),
+    }) {
+        Some((i, Ok(new_t))) => {
+            // An element changed, prepare to intern the resulting list
+            let mut new_list = SmallVec::<[_; 8]>::with_capacity(slice.len());
+            new_list.extend_from_slice(&slice[..i]);
+            new_list.push(new_t);
+            for t in iter {
+                new_list.push(t.try_fold_with(folder)?)
             }
-            return Ok(intern(folder.cx(), &vec));
+            Ok(intern(folder.cx(), &new_list))
         }
+        Some((_, Err(err))) => {
+            return Err(err);
+        }
+        None => Ok(list),
     }
-
-    // No elements changed. Return the original list.
-    Ok(list)
 }
 
 #[derive(Copy, Clone, Debug, StableHash, TyEncodable, TyDecodable)]
@@ -1686,8 +1681,8 @@ pub struct AlwaysRequiresDrop;
 /// with their underlying types.
 pub fn reveal_opaque_types_in_bounds<'tcx>(
     tcx: TyCtxt<'tcx>,
-    val: ty::ParamEnv<'tcx>,
-) -> ty::ParamEnv<'tcx> {
+    val: ty::Clauses<'tcx>,
+) -> ty::Clauses<'tcx> {
     assert!(!tcx.next_trait_solver_globally());
     let mut visitor = OpaqueTypeExpander {
         seen_opaque_tys: FxHashSet::default(),
@@ -1707,15 +1702,8 @@ fn is_doc_hidden(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
 }
 
 /// Determines whether an item is annotated with `doc(notable_trait)`.
-pub fn doc_notable_trait(tcx: TyCtxt<'_>, def_id: DefId) -> Option<&'_ NotableTraitColor> {
-    find_attr!(tcx, def_id, Doc(doc) if doc.notable_trait.is_some() => {
-        let (color, _span) = doc.notable_trait.as_ref()?;
-        if let Some((color, _span)) = color {
-            color
-        } else {
-            &NotableTraitColor::Transparent
-        }
-    })
+pub fn is_doc_notable_trait(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    find_attr!(tcx, def_id, Doc(doc) if doc.notable_trait.is_some())
 }
 
 /// Determines whether an item is an intrinsic (which may be via Abi or via the `rustc_intrinsic` attribute).
@@ -1724,22 +1712,15 @@ pub fn doc_notable_trait(tcx: TyCtxt<'_>, def_id: DefId) -> Option<&'_ NotableTr
 /// the compiler to make some assumptions about its shape; if the user doesn't use a feature gate, they may
 /// cause an ICE that we otherwise may want to prevent.
 pub fn intrinsic_raw(tcx: TyCtxt<'_>, def_id: LocalDefId) -> Option<ty::IntrinsicDef> {
-    if tcx.features().intrinsics()
-        // find any rustc_intrinsic attribute, possibly with a "llvm = ..." argument
-        && let Some(maybe_llvm) = find_attr!(tcx, def_id, RustcIntrinsic{llvm} => *llvm)
-    {
+    if tcx.features().intrinsics() && find_attr!(tcx, def_id, RustcIntrinsic) {
         let must_be_overridden = match tcx.hir_node_by_def_id(def_id) {
             hir::Node::Item(hir::Item { kind: hir::ItemKind::Fn { has_body, .. }, .. }) => {
                 !has_body
             }
             _ => true,
         };
-        let name = match maybe_llvm {
-            Some(s) => Intrinsic::Backend { llvm: s },
-            None => Intrinsic::Rustc(tcx.item_name(def_id)),
-        };
         Some(ty::IntrinsicDef {
-            name,
+            name: tcx.item_name(def_id),
             must_be_overridden,
             const_stable_indirect: find_attr!(tcx, def_id, RustcIntrinsicConstStableIndirect),
         })
@@ -1752,7 +1733,7 @@ pub fn provide(providers: &mut Providers) {
     *providers = Providers {
         reveal_opaque_types_in_bounds,
         is_doc_hidden,
-        doc_notable_trait,
+        is_doc_notable_trait,
         intrinsic_raw,
         ..*providers
     }

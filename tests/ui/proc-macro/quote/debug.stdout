@@ -34,7 +34,9 @@ fn main() {
                                 (iter.next(), iter.next()) {
                             lit.set_span(crate::Span::recover_proc_macro_span(2));
                             lit
-                        } else { ::core::panicking::unreachable_default_msg() }
+                        } else {
+                            ::core::panicking::panic("internal error: entered unreachable code")
+                        }
                     }), &mut ts);
         crate::ToTokens::to_tokens(&crate::TokenTree::Punct(crate::Punct::new(';',
                         crate::Spacing::Alone)), &mut ts);
@@ -51,7 +53,9 @@ fn main() {
                                 (iter.next(), iter.next()) {
                             lit.set_span(crate::Span::recover_proc_macro_span(5));
                             lit
-                        } else { ::core::panicking::unreachable_default_msg() }
+                        } else {
+                            ::core::panicking::panic("internal error: entered unreachable code")
+                        }
                     }), &mut ts);
         crate::ToTokens::to_tokens(&crate::TokenTree::Punct(crate::Punct::new(';',
                         crate::Spacing::Alone)), &mut ts);

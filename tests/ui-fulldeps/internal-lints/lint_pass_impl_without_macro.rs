@@ -1,7 +1,8 @@
 //@ compile-flags: -Z unstable-options
+// FIXME(bootstrap): Remove the ignore once we promote the next beta.
+//@ ignore-stage1
 
 #![feature(rustc_private)]
-#![feature(default_field_values)]
 #![deny(rustc::lint_pass_impl_without_macro)]
 
 extern crate rustc_middle;
@@ -12,7 +13,7 @@ use rustc_lint::{Lint, LintPass, LintVec, declare_lint, declare_lint_pass, impl_
 declare_lint! {
     pub TEST_LINT,
     Allow,
-    "test",
+    "test"
 }
 
 struct Foo;

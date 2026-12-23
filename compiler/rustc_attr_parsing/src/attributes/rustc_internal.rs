@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 
-use rustc_ast::{GenericParamKind, LitIntType, LitKind, MetaItemLit};
+use rustc_ast::{LitIntType, LitKind, MetaItemLit};
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_attr_ir::target::AstTarget;
 use rustc_attr_ir::{
-    BorrowckGraphvizFormatKind, CguFields, CguKind, RustcAssertVarianceKind, RustcCleanAttribute,
-    RustcCleanQueries, RustcMirKind,
+    BorrowckGraphvizFormatKind, CguFields, CguKind, RustcCleanAttribute, RustcCleanQueries,
+    RustcMirKind,
 };
 use rustc_data_structures::fx::FxHashMap;
 use rustc_feature::AttributeStability;
@@ -89,21 +88,10 @@ impl SingleAttributeParser for RustcMustImplementOneOfParser {
     }
 }
 
-pub(crate) struct LintPanicsWhenZeroParser;
+pub(crate) struct RustcNeverReturnsNullPtrParser;
 
-impl NoArgsAttributeParser for LintPanicsWhenZeroParser {
-    const PATH: &[Symbol] = &[sym::lint, sym::panics_when_zero];
-    const ALLOWED_TARGETS: AllowedTargets<'_> =
-        AllowedTargets::AllowList(&[Allow(Target::ConstParam)]);
-    const STABILITY: AttributeStability = unstable!(rustc_attrs);
-
-    const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::LintPanicsWhenZero;
-}
-
-pub(crate) struct LintNoImplicitAutorefsParser;
-
-impl NoArgsAttributeParser for LintNoImplicitAutorefsParser {
-    const PATH: &[Symbol] = &[sym::lint, sym::no_implicit_autorefs];
+impl NoArgsAttributeParser for RustcNeverReturnsNullPtrParser {
+    const PATH: &[Symbol] = &[sym::rustc_never_returns_null_ptr];
     const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
         Allow(Target::Fn),
         Allow(Target::Method(MethodKind::Inherent)),
@@ -113,7 +101,34 @@ impl NoArgsAttributeParser for LintNoImplicitAutorefsParser {
     ]);
     const STABILITY: AttributeStability = unstable!(rustc_attrs);
 
-    const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::LintNoImplicitAutorefs;
+    const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::RustcNeverReturnsNullPtr;
+}
+
+pub(crate) struct RustcPanicsWhenZeroParser;
+
+impl NoArgsAttributeParser for RustcPanicsWhenZeroParser {
+    const PATH: &[Symbol] = &[sym::rustc_panics_when_zero];
+    const ALLOWED_TARGETS: AllowedTargets<'_> =
+        AllowedTargets::AllowList(&[Allow(Target::ConstParam)]);
+    const STABILITY: AttributeStability = unstable!(rustc_attrs);
+
+    const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::RustcPanicsWhenZero;
+}
+
+pub(crate) struct RustcNoImplicitAutorefsParser;
+
+impl NoArgsAttributeParser for RustcNoImplicitAutorefsParser {
+    const PATH: &[Symbol] = &[sym::rustc_no_implicit_autorefs];
+    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
+        Allow(Target::Fn),
+        Allow(Target::Method(MethodKind::Inherent)),
+        Allow(Target::Method(MethodKind::Trait { body: false })),
+        Allow(Target::Method(MethodKind::Trait { body: true })),
+        Allow(Target::Method(MethodKind::TraitImpl)),
+    ]);
+    const STABILITY: AttributeStability = unstable!(rustc_attrs);
+
+    const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::RustcNoImplicitAutorefs;
 }
 
 pub(crate) struct RustcLegacyConstGenericsParser;
@@ -153,43 +168,6 @@ impl SingleAttributeParser for RustcLegacyConstGenericsParser {
             fn_indexes: parsed_indexes,
             attr_span: cx.attr_span,
         })
-    }
-
-    fn finalize_check(cx: &mut FinalizeCheckContext<'_, '_>, attr_span: Span) {
-        let AstTarget::Fn(function) = cx.ast_target else {
-            return;
-        };
-        let index_list = rustc_attr_ir::find_attr!(cx.parsed_attrs, RustcLegacyConstGenerics { fn_indexes, .. } => fn_indexes)
-            .expect("missing parsed RustcLegacyConstGenerics attribute in finalize_check");
-        let generics = &function.generics;
-
-        for param in &generics.params {
-            if !matches!(param.kind, GenericParamKind::Const { .. }) {
-                cx.emit_err(diagnostics::RustcLegacyConstGenericsOnly {
-                    attr_span,
-                    param_span: param.span(),
-                });
-                return;
-            }
-        }
-
-        if index_list.len() != generics.params.len() {
-            cx.emit_err(diagnostics::RustcLegacyConstGenericsIndex {
-                attr_span,
-                generics_span: generics.span,
-            });
-            return;
-        }
-
-        let arg_count = function.sig.decl.inputs.len() + generics.params.len();
-        for (index, span) in index_list {
-            if *index >= arg_count {
-                cx.emit_err(diagnostics::RustcLegacyConstGenericsIndexExceed {
-                    span: *span,
-                    arg_count,
-                });
-            }
-        }
     }
 }
 
@@ -420,13 +398,9 @@ pub(crate) struct RustcTrivialFieldReadsParser;
 
 impl NoArgsAttributeParser for RustcTrivialFieldReadsParser {
     const PATH: &[Symbol] = &[sym::rustc_trivial_field_reads];
-    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
-        Allow(Target::Method(MethodKind::TraitImpl)),
-        Allow(Target::Method(MethodKind::Inherent)),
-        Allow(Target::Fn),
-    ]);
+    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[Allow(Target::Trait)]);
     const STABILITY: AttributeStability = unstable!(rustc_attrs);
-    const CREATE: fn(Span) -> AttributeKind = AttributeKind::RustcTrivialFieldReads;
+    const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::RustcTrivialFieldReads;
 }
 
 pub(crate) struct RustcNoMirInlineParser;
@@ -569,7 +543,7 @@ impl SingleAttributeParser for LangParser {
         let allowed_targets: &[_] = &[Allow(lang_item.target())];
         cx.check_target(&format!(" = \"{name}\""), &AllowedTargets::AllowList(allowed_targets));
 
-        Some(AttributeKind::Lang(lang_item, cx.attr_span))
+        Some(AttributeKind::Lang(lang_item))
     }
 }
 
@@ -594,7 +568,7 @@ impl NoArgsAttributeParser for PanicHandlerParser {
     const PATH: &[Symbol] = &[sym::panic_handler];
     const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[Allow(Target::Fn)]);
     const STABILITY: AttributeStability = AttributeStability::Stable;
-    const CREATE: fn(Span) -> AttributeKind = |s| AttributeKind::Lang(LangItem::PanicImpl, s);
+    const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::Lang(LangItem::PanicImpl);
 }
 
 pub(crate) struct RustcNounwindParser;
@@ -652,18 +626,6 @@ impl CombineAttributeParser for RustcMirParser {
             .filter_map(|mi| {
                 if let Some(ident) = mi.ident() {
                     match ident.name {
-                        sym::rustc_pretty_live_locals => {
-                            cx.expect_no_args(mi.args())?;
-                            Some(RustcMirKind::PrettyLiveLocals)
-                        }
-                        sym::rustc_pretty_precise_liveness => {
-                            cx.expect_no_args(mi.args())?;
-                            Some(RustcMirKind::PrettyPreciseLiveness)
-                        }
-                        sym::rustc_pretty_transitive_live_locals => {
-                            cx.expect_no_args(mi.args())?;
-                            Some(RustcMirKind::PrettyTransitiveLiveLocals)
-                        }
                         sym::rustc_peek_maybe_init => Some(RustcMirKind::PeekMaybeInit),
                         sym::rustc_peek_maybe_uninit => Some(RustcMirKind::PeekMaybeUninit),
                         sym::rustc_peek_liveness => Some(RustcMirKind::PeekLiveness),
@@ -1113,28 +1075,11 @@ impl SingleAttributeParser for RustcDocPrimitiveParser {
 
 pub(crate) struct RustcIntrinsicParser;
 
-impl SingleAttributeParser for RustcIntrinsicParser {
+impl NoArgsAttributeParser for RustcIntrinsicParser {
     const PATH: &[Symbol] = &[sym::rustc_intrinsic];
     const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[Allow(Target::Fn)]);
-    const TEMPLATE: AttributeTemplate = template!(Word, List: &[r#"llvm = "...""#]);
     const STABILITY: AttributeStability = unstable!(intrinsics);
-
-    fn convert(cx: &mut AcceptContext<'_, '_>, args: &ArgParser) -> Option<AttributeKind> {
-        match args {
-            ArgParser::NoArgs => Some(AttributeKind::RustcIntrinsic { llvm: None }),
-            ArgParser::List(_) => {
-                let item = cx.expect_single_element_list(args, cx.attr_span)?;
-                let nv = cx.expect_name_value(item, item.span(), Some(sym::llvm))?;
-                let name = cx.expect_string_literal(nv.1)?;
-                Some(AttributeKind::RustcIntrinsic { llvm: Some(name) })
-            }
-            ArgParser::NameValue(_) => {
-                let span = cx.attr_span;
-                cx.adcx().expected_list_or_no_args(span);
-                None
-            }
-        }
-    }
+    const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::RustcIntrinsic;
 }
 
 pub(crate) struct RustcIntrinsicConstStableIndirectParser;
@@ -1149,10 +1094,10 @@ impl NoArgsAttributeParser for RustcIntrinsicConstStableIndirectParser {
 pub(crate) struct RustcExhaustiveParser;
 
 impl NoArgsAttributeParser for RustcExhaustiveParser {
-    const PATH: &'static [Symbol] = &[sym::lint, sym::must_match_exhaustively];
+    const PATH: &'static [Symbol] = &[sym::rustc_must_match_exhaustively];
     const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[Allow(Target::Enum)]);
     const STABILITY: AttributeStability = unstable!(rustc_attrs);
-    const CREATE: fn(Span) -> AttributeKind = AttributeKind::LintMustMatchExhaustively;
+    const CREATE: fn(Span) -> AttributeKind = AttributeKind::RustcMustMatchExhaustively;
 }
 
 pub(crate) struct RustcCanonicalSymbolParser;
@@ -1168,55 +1113,4 @@ impl NoArgsAttributeParser for RustcCanonicalSymbolParser {
         lints"
     );
     const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::RustcCanonicalSymbol;
-}
-
-pub(crate) struct RustcAssertVarianceParser;
-
-impl SingleAttributeParser for RustcAssertVarianceParser {
-    const PATH: &[Symbol] = &[sym::rustc_assert_variance];
-
-    const STABILITY: AttributeStability = unstable!(rustc_attrs);
-
-    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
-        Allow(Target::TypeParam),
-        Allow(Target::LifetimeParam),
-        Allow(Target::ConstParam),
-    ]);
-
-    const TEMPLATE: AttributeTemplate =
-        template!(OneOf: &[sym::covariant, sym::invariant, sym::contravariant, sym::bivariant]);
-
-    fn convert(cx: &mut AcceptContext<'_, '_>, args: &ArgParser) -> Option<AttributeKind> {
-        let arg = cx.expect_single_element_list(args, cx.attr_span)?;
-
-        let mut fail_arg = |span| {
-            cx.adcx().expected_specific_argument(
-                span,
-                &[sym::covariant, sym::invariant, sym::contravariant, sym::bivariant],
-            )
-        };
-
-        let Some(arg) = arg.meta_item_no_args() else {
-            fail_arg(arg.span());
-            return None;
-        };
-
-        let Some(arg) = arg.ident() else {
-            fail_arg(arg.span());
-            return None;
-        };
-
-        let kind = match arg.name {
-            sym::covariant => RustcAssertVarianceKind::Covariant,
-            sym::invariant => RustcAssertVarianceKind::Invariant,
-            sym::contravariant => RustcAssertVarianceKind::Contravariant,
-            sym::bivariant => RustcAssertVarianceKind::Bivariant,
-            _ => {
-                fail_arg(arg.span);
-                return None;
-            }
-        };
-
-        Some(AttributeKind::RustcAssertVariance { span: cx.attr_span, kind })
-    }
 }

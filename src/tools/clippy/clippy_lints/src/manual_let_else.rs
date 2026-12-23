@@ -54,7 +54,7 @@ impl<'tcx> QuestionMark {
             && let Some(init) = local.init
             && local.els.is_none()
             && local.ty.is_none()
-            && init.span.ctxt() == stmt.span.ctxt()
+            && init.span.eq_ctxt(stmt.span)
             && let Some(if_let_or_match) = IfLetOrMatch::parse(cx, init)
             && !stmt.span.in_external_macro(cx.sess().source_map())
             && self.msrv.meets(cx, msrvs::LET_ELSE)

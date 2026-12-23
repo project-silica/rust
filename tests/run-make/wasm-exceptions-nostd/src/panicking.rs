@@ -2,7 +2,7 @@
 fn eh_personality() {}
 
 mod internal {
-    extern "C-unwind" {
+    extern "C" {
         #[link_name = "llvm.wasm.throw"]
         pub fn wasm_throw(tag: i32, ptr: *mut u8) -> !;
     }

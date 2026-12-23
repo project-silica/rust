@@ -109,7 +109,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let inject_use_span = post_attr_lo.with_hi(post_attr_lo.lo());
+        let inject_use_span = post_attr_lo.data().with_hi(post_attr_lo.lo());
         let mod_spans = ModSpans { inner_span: lo.to(self.prev_token.span), inject_use_span };
         Ok((attrs, items, mod_spans))
     }
@@ -126,12 +126,8 @@ impl<'a> Parser<'a> {
         force_collect: ForceCollect,
         allow_const_block_items: AllowConstBlockItems,
     ) -> PResult<'a, Option<Box<Item>>> {
-        let fn_parse_mode = FnParseMode {
-            req_name: |_, _| true,
-            context: FnContext::Free,
-            req_body: true,
-            allow_const_params: true,
-        };
+        let fn_parse_mode =
+            FnParseMode { req_name: |_, _| true, context: FnContext::Free, req_body: true };
         self.parse_item_(fn_parse_mode, force_collect, allow_const_block_items)
             .map(|i| i.map(Box::new))
     }
@@ -320,7 +316,7 @@ impl<'a> Parser<'a> {
             if let AllowConstBlockItems::DoesNotMatter = allow_const_block_items {
                 debug!("Parsing a const block item that does not matter: {:?}", self.token.span);
             };
-            ItemKind::ConstBlock(self.parse_const_block_item(vis)?)
+            ItemKind::ConstBlock(self.parse_const_block_item()?)
         } else if let Const::Yes(const_span) = self.parse_constness(case) {
             // CONST ITEM
             self.recover_const_mut(const_span);
@@ -354,6 +350,9 @@ impl<'a> Parser<'a> {
             // UNION ITEM
             self.bump(); // `union`
             self.parse_item_union()?
+        } else if self.is_builtin() {
+            // BUILTIN# ITEM
+            return self.parse_item_builtin();
         } else if self.eat_keyword_case(exp!(Macro), case) {
             // MACROS 2.0 ITEM
             self.parse_item_decl_macro(lo)?
@@ -507,13 +506,12 @@ impl<'a> Parser<'a> {
         let span = if is_pub { self.prev_token.span.to(ident_span) } else { ident_span };
         let insert_span = ident_span.shrink_to_lo();
 
-        let ident = if let Some(ident) = self.token.non_reserved_ident()
+        let ident = if self.token.is_ident()
             && (!is_const || self.look_ahead(1, |t| *t == token::OpenParen))
             && self.look_ahead(1, |t| {
                 matches!(t.kind, token::Lt | token::OpenBrace | token::OpenParen)
             }) {
-            self.bump(); // ident
-            ident
+            self.parse_ident_common(true).unwrap()
         } else {
             return Ok(());
         };
@@ -595,6 +593,11 @@ impl<'a> Parser<'a> {
         };
 
         if let Some(err) = err { Err(self.dcx().create_err(err)) } else { Ok(()) }
+    }
+
+    fn parse_item_builtin(&mut self) -> PResult<'a, Option<ItemKind>> {
+        // To be expanded
+        Ok(None)
     }
 
     /// Parses an item macro, e.g., `item!();`.
@@ -1232,12 +1235,8 @@ impl<'a> Parser<'a> {
         &mut self,
         force_collect: ForceCollect,
     ) -> PResult<'a, Option<Option<Box<AssocItem>>>> {
-        let fn_parse_mode = FnParseMode {
-            req_name: |_, _| true,
-            context: FnContext::Impl,
-            req_body: true,
-            allow_const_params: true,
-        };
+        let fn_parse_mode =
+            FnParseMode { req_name: |_, _| true, context: FnContext::Impl, req_body: true };
         self.parse_assoc_item(fn_parse_mode, force_collect)
     }
 
@@ -1249,7 +1248,6 @@ impl<'a> Parser<'a> {
             req_name: |edition, _| edition >= Edition::Edition2018,
             context: FnContext::Trait,
             req_body: false,
-            allow_const_params: true,
         };
         self.parse_assoc_item(fn_parse_mode, force_collect)
     }
@@ -1596,7 +1594,6 @@ impl<'a> Parser<'a> {
             req_name: |_, is_dot_dot_dot| is_dot_dot_dot == IsDotDotDot::No,
             context: FnContext::Free,
             req_body: false,
-            allow_const_params: false,
         };
         Ok(self
             .parse_item_(
@@ -1721,18 +1718,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_const_block_item(&mut self, vis: &Visibility) -> PResult<'a, ConstBlockItem> {
+    fn parse_const_block_item(&mut self) -> PResult<'a, ConstBlockItem> {
         self.expect_keyword(exp!(Const))?;
         let const_span = self.prev_token.span;
-        if !matches!(vis.kind, VisibilityKind::Inherited) {
-            let span = vis.span.until(const_span);
-            self.dcx().emit_err(diagnostics::DisallowedVisibility {
-                span,
-                subject: "const block",
-                vis: pprust::vis_to_string(vis).trim_end(),
-                suggest_removal: Some(span),
-            });
-        }
         self.psess.gated_spans.gate(sym::const_block_items, const_span);
         let block = self.parse_block()?;
         Ok(ConstBlockItem { id: DUMMY_NODE_ID, span: const_span.to(block.span), block })
@@ -1929,9 +1917,6 @@ impl<'a> Parser<'a> {
             (thin_vec![], Trailing::No)
         } else {
             self.parse_delim_comma_seq(exp!(OpenBrace), exp!(CloseBrace), |p| {
-                if p.recover_inner_attributes()? && p.check(exp![CloseBrace]) {
-                    return Ok(None);
-                }
                 p.parse_enum_variant(ident.span)
             })
             .map_err(|mut err| {
@@ -2170,9 +2155,6 @@ impl<'a> Parser<'a> {
         let mut recovered = Recovered::No;
         if self.eat(exp!(OpenBrace)) {
             while self.token != token::CloseBrace {
-                if self.recover_inner_attributes()? && self.check(exp![CloseBrace]) {
-                    break;
-                }
                 match self.parse_field_def(adt_ty, ident_span) {
                     Ok(field) => {
                         fields.push(field);
@@ -2525,19 +2507,16 @@ impl<'a> Parser<'a> {
     /// for better diagnostics and suggestions.
     fn parse_field_ident(&mut self, adt_ty: &str, lo: Span) -> PResult<'a, Ident> {
         let (ident, kind) = self.ident_or_err(true)?;
-        if token::ident_of_kind_is_reserved(ident, kind)
+        if kind == IdentKind::Normal
+            && ident.is_reserved()
             && !(ident.name == kw::Underscore && adt_ty == "enum")
         {
             let snapshot = self.create_snapshot_for_diagnostic();
             let err = if self.check_fn_front_matter(false, Case::Sensitive) {
                 let inherited_vis = Visibility { span: DUMMY_SP, kind: VisibilityKind::Inherited };
                 // We use `parse_fn` to get a span for the function
-                let fn_parse_mode = FnParseMode {
-                    req_name: |_, _| true,
-                    context: FnContext::Free,
-                    req_body: true,
-                    allow_const_params: true,
-                };
+                let fn_parse_mode =
+                    FnParseMode { req_name: |_, _| true, context: FnContext::Free, req_body: true };
                 match self.parse_fn(
                     &mut AttrVec::new(),
                     fn_parse_mode,
@@ -2712,28 +2691,10 @@ impl<'a> Parser<'a> {
         let vstr = pprust::vis_to_string(vis);
         let vstr = vstr.trim_end();
         if macro_rules {
-            let mut err = self.dcx().create_err(diagnostics::DisallowedVisibility {
-                span: vis.span,
-                vis: vstr,
-                subject: "macro_rules invocation",
-                suggest_removal: None,
-            });
-            err.span_suggestion_verbose(
-                vis.span,
-                "try exporting the macro",
-                "#[macro_export]",
-                Applicability::MaybeIncorrect,
-            );
-            err.emit();
+            self.dcx().emit_err(diagnostics::MacroRulesVisibility { span: vis.span, vis: vstr });
         } else {
-            let mut err = self.dcx().create_err(diagnostics::DisallowedVisibility {
-                span: vis.span,
-                vis: vstr,
-                subject: "macro invocation",
-                suggest_removal: Some(vis.span),
-            });
-            err.help(format!("try adjusting the macro to put `{}` inside the invocation", vstr));
-            err.emit();
+            self.dcx()
+                .emit_err(diagnostics::MacroInvocationVisibility { span: vis.span, vis: vstr });
         }
     }
 
@@ -2753,45 +2714,28 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_test_binder_body(&mut self) -> PResult<'a, TestBinderBody> {
-        let mut items: Vec<TestBinderItem> = Vec::new();
-        let mut span = self.token.span;
+        let mut foralls = ThinVec::new();
+        let mut exists = ThinVec::new();
+        let mut constraints = Vec::new();
+        let mut predicates = Vec::new();
         self.parse_delim_comma_seq(exp!(OpenBrace), exp!(CloseBrace), |this| {
+            if this.check_keyword(exp!(Where)) {
+                predicates.push(this.parse_where_clause()?);
+                return Ok(());
+            }
             match this.token.ident() {
-                Some((Ident { name: sym::predicates, .. }, IdentKind::Normal)) => {
-                    let span = this.token.span;
-                    this.bump();
-                    items.extend(
-                        this.parse_where_clause_predicates(None, span)?
-                            .0
-                            .into_iter()
-                            .map(TestBinderItem::Predicate),
-                    );
-                }
                 Some((Ident { name: sym::forall, .. }, IdentKind::Normal)) => {
-                    items.push(TestBinderItem::Forall(this.parse_test_binder_forall()?));
+                    foralls.push(this.parse_test_binder_forall()?)
                 }
                 Some((Ident { name: sym::exists, .. }, IdentKind::Normal)) => {
-                    items.push(TestBinderItem::Exists(this.parse_test_binder_exists()?));
+                    exists.push(this.parse_test_binder_exists()?)
                 }
 
-                _ if this.token.is_lifetime() && this.look_ahead(1, |t| t.kind == token::Eq) => {
-                    let lhs = this.expect_lifetime();
-                    this.expect(exp!(Eq))?;
-                    if !this.check_lifetime() {
-                        this.unexpected()?;
-                    }
-                    let rhs = this.expect_lifetime();
-                    items.push(TestBinderItem::RegionEquality(TestBinderRegionEquality {
-                        lhs,
-                        rhs,
-                    }));
-                }
-                _ => items.push(TestBinderItem::Constraint(this.parse_test_binder_constraint()?)),
+                _ => constraints.push(this.parse_test_binder_constraint()?),
             }
             Ok(())
         })?;
-        span = span.to(self.prev_token.span);
-        Ok(TestBinderBody { items, span })
+        Ok(TestBinderBody { foralls, exists, constraints, predicates })
     }
 
     pub fn parse_test_binder_forall(&mut self) -> PResult<'a, TestBinderForall> {
@@ -2817,7 +2761,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        Ok(TestBinderForall { span, generics, body, assert_on_exit })
+        Ok(TestBinderForall { span, node_id: DUMMY_NODE_ID, generics, body, assert_on_exit })
     }
 
     pub fn parse_test_binder_exists(&mut self) -> PResult<'a, TestBinderExists> {
@@ -2825,7 +2769,7 @@ impl<'a> Parser<'a> {
         self.bump();
         let params = self.parse_generics()?.params;
         let body = self.parse_test_binder_body()?;
-        Ok(TestBinderExists { span, params, body })
+        Ok(TestBinderExists { span, node_id: DUMMY_NODE_ID, params, body })
     }
 
     pub fn parse_test_binder_constraint(&mut self) -> PResult<'a, TestBinderConstraint> {
@@ -2847,11 +2791,6 @@ impl<'a> Parser<'a> {
                     })?
                     .0;
                 Ok(TestBinderConstraint::Or { items })
-            }
-            Some((Ident { name: sym::ambiguity, .. }, IdentKind::Normal)) => {
-                let span = self.token.span;
-                self.bump();
-                Ok(TestBinderConstraint::Ambiguity { span })
             }
             _ if self.check_keyword(exp!(For)) => {
                 let bound_type_constraint = self.parse_test_binder_bound_type_constraint()?;

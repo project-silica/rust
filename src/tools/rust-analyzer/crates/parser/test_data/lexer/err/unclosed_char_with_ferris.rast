@@ -1,1 +1,1 @@
-LIFETIME_IDENT "'🦀" error: Lifetime name contains invalid characters
+CHAR "'🦀" error: Missing trailing `'` symbol to terminate the character literal

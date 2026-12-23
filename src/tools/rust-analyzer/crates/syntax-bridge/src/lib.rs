@@ -18,7 +18,7 @@ use syntax::{
     ast::make::tokens::doc_comment,
     format_smolstr,
 };
-use tt::{Punct, buffer::Cursor};
+use tt::{Punct, buffer::Cursor, token_to_literal};
 
 pub mod prettify_macro_expansion;
 mod to_parser_input;
@@ -304,7 +304,7 @@ where
                             tt::Ident {
                                 span: conv.span_for(abs_range),
                                 sym: Symbol::intern(&token.to_text(conv)),
-                                kind: tt::IdentKind::Normal,
+                                is_raw: tt::IdentIsRaw::No,
                             }
                             .into()
                         };
@@ -318,7 +318,7 @@ where
                         k if k.is_literal() => {
                             let text = token.to_text(conv);
                             let span = conv.span_for(abs_range);
-                            tt::literal_from_str_or_err(&text, span).into()
+                            token_to_literal(&text, span).into()
                         }
                         LIFETIME_IDENT => {
                             let apostrophe = tt::Leaf::from(tt::Punct {
@@ -335,7 +335,7 @@ where
                                     abs_range.start() + TextSize::of('\''),
                                     abs_range.end(),
                                 )),
-                                kind: tt::IdentKind::Normal,
+                                is_raw: tt::IdentIsRaw::No,
                             });
                             builder.push(ident);
                             continue;
@@ -425,7 +425,7 @@ fn convert_doc_comment(
     builder: &mut tt::TopSubtreeBuilder,
 ) {
     let mk_ident = |s: &str| {
-        tt::Leaf::from(tt::Ident { sym: Symbol::intern(s), span, kind: tt::IdentKind::Normal })
+        tt::Leaf::from(tt::Ident { sym: Symbol::intern(s), span, is_raw: tt::IdentIsRaw::No })
     };
 
     let mk_punct =
@@ -947,13 +947,10 @@ impl TtTreeSink<'_> {
                 break match self.cursor.token_tree() {
                     Some(tt::TokenTree::Leaf(leaf)) => match leaf {
                         tt::Leaf::Ident(ident) => {
-                            let prefix = match ident.kind {
-                                tt::IdentKind::Normal => "",
-                                tt::IdentKind::Raw => "r#",
-                                tt::IdentKind::ForcedKeyword => "k#",
-                            };
-                            self.buf.push_str(prefix);
-                            self.text_pos += TextSize::of(prefix);
+                            if ident.is_raw.yes() {
+                                self.buf.push_str("r#");
+                                self.text_pos += TextSize::of("r#");
+                            }
                             let text = ident.sym.as_str();
                             self.buf += text;
                             self.text_pos += TextSize::of(text);

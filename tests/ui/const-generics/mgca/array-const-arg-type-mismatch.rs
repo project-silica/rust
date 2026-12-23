@@ -1,4 +1,5 @@
-#![feature(adt_const_params, gca_adts, gca_min_const_items, gca_macroless_args)]
+#![expect(incomplete_features)]
+#![feature(adt_const_params, gca_min_const_items, gca_macroless_args)]
 use std::marker::ConstParamTy;
 
 #[derive(Eq, PartialEq, ConstParamTy)]

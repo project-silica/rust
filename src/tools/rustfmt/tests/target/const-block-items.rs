@@ -12,3 +12,9 @@ const {
     assert!(false)
     // baz
 } // 123
+
+#[expect(unused)]
+const {
+    let a = 1;
+    assert!(true);
+}

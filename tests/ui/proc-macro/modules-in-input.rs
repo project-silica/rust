@@ -1,6 +1,6 @@
 //@ check-pass
 //@ proc-macro: expect-modules.rs
-//@ reference: macro.proc.attribute.outline-mod
+//@ reference: macro.invocation.attr.mod
 
 // Verifies how module items are represented in proc macro input.
 
