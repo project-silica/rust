@@ -186,6 +186,16 @@ pub mod process {
         pub fn new(executable: &[u8]) -> io::Result<Image> {
             crate::sys::process::Image::new(executable).map(Image)
         }
+
+        /// The executable in the file at `path`.
+        ///
+        /// The last few opened are kept. Opening one of them again costs no
+        /// more than a look at whether its file has changed, as long as it
+        /// has not. A program to be started many times need not be held.
+        #[stable(feature = "rust1", since = "1.0.0")]
+        pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Image> {
+            crate::sys::process::Image::open(path.as_ref()).map(Image)
+        }
     }
 
     #[stable(feature = "rust1", since = "1.0.0")]
@@ -205,6 +215,21 @@ pub mod process {
         /// Create, change and delete them as well.
         #[stable(feature = "rust1", since = "1.0.0")]
         ReadWrite,
+        /// Read it, and start the programs in it by name.
+        ///
+        /// A child given such a directory can use a [`Command`] that has no
+        /// [`Image`], as programs written for other systems do. The program
+        /// is the one at the command's path, or the first of that name in
+        /// the directories of `PATH`, and it has to be in a directory given
+        /// this way: starting one from elsewhere fails with
+        /// [`PermissionDenied`]. It gets half of the memory the child has
+        /// left and, unless the command names some, every directory the
+        /// child has with the same rights. So it can do nothing the child
+        /// could not do itself.
+        ///
+        /// [`PermissionDenied`]: crate::io::ErrorKind::PermissionDenied
+        #[stable(feature = "rust1", since = "1.0.0")]
+        Run,
     }
 
     /// Silica-specific child configuration.
@@ -214,7 +239,9 @@ pub mod process {
         /// from the parent to this command.
         ///
         /// The command name is only the child's first argument. Spawning
-        /// never searches for or opens that name. The child shares the
+        /// never searches for or opens that name. Without an image it does,
+        /// among the programs this one was given to [run], and fails with
+        /// [`Unsupported`] if it was given none. The child shares the
         /// parent's scheduling context. Of the parent's files it is given
         /// the directories named with [`grant_dir`] and no others, and it
         /// has no other grants. Retain its handle until termination.
@@ -233,6 +260,8 @@ pub mod process {
         /// default output goes to the log. Forwarding a file descriptor is
         /// unsupported.
         ///
+        /// [run]: DirAccess::Run
+        /// [`Unsupported`]: crate::io::ErrorKind::Unsupported
         /// [`grant_dir`]: CommandExt::grant_dir
         /// [`spawn`]: Command::spawn
         /// [`ArgumentListTooLong`]: crate::io::ErrorKind::ArgumentListTooLong
@@ -241,7 +270,8 @@ pub mod process {
 
         /// Give the child the directory at `path`, with all that is in it,
         /// as `/name`. It reaches nothing beside or above that directory,
-        /// and with [`DirAccess::Read`] it changes nothing in it.
+        /// and only with [`DirAccess::ReadWrite`] does it change anything
+        /// in it.
         ///
         /// `name` is a path without the leading slash that no other
         /// directory of this command has, and a command has at most 32 of
@@ -289,6 +319,16 @@ pub mod process {
             path: P,
             access: DirAccess,
         ) -> &mut Self;
+
+        /// Give the child every directory this program was given, by the
+        /// same names and with the same rights, in place of any named
+        /// before with [`grant_dir`]. A command without an [`image`] that names no
+        /// directory does this by itself.
+        ///
+        /// [`grant_dir`]: CommandExt::grant_dir
+        /// [`image`]: CommandExt::image
+        #[stable(feature = "rust1", since = "1.0.0")]
+        fn grant_all_dirs(&mut self) -> &mut Self;
     }
 
     #[stable(feature = "rust1", since = "1.0.0")]
@@ -304,8 +344,17 @@ pub mod process {
             path: P,
             access: DirAccess,
         ) -> &mut Self {
-            let writes = access == DirAccess::ReadWrite;
-            self.as_inner_mut().grant_dir(name, path.as_ref().to_path_buf(), writes);
+            let access = match access {
+                DirAccess::Read => 0,
+                DirAccess::ReadWrite => 1,
+                DirAccess::Run => 2,
+            };
+            self.as_inner_mut().grant_dir(name, path.as_ref().to_path_buf(), access);
+            self
+        }
+
+        fn grant_all_dirs(&mut self) -> &mut Self {
+            self.as_inner_mut().grant_all_dirs();
             self
         }
     }

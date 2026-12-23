@@ -1,18 +1,22 @@
-//! Children launched from an executable the caller prepared.
+//! Children launched from an executable the caller prepared, or by name from
+//! a directory of programs the caller's own parent gave it to run.
 //! A private endpoint per child carries its exit and kernel fault messages.
-//! A child reaches the directories its command names and nothing else: no
-//! service and no scheduling authority passes on from here.
+//! A child reaches the directories its command names and nothing else, and
+//! one started by name those of the caller: no service and no scheduling
+//! authority passes on from here.
 
+use crate::ffi::OsStr;
 use crate::num::NonZero;
 use crate::os::fd::{AsRawFd, FromRawFd};
-use crate::path::PathBuf;
+use crate::os::silica::fs::MetadataExt;
+use crate::path::{Path, PathBuf};
 use crate::process::StdioPipes;
-use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU32, Ordering};
+use crate::sync::{Arc, Mutex};
 use crate::sys::pal::{abi, cvt_errno};
 use crate::sys::{AsInner, FromInner};
 use crate::thread::{Builder, JoinHandle};
-use crate::{fmt, io};
+use crate::{env, fmt, fs, io};
 
 #[path = "portable.rs"]
 mod portable;
@@ -79,7 +83,7 @@ impl Bytes {
 struct Dir {
     name: Bytes,
     path: Bytes,
-    writes: u64,
+    access: u64,
 }
 
 #[repr(C)]
@@ -93,12 +97,13 @@ struct Start {
     cwd: Bytes,
     modes: u64,
     event: u64,
+    all_dirs: u64,
 }
 
 const _: () = {
     use crate::mem::{offset_of, size_of};
     assert!(size_of::<Dir>() == 40);
-    assert!(size_of::<Start>() == 80);
+    assert!(size_of::<Start>() == 88);
     assert!(offset_of!(Start, dirs) == 32);
     assert!(offset_of!(Start, cwd) == 48);
     assert!(offset_of!(Start, modes) == 64);
@@ -128,19 +133,57 @@ impl Image {
         })?;
         Ok(Self(Arc::new(Prepared(prepared))))
     }
+
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let path = crate::path::absolute(path)?;
+        let meta = fs::metadata(&path)?;
+        let version = [meta.volume(), meta.ino(), meta.len(), meta.modified_ns()];
+        let mut programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = programs.iter().position(|(p, v, _)| *p == path && *v == version) {
+            let found = programs.remove(at);
+            let image = found.2.clone();
+            programs.push(found);
+            return Ok(image);
+        }
+        programs.retain(|(p, ..)| *p != path);
+        let image = Self::new(&fs::read(&path)?)?;
+        if programs.len() == PROGRAMS_KEPT {
+            programs.remove(0);
+        }
+        programs.push((path, version, image.clone()));
+        Ok(image)
+    }
 }
 
 /// A directory of the parent's a command is given.
 pub struct DirGrant {
     pub name: String,
     pub path: PathBuf,
-    pub writes: bool,
+    /// As mlibc has it: 0 to read, 1 to change, 2 to run.
+    pub access: u64,
+}
+
+/// The programs last opened, by path and which file was there. A build
+/// starts a few of them, each many times over.
+static PROGRAMS: Mutex<Vec<(PathBuf, [u64; 4], Image)>> = Mutex::new(Vec::new());
+const PROGRAMS_KEPT: usize = 3;
+
+/// Whether this program may start the one at `path` by its name.
+fn may_run(path: &Path) -> io::Result<()> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    // SAFETY: borrowed for this call.
+    match unsafe { __silica_sys_native_may_run(bytes.as_ptr(), bytes.len()) } {
+        abi::ENOTSUP => Err(io::ErrorKind::Unsupported.into()),
+        error => cvt_errno(error),
+    }
 }
 
 unsafe extern "C" {
     fn __silica_sys_native_obj_new(kind: u32, bits: u8, slot: *mut u64) -> u64;
     fn __silica_sys_native_obj_destroy(handle: u64) -> i32;
     fn __silica_sys_native_proc_load(image: *const u8, len: usize, prepared: *mut u64) -> i32;
+    fn __silica_sys_native_may_run(path: *const u8, len: usize) -> i32;
+    safe fn __silica_sys_mem_available() -> u64;
     fn __silica_sys_native_proc_prepare_free(prepared: u64) -> i32;
     fn __silica_sys_native_proc_spawn_command(
         spec: *const Spawn,
@@ -191,8 +234,46 @@ impl Command {
         self.image = Some((image, memory_bits));
     }
 
-    pub fn grant_dir(&mut self, name: &str, path: PathBuf, writes: bool) {
-        self.dirs.push(DirGrant { name: name.to_owned(), path, writes });
+    pub fn grant_dir(&mut self, name: &str, path: PathBuf, access: u64) {
+        self.all_dirs = false;
+        self.dirs.push(DirGrant { name: name.to_owned(), path, access });
+    }
+
+    pub fn grant_all_dirs(&mut self) {
+        self.all_dirs = true;
+        self.dirs.clear();
+    }
+
+    /// The program this command names: at that path, or by that name in the
+    /// first directory of `PATH` that has it.
+    fn find_program(&self) -> io::Result<Image> {
+        let name = Path::new(&self.program);
+        if self.program.as_encoded_bytes().contains(&b'/') {
+            may_run(name)?;
+            return Image::open(name);
+        }
+        // Without any it is not a matter of where it looks.
+        if let Err(e) = may_run(Path::new("/"))
+            && e.kind() == io::ErrorKind::Unsupported
+        {
+            return Err(e);
+        }
+        let changed = self.env.iter().find(|(name, _)| *name == OsStr::new("PATH"));
+        let path = match changed {
+            Some((_, value)) => value.map(OsStr::to_os_string),
+            None => env::var_os("PATH").filter(|_| !self.env.does_clear()),
+        };
+        let mut error = io::ErrorKind::NotFound.into();
+        for dir in path.iter().flat_map(|path| env::split_paths(path)) {
+            let path = dir.join(name);
+            match may_run(&path).and_then(|()| Image::open(&path)) {
+                Ok(image) => return Ok(image),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(e) => error = e,
+            }
+        }
+        Err(error)
     }
 
     /// `name=value` for every variable the child gets.
@@ -233,17 +314,28 @@ impl Command {
                 _ => return Err(io::ErrorKind::Unsupported.into()),
             }
         }
-        let (image, mem_bits) = self.image.as_ref().ok_or(io::ErrorKind::Unsupported)?;
+        let (image, mem_bits) = match &self.image {
+            Some((image, mem_bits)) => (image.clone(), *mem_bits),
+            None => {
+                let image = self.find_program()?;
+                // The child pays for all it does from this, and gives it
+                // back whole when it ends.
+                let half = __silica_sys_mem_available() / 2;
+                let mem_bits = half.checked_ilog2().ok_or(io::ErrorKind::OutOfMemory)?;
+                (image, mem_bits as u8)
+            }
+        };
         let args: Vec<_> = self.args.iter().map(|a| Bytes::of(a.as_encoded_bytes())).collect();
         let entries = self.environment()?;
         let env: Vec<_> = entries.iter().map(|e| Bytes::of(e)).collect();
+        let all_dirs = self.all_dirs || (self.image.is_none() && self.dirs.is_empty());
         let dirs: Vec<_> = self
             .dirs
             .iter()
             .map(|d| Dir {
                 name: Bytes::of(d.name.as_bytes()),
                 path: Bytes::of(d.path.as_os_str().as_encoded_bytes()),
-                writes: d.writes.into(),
+                access: d.access,
             })
             .collect();
         let cwd = self.cwd.as_ref().map(|path| Bytes::of(path.as_encoded_bytes()));
@@ -264,7 +356,7 @@ impl Command {
         let note = event.as_ref().map_or(0, |object| object.slot);
         let spec = Spawn {
             prepared: image.0.0,
-            mem_bits: *mem_bits,
+            mem_bits,
             aspace_bits: 17,
             id: id.into(),
             exit_ep: endpoint.slot,
@@ -281,6 +373,7 @@ impl Command {
             cwd: cwd.unwrap_or(Bytes { ptr: crate::ptr::null(), len: 0 }),
             modes,
             event: note,
+            all_dirs: all_dirs.into(),
         };
         let mut handle = 0;
         let mut fds = [-1; 3];
@@ -294,7 +387,8 @@ impl Command {
             // SAFETY: mlibc transfers each nonnegative descriptor once.
             (fd >= 0).then(|| unsafe { ChildPipe::from_raw_fd(fd) })
         });
-        let mut process = Process { id, state: State::Running(Child { handle, endpoint, _image: image.clone() }) };
+        let mut process =
+            Process { id, state: State::Running(Child { handle, endpoint, _image: image }) };
         if let Some(event) = event {
             // A reader must see EOF even if nobody calls wait, including
             // when the writer faults without closing its stream. Keep
