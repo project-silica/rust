@@ -243,12 +243,16 @@ pub mod process {
         /// as `/name`. It reaches nothing beside or above that directory,
         /// and with [`DirAccess::Read`] it changes nothing in it.
         ///
-        /// `name` is one path component that no other directory of this
-        /// command has, and a command has at most 32 of them. It may also
-        /// be the path of a directory inside another one the child is given
-        /// to read, to let it change just that: `"work"` to read and
-        /// `"work/target"` to change. Both have to be the same directories
-        /// in the parent's tree, or spawning fails with [`InvalidInput`].
+        /// `name` is a path without the leading slash that no other
+        /// directory of this command has, and a command has at most 32 of
+        /// them. With more than one component, the directories on the way
+        /// are there to be listed and hold nothing else: a child given
+        /// `"home/me/work"` sees `me` in `/home` and `work` in that.
+        ///
+        /// It may be inside another directory the child is given to read,
+        /// to let it change just that: `"work"` to read and `"work/target"`
+        /// to change. Both have to be the same directories in the parent's
+        /// tree, or spawning fails with [`InvalidInput`].
         /// It fails with [`PermissionDenied`] for [`DirAccess::ReadWrite`]
         /// to a directory the parent can only read.
         ///
