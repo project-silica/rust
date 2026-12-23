@@ -256,9 +256,11 @@ pub mod process {
         ///
         /// Use [`Command::output`] to drain standard output and standard
         /// error together. Each piped stream uses a separate 16 KiB frame
-        /// supplied by the parent. The default input is empty and the
-        /// default output goes to the log. Forwarding a file descriptor is
-        /// unsupported.
+        /// supplied by the parent. A stream that is inherited, or a file or
+        /// pipe of this program's, is not the child's to hold: this program
+        /// moves the bytes while the child runs, takes input only when the
+        /// child waits for some, and has passed on all its output when
+        /// waiting for it returns.
         ///
         /// [run]: DirAccess::Run
         /// [`Unsupported`]: crate::io::ErrorKind::Unsupported

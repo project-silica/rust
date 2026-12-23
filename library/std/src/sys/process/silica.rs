@@ -98,15 +98,17 @@ struct Start {
     modes: u64,
     event: u64,
     all_dirs: u64,
+    fds: [i32; 4],
 }
 
 const _: () = {
     use crate::mem::{offset_of, size_of};
     assert!(size_of::<Dir>() == 40);
-    assert!(size_of::<Start>() == 88);
+    assert!(size_of::<Start>() == 104);
     assert!(offset_of!(Start, dirs) == 32);
     assert!(offset_of!(Start, cwd) == 48);
     assert!(offset_of!(Start, modes) == 64);
+    assert!(offset_of!(Start, fds) == 88);
 };
 
 /// An executable loaded once. The children started from it share its code
@@ -182,6 +184,7 @@ unsafe extern "C" {
     fn __silica_sys_native_obj_new(kind: u32, bits: u8, slot: *mut u64) -> u64;
     fn __silica_sys_native_obj_destroy(handle: u64) -> i32;
     fn __silica_sys_native_proc_load(image: *const u8, len: usize, prepared: *mut u64) -> i32;
+    fn __silica_sys_native_proc_needs_event(modes: u64, fds: *const i32) -> i32;
     fn __silica_sys_native_may_run(path: *const u8, len: usize) -> i32;
     safe fn __silica_sys_mem_available() -> u64;
     fn __silica_sys_native_proc_prepare_free(prepared: u64) -> i32;
@@ -220,7 +223,6 @@ unsafe extern "C" {
 
 const ENDPOINT: u32 = 6;
 const NOTIFICATION: u32 = 7;
-const PIPE_MASK: u64 = 0b111;
 const EXIT: u64 = 1;
 const FAULT: u64 = 1 << 62;
 
@@ -297,8 +299,9 @@ impl Command {
         default: Stdio,
         needs_stdin: bool,
     ) -> io::Result<(Process, StdioPipes)> {
-        // No raw descriptor ever crosses the boundary. mlibc lends a
-        // frame for each pipe and verifies the inherited destinations.
+        // No raw descriptor ever crosses the boundary. mlibc lends a frame
+        // for each pipe, and for each descriptor of this program's that the
+        // child is to use it moves the bytes.
         let stdin = if needs_stdin { &default } else { &Stdio::Null };
         let streams = [
             self.stdin.as_ref().unwrap_or(stdin),
@@ -306,12 +309,15 @@ impl Command {
             self.stderr.as_ref().unwrap_or(&default),
         ];
         let mut modes = 0;
+        let mut descriptors = [0, 1, 2, 0];
         for (i, stream) in streams.into_iter().enumerate() {
-            match (i, stream) {
-                (_, Stdio::MakePipe) => modes |= 1 << i,
-                (_, Stdio::Null) => modes |= 1 << (i + 3),
-                (_, Stdio::Inherit) | (1, Stdio::ParentStdout) | (2, Stdio::ParentStderr) => {}
-                _ => return Err(io::ErrorKind::Unsupported.into()),
+            match stream {
+                Stdio::MakePipe => modes |= 1 << i,
+                Stdio::Null => modes |= 1 << (i + 3),
+                Stdio::Inherit => {}
+                Stdio::ParentStdout => descriptors[i] = 1,
+                Stdio::ParentStderr => descriptors[i] = 2,
+                Stdio::InheritFile(file) => descriptors[i] = file.as_raw_fd(),
             }
         }
         let (image, mem_bits) = match &self.image {
@@ -352,7 +358,12 @@ impl Command {
             id = next()?;
         }
         let endpoint = Object::new(ENDPOINT)?;
-        let event = (modes & PIPE_MASK != 0).then(|| Object::new(NOTIFICATION)).transpose()?;
+        // SAFETY: the first three of these are read during this call.
+        let needs = unsafe { __silica_sys_native_proc_needs_event(modes, descriptors.as_ptr()) };
+        if needs < 0 {
+            return Err(io::Error::from_raw_os_error(-needs));
+        }
+        let event = (needs != 0).then(|| Object::new(NOTIFICATION)).transpose()?;
         let note = event.as_ref().map_or(0, |object| object.slot);
         let spec = Spawn {
             prepared: image.0.0,
@@ -374,6 +385,7 @@ impl Command {
             modes,
             event: note,
             all_dirs: all_dirs.into(),
+            fds: descriptors,
         };
         let mut handle = 0;
         let mut fds = [-1; 3];
