@@ -1,17 +1,17 @@
 //! Children launched from an executable the caller prepared, or by name from
 //! a directory of programs the caller's own parent gave it to run.
 //! A private endpoint per child carries its exit and kernel fault messages.
-//! A child reaches the directories its command names and nothing else, and
-//! one started by name those of the caller: no service and no scheduling
-//! authority passes on from here.
+//! A child reaches the directories and the network its command names and
+//! nothing else, and one started by name those of the caller: no other service
+//! and no scheduling authority passes on from here.
 
 use crate::ffi::OsStr;
 use crate::num::NonZero;
 use crate::os::fd::{AsRawFd, FromRawFd};
 use crate::path::{Path, PathBuf};
 use crate::process::StdioPipes;
-use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::Arc;
+use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sys::pal::{abi, cvt_errno};
 use crate::sys::{AsInner, FromInner};
 use crate::thread::{Builder, JoinHandle};
@@ -257,6 +257,10 @@ impl Command {
         self.dirs.clear();
     }
 
+    pub fn grant_network(&mut self) {
+        self.network = true;
+    }
+
     /// The program this command names, by the `PATH` its child gets.
     fn find_program(&self) -> io::Result<Image> {
         let changed = self.env.iter().find(|(name, _)| *name == OsStr::new("PATH"));
@@ -298,7 +302,10 @@ impl Command {
             self.stderr.as_ref().unwrap_or(&default),
         ];
         let mut modes = 0;
-        let mut descriptors = [0, 1, 2, 0];
+        // One that names nothing gets everything.
+        let names_nothing = self.image.is_none() && self.dirs.is_empty();
+        let network = self.network || names_nothing && matches!(self.all_dirs, AllDirs::No);
+        let mut descriptors = [0, 1, 2, i32::from(network)];
         for (i, stream) in streams.into_iter().enumerate() {
             match stream {
                 Stdio::MakePipe => modes |= 1 << i,
@@ -385,8 +392,7 @@ impl Command {
             // SAFETY: mlibc transfers each nonnegative descriptor once.
             (fd >= 0).then(|| unsafe { ChildPipe::from_raw_fd(fd) })
         });
-        let mut process =
-            Process { id, state: State::Running(Child { handle, endpoint }) };
+        let mut process = Process { id, state: State::Running(Child { handle, endpoint }) };
         if let Some(event) = event {
             // A reader must see EOF even if nobody calls wait, including
             // when the writer faults without closing its stream. Keep
@@ -394,8 +400,10 @@ impl Command {
             let thread = Builder::new().no_hooks().spawn(move || {
                 process.receive(true, note)?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
             })?;
-            process =
-                Process { id, state: State::Watching(Watcher { event, thread: Some(thread) }) };
+            process = Process {
+                id,
+                state: State::Watching(Watcher { event: Arc::new(event), thread: Some(thread) }),
+            };
         }
         Ok((process, StdioPipes { stdin, stdout, stderr }))
     }
@@ -449,15 +457,26 @@ impl Drop for Child {
 }
 
 struct Watcher {
-    event: Object,
+    event: Arc<Object>,
     thread: Option<JoinHandle<io::Result<ExitStatus>>>,
+}
+
+/// Stops a child, whoever waits for it. After its end it does nothing: the
+/// event lives as long as this does, and nobody listens to it.
+#[derive(Clone)]
+pub struct Stopper(Arc<Object>);
+
+impl Stopper {
+    pub fn stop(&self) -> io::Result<()> {
+        // SAFETY: the unbadged, parent-only slot is this object's. The child
+        // can only signal data readiness on its badged grant.
+        cvt_errno(unsafe { __silica_sys_native_notify_signal(self.0.slot) })
+    }
 }
 
 impl Watcher {
     fn cancel(&self) -> io::Result<()> {
-        // SAFETY: the unbadged, parent-only slot is owned until join.
-        // The child can only signal data readiness on its badged grant.
-        cvt_errno(unsafe { __silica_sys_native_notify_signal(self.event.slot) })
+        Stopper(self.event.clone()).stop()
     }
 
     fn join(&mut self) -> io::Result<ExitStatus> {
@@ -490,6 +509,13 @@ pub struct Process {
 impl Process {
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    pub fn stopper(&self) -> io::Result<Stopper> {
+        match &self.state {
+            State::Watching(watcher) => Ok(Stopper(watcher.event.clone())),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
     }
 
     fn finish(&mut self, status: ExitStatus) -> io::Result<ExitStatus> {

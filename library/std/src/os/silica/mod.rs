@@ -164,7 +164,7 @@ pub mod cap {
 pub mod process {
     use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
     use crate::path::Path;
-    use crate::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+    use crate::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
     use crate::sys::{AsInner, AsInnerMut, IntoInner};
     use crate::{fmt, io};
 
@@ -223,9 +223,9 @@ pub mod process {
         /// the directories of `PATH`, and it has to be in a directory given
         /// this way: starting one from elsewhere fails with
         /// [`PermissionDenied`]. It gets half of the memory the child has
-        /// left and, unless the command names some, every directory the
-        /// child has with the same rights. So it can do nothing the child
-        /// could not do itself.
+        /// left and, unless the command names some directory, every one the
+        /// child has with the same rights, and its network. So it can do
+        /// nothing the child could not do itself.
         ///
         /// [`PermissionDenied`]: crate::io::ErrorKind::PermissionDenied
         #[stable(feature = "rust1", since = "1.0.0")]
@@ -243,8 +243,9 @@ pub mod process {
         /// among the programs this one was given to [run], and fails with
         /// [`Unsupported`] if it was given none. The child shares the
         /// parent's scheduling context. Of the parent's files it is given
-        /// the directories named with [`grant_dir`] and no others, and it
-        /// has no other grants. Retain its handle until termination.
+        /// the directories named with [`grant_dir`] and no others, and it has
+        /// no network without [`grant_network`]. It has no other grants.
+        /// Retain its handle until termination.
         /// Dropping the handle releases the child's resources and stops it
         /// if it is still running.
         ///
@@ -265,6 +266,7 @@ pub mod process {
         /// [run]: DirAccess::Run
         /// [`Unsupported`]: crate::io::ErrorKind::Unsupported
         /// [`grant_dir`]: CommandExt::grant_dir
+        /// [`grant_network`]: CommandExt::grant_network
         /// [`spawn`]: Command::spawn
         /// [`ArgumentListTooLong`]: crate::io::ErrorKind::ArgumentListTooLong
         #[stable(feature = "rust1", since = "1.0.0")]
@@ -339,6 +341,17 @@ pub mod process {
         /// [`grant_dir`]: CommandExt::grant_dir
         #[stable(feature = "rust1", since = "1.0.0")]
         fn grant_all_dirs_to_read(&mut self) -> &mut Self;
+
+        /// Let the child use the network as this program may, which is not
+        /// at all if this program may not. What is taken from this program
+        /// is taken from the child.
+        ///
+        /// A command without an [`image`] that names no directory does this
+        /// by itself. Any other child has no network without it.
+        ///
+        /// [`image`]: CommandExt::image
+        #[stable(feature = "rust1", since = "1.0.0")]
+        fn grant_network(&mut self) -> &mut Self;
     }
 
     #[stable(feature = "rust1", since = "1.0.0")]
@@ -371,6 +384,51 @@ pub mod process {
         fn grant_all_dirs_to_read(&mut self) -> &mut Self {
             self.as_inner_mut().grant_all_dirs(true);
             self
+        }
+
+        fn grant_network(&mut self) -> &mut Self {
+            self.as_inner_mut().grant_network();
+            self
+        }
+    }
+
+    /// Stops a child from any thread, also while another waits for it.
+    #[derive(Clone)]
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub struct Stopper(crate::sys::process::Stopper);
+
+    impl Stopper {
+        /// Ends the child, which whoever waits for it learns. It does nothing
+        /// if the child has ended.
+        #[stable(feature = "rust1", since = "1.0.0")]
+        pub fn stop(&self) -> io::Result<()> {
+            self.0.stop()
+        }
+    }
+
+    #[stable(feature = "rust1", since = "1.0.0")]
+    impl fmt::Debug for Stopper {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Stopper").finish_non_exhaustive()
+        }
+    }
+
+    /// Silica-specific extensions to [`std::process::Child`].
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub trait ChildExt {
+        /// What stops this child while a thread is in [`Child::wait`], which
+        /// [`Child::kill`] cannot. A child without a piped stream has none,
+        /// and nor has one that has been waited for: [`Unsupported`].
+        ///
+        /// [`Unsupported`]: crate::io::ErrorKind::Unsupported
+        #[stable(feature = "rust1", since = "1.0.0")]
+        fn stopper(&self) -> io::Result<Stopper>;
+    }
+
+    #[stable(feature = "rust1", since = "1.0.0")]
+    impl ChildExt for Child {
+        fn stopper(&self) -> io::Result<Stopper> {
+            self.as_inner().stopper().map(Stopper)
         }
     }
 
