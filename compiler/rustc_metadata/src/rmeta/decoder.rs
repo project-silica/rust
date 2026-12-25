@@ -1770,11 +1770,16 @@ impl CrateMetadata {
                         // Note that this is a special case for imported rust-src paths specified by
                         // https://rust-lang.github.io/rfcs/3127-trim-paths.html#handling-sysroot-paths.
                         // Other imported paths are not currently remapped (see #66251).
+                        //
+                        // Silica: without one, what is compiled keeps the virtual name. The
+                        // same program comes out whether or not the compiler has its sources
+                        // beside it, and names no directory of the machine that built it.
                         *name = rustc_span::FileName::Real(
                             tcx.sess
                                 .source_map()
                                 .path_mapping()
-                                .to_real_filename(&rustc_span::RealFileName::empty(), new_path),
+                                .to_real_filename(&rustc_span::RealFileName::empty(), new_path)
+                                .embedded_as(virtual_path),
                         );
                     }
                 }

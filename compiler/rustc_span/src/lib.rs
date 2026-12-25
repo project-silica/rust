@@ -422,6 +422,21 @@ impl RealFileName {
         }
     }
 
+    /// Keeps the local name for reading the file and for messages, and has
+    /// everything the compiler makes call it `name`, unless a remapping
+    /// already gave it another.
+    pub fn embedded_as(mut self, name: &Path) -> RealFileName {
+        if self.was_not_remapped() {
+            self.maybe_remapped = InnerRealFileName {
+                name: name.to_path_buf(),
+                working_directory: PathBuf::new(),
+                embeddable_name: name.to_path_buf(),
+            };
+            self.scopes = RemapPathScopeComponents::all() - RemapPathScopeComponents::DIAGNOSTICS;
+        }
+        self
+    }
+
     /// Returns whenever the filename was remapped.
     #[inline]
     pub(crate) fn was_remapped(&self) -> bool {
