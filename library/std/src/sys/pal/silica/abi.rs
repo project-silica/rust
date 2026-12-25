@@ -339,6 +339,12 @@ unsafe extern "C" {
     pub fn __silica_sys_fsync(fd: i32) -> i32;
     pub fn __silica_sys_copy(from: i32, to: i32, copied: *mut u64) -> i32;
     pub fn __silica_sys_ftruncate(fd: i32, size: u64) -> i32;
+    pub fn __silica_sys_set_modified(
+        target: i32,
+        fd: i32,
+        path: *const c_char,
+        modified_ns: u64,
+    ) -> i32;
     pub fn __silica_sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> i32;
     pub fn __silica_sys_unlinkat(dirfd: i32, path: *const c_char, flags: i32) -> i32;
     pub fn __silica_sys_renameat(
