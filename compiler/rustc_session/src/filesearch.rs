@@ -262,6 +262,12 @@ pub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, Stri
     Err("dll_path is not supported on WASI".to_string())
 }
 
+/// A program is one file here: the compiler is where its libraries would be.
+#[cfg(target_os = "silica")]
+pub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {
+    env::current_exe().map_err(|e| e.to_string())
+}
+
 fn current_dll_path() -> Result<PathBuf, String> {
     use std::sync::OnceLock;
 

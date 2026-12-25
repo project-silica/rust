@@ -761,6 +761,22 @@ impl Session {
         self.opts.unstable_opts.split_lto_unit == Some(true)
     }
 
+    /// Whether a procedural macro crate is a program that the compiler starts
+    /// to expand its macros (`proc_macro::bridge::silica`), as it is where no
+    /// program loads code into itself.
+    pub fn proc_macros_are_programs(&self) -> bool {
+        self.target.os == Os::Silica
+    }
+
+    /// Whether a crate of this type is linked as a program.
+    pub fn is_program(&self, crate_type: CrateType) -> bool {
+        match crate_type {
+            CrateType::Executable => true,
+            CrateType::ProcMacro => self.proc_macros_are_programs(),
+            _ => false,
+        }
+    }
+
     /// Check whether this compile session and crate type use static crt.
     pub fn crt_static(&self, crate_type: Option<CrateType>) -> bool {
         if !self.target.crt_static_respected {
@@ -776,8 +792,9 @@ impl Session {
         #[allow(rustc::bad_opt_access)]
         if found_positive || found_negative {
             found_positive
-        } else if crate_type == Some(CrateType::ProcMacro)
-            || crate_type == None && self.opts.crate_types.contains(&CrateType::ProcMacro)
+        } else if !self.proc_macros_are_programs()
+            && (crate_type == Some(CrateType::ProcMacro)
+                || crate_type == None && self.opts.crate_types.contains(&CrateType::ProcMacro))
         {
             // FIXME: When crate_type is not available,
             // we use compiler options to determine the crate_type.

@@ -2268,7 +2268,9 @@ fn exec_linker(
 }
 
 fn link_output_kind(sess: &Session, crate_type: CrateType) -> LinkOutputKind {
-    let kind = match (crate_type, sess.crt_static(Some(crate_type)), sess.relocation_model()) {
+    let crt_static = sess.crt_static(Some(crate_type));
+    let crate_type = if sess.is_program(crate_type) { CrateType::Executable } else { crate_type };
+    let kind = match (crate_type, crt_static, sess.relocation_model()) {
         (CrateType::Executable, _, _) if sess.is_wasi_reactor() => LinkOutputKind::WasiReactorExe,
         (CrateType::Executable, false, RelocModel::Pic | RelocModel::Pie) => {
             LinkOutputKind::DynamicPicExe

@@ -162,43 +162,255 @@ pub mod cap {
 /// Explicit executable authority for native children.
 #[stable(feature = "rust1", since = "1.0.0")]
 pub mod process {
-    use crate::process::Command;
-    use crate::sync::Arc;
-    use crate::sys::AsInnerMut;
+    use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
+    use crate::path::Path;
+    use crate::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+    use crate::sys::{AsInner, AsInnerMut, IntoInner};
+    use crate::{fmt, io};
+
+    /// An executable made ready to start: a static ELF program, checked and
+    /// loaded once. Every command given a clone of it shares its code and
+    /// constants, so starting another costs only what it writes to.
+    ///
+    /// It holds memory of this program's until the last clone is dropped and
+    /// the last child started from it has ended and been waited for or
+    /// dropped.
+    #[derive(Clone)]
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub struct Image(crate::sys::process::Image);
+
+    impl Image {
+        /// Loads `executable`, the bytes of an ELF file, which are not used
+        /// after this returns.
+        #[stable(feature = "rust1", since = "1.0.0")]
+        pub fn new(executable: &[u8]) -> io::Result<Image> {
+            crate::sys::process::Image::new(executable).map(Image)
+        }
+
+        /// The executable in the file at `path`.
+        ///
+        /// The last few opened are kept. Opening one of them again costs no
+        /// more than a look at whether its file has changed, as long as it
+        /// has not. A program to be started many times need not be held.
+        #[stable(feature = "rust1", since = "1.0.0")]
+        pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Image> {
+            crate::sys::process::Image::open(path.as_ref()).map(Image)
+        }
+    }
+
+    #[stable(feature = "rust1", since = "1.0.0")]
+    impl fmt::Debug for Image {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Image").finish_non_exhaustive()
+        }
+    }
+
+    /// What a child may do in a directory it is given.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub enum DirAccess {
+        /// Read its files and list its directories.
+        #[stable(feature = "rust1", since = "1.0.0")]
+        Read,
+        /// Create, change and delete them as well.
+        #[stable(feature = "rust1", since = "1.0.0")]
+        ReadWrite,
+        /// Read it, and start the programs in it by name.
+        ///
+        /// A child given such a directory can use a [`Command`] that has no
+        /// [`Image`], as programs written for other systems do. The program
+        /// is the one at the command's path, or the first of that name in
+        /// the directories of `PATH`, and it has to be in a directory given
+        /// this way: starting one from elsewhere fails with
+        /// [`PermissionDenied`]. It gets half of the memory the child has
+        /// left and, unless the command names some, every directory the
+        /// child has with the same rights. So it can do nothing the child
+        /// could not do itself.
+        ///
+        /// [`PermissionDenied`]: crate::io::ErrorKind::PermissionDenied
+        #[stable(feature = "rust1", since = "1.0.0")]
+        Run,
+    }
 
     /// Silica-specific child configuration.
     #[stable(feature = "rust1", since = "1.0.0")]
     pub trait CommandExt {
-        /// Bind an immutable static ELF image and a memory grant of
-        /// `2^memory_bits` bytes from the parent to this command.
+        /// Bind an executable and a memory grant of `2^memory_bits` bytes
+        /// from the parent to this command.
         ///
         /// The command name is only the child's first argument. Spawning
-        /// never searches for or opens that name. The child shares the
-        /// parent's scheduling context and receives no application grants.
-        /// Retain its handle until termination. Dropping the handle releases
-        /// the child's resources and stops it if it is still running.
+        /// never searches for or opens that name. Without an image it does,
+        /// among the programs this one was given to [run], and fails with
+        /// [`Unsupported`] if it was given none. The child shares the
+        /// parent's scheduling context. Of the parent's files it is given
+        /// the directories named with [`grant_dir`] and no others, and it
+        /// has no other grants. Retain its handle until termination.
+        /// Dropping the handle releases the child's resources and stops it
+        /// if it is still running.
         ///
         /// Arguments and environment entries are data, even when their
         /// names resemble grants. Use [`Command::env_clear`] before adding
         /// entries when the child should not receive the parent environment.
-        /// The startup record must fit in the process information page.
+        /// Together with the names of the directories they can be 2 MiB
+        /// long; [`spawn`] fails with [`ArgumentListTooLong`] beyond that.
         ///
         /// Use [`Command::output`] to drain standard output and standard
         /// error together. Each piped stream uses a separate 16 KiB frame
-        /// supplied by the parent. The default input is empty and the
-        /// default output goes to the log. Setting a working directory or
-        /// forwarding a file descriptor is unsupported.
+        /// supplied by the parent. A stream that is inherited, or a file or
+        /// pipe of this program's, is not the child's to hold: this program
+        /// moves the bytes while the child runs, takes input only when the
+        /// child waits for some, and has passed on all its output when
+        /// waiting for it returns.
+        ///
+        /// [run]: DirAccess::Run
+        /// [`Unsupported`]: crate::io::ErrorKind::Unsupported
+        /// [`grant_dir`]: CommandExt::grant_dir
+        /// [`spawn`]: Command::spawn
+        /// [`ArgumentListTooLong`]: crate::io::ErrorKind::ArgumentListTooLong
         #[stable(feature = "rust1", since = "1.0.0")]
-        fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self;
+        fn image(&mut self, executable: &Image, memory_bits: u8) -> &mut Self;
+
+        /// Give the child the directory at `path`, with all that is in it,
+        /// as `/name`. It reaches nothing beside or above that directory,
+        /// and only with [`DirAccess::ReadWrite`] does it change anything
+        /// in it.
+        ///
+        /// `name` is a path without the leading slash that no other
+        /// directory of this command has, and a command has at most 32 of
+        /// them. With more than one component, the directories on the way
+        /// are there to be listed and hold nothing else: a child given
+        /// `"home/me/work"` sees `me` in `/home` and `work` in that.
+        ///
+        /// It may be inside another directory the child is given to read,
+        /// to let it change just that: `"work"` to read and `"work/target"`
+        /// to change. Both have to be the same directories in the parent's
+        /// tree, or spawning fails with [`InvalidInput`].
+        /// It fails with [`PermissionDenied`] for [`DirAccess::ReadWrite`]
+        /// to a directory the parent can only read.
+        ///
+        /// [`Command::current_dir`] is a path in the parent's tree, like
+        /// every path a parent uses. The child starts in the same directory
+        /// by the child's name for it, and spawning fails with
+        /// [`PermissionDenied`] if it was not given that directory. Without
+        /// `current_dir` the child starts where the parent is if it was
+        /// given that, and in `/`, among its directories, if not.
+        ///
+        /// ```no_run
+        /// # #[cfg(target_os = "silica")]
+        /// # fn build() -> std::io::Result<()> {
+        /// use std::os::silica::process::{CommandExt, DirAccess, Image};
+        /// use std::process::Command;
+        ///
+        /// let rustc = Image::new(&std::fs::read("/bin/rustc")?)?;
+        /// Command::new("rustc")
+        ///     .image(&rustc, 30)
+        ///     .grant_dir("src", "/work/hello/src", DirAccess::Read)
+        ///     .grant_dir("out", "/work/hello/target", DirAccess::ReadWrite)
+        ///     .args(["/src/main.rs", "--out-dir", "/out"])
+        ///     .status()?;
+        /// # Ok(())
+        /// # }
+        /// ```
+        ///
+        /// [`InvalidInput`]: crate::io::ErrorKind::InvalidInput
+        /// [`PermissionDenied`]: crate::io::ErrorKind::PermissionDenied
+        #[stable(feature = "rust1", since = "1.0.0")]
+        fn grant_dir<P: AsRef<Path>>(
+            &mut self,
+            name: &str,
+            path: P,
+            access: DirAccess,
+        ) -> &mut Self;
+
+        /// Give the child every directory this program was given, by the
+        /// same names and with the same rights, in place of any named
+        /// before with [`grant_dir`]. A command without an [`image`] that names no
+        /// directory does this by itself.
+        ///
+        /// [`grant_dir`]: CommandExt::grant_dir
+        /// [`image`]: CommandExt::image
+        #[stable(feature = "rust1", since = "1.0.0")]
+        fn grant_all_dirs(&mut self) -> &mut Self;
+
+        /// Give the child every directory this program was given, by the
+        /// same names, to read and not to change, in place of any named
+        /// before with [`grant_dir`].
+        ///
+        /// [`grant_dir`]: CommandExt::grant_dir
+        #[stable(feature = "rust1", since = "1.0.0")]
+        fn grant_all_dirs_to_read(&mut self) -> &mut Self;
     }
 
     #[stable(feature = "rust1", since = "1.0.0")]
     impl CommandExt for Command {
-        fn image(&mut self, executable: Arc<[u8]>, memory_bits: u8) -> &mut Self {
-            self.as_inner_mut().set_image(executable, memory_bits);
+        fn image(&mut self, executable: &Image, memory_bits: u8) -> &mut Self {
+            self.as_inner_mut().set_image(executable.0.clone(), memory_bits);
+            self
+        }
+
+        fn grant_dir<P: AsRef<Path>>(
+            &mut self,
+            name: &str,
+            path: P,
+            access: DirAccess,
+        ) -> &mut Self {
+            let access = match access {
+                DirAccess::Read => 0,
+                DirAccess::ReadWrite => 1,
+                DirAccess::Run => 2,
+            };
+            self.as_inner_mut().grant_dir(name, path.as_ref().to_path_buf(), access);
+            self
+        }
+
+        fn grant_all_dirs(&mut self) -> &mut Self {
+            self.as_inner_mut().grant_all_dirs(false);
+            self
+        }
+
+        fn grant_all_dirs_to_read(&mut self) -> &mut Self {
+            self.as_inner_mut().grant_all_dirs(true);
             self
         }
     }
+
+    macro_rules! impl_child_stream_fds {
+        ($($stream:ident)*) => {$(
+            #[stable(feature = "process_extensions", since = "1.2.0")]
+            impl AsRawFd for $stream {
+                #[inline]
+                fn as_raw_fd(&self) -> RawFd {
+                    self.as_inner().as_raw_fd()
+                }
+            }
+
+            #[stable(feature = "into_raw_os", since = "1.4.0")]
+            impl IntoRawFd for $stream {
+                #[inline]
+                fn into_raw_fd(self) -> RawFd {
+                    self.into_inner().into_raw_fd()
+                }
+            }
+
+            #[stable(feature = "io_safety", since = "1.63.0")]
+            impl AsFd for $stream {
+                #[inline]
+                fn as_fd(&self) -> BorrowedFd<'_> {
+                    self.as_inner().as_fd()
+                }
+            }
+
+            #[stable(feature = "io_safety", since = "1.63.0")]
+            impl From<$stream> for OwnedFd {
+                /// Takes ownership of the stream's file descriptor.
+                #[inline]
+                fn from(stream: $stream) -> OwnedFd {
+                    stream.into_inner().into_inner()
+                }
+            }
+        )*};
+    }
+    impl_child_stream_fds! { ChildStdin ChildStdout ChildStderr }
 }
 
 pub mod prelude {

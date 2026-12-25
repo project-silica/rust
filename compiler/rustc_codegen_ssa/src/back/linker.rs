@@ -825,7 +825,7 @@ impl<'a> Linker for GccLinker<'a> {
 
     fn export_symbols(&mut self, tmpdir: &Path, crate_type: CrateType, symbols: &[SymbolExport]) {
         // Symbol visibility in object files typically takes care of this.
-        if crate_type == CrateType::Executable {
+        if self.sess.is_program(crate_type) {
             let should_export_executable_symbols =
                 self.sess.opts.unstable_opts.export_executable_symbols;
             if self.sess.target.override_export_symbols.is_none()

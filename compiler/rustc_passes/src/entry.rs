@@ -7,7 +7,6 @@ use rustc_middle::query::Providers;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{EntryFnType, sigpipe};
 use rustc_span::{RemapPathScopeComponents, Span};
-use rustc_structures::CrateType;
 
 use crate::diagnostics::{ExternMain, MultipleRustcMain, NoMainErr};
 
@@ -23,7 +22,7 @@ struct EntryContext<'tcx> {
 }
 
 fn entry_fn(tcx: TyCtxt<'_>, (): ()) -> Option<(DefId, EntryFnType)> {
-    let any_exe = tcx.crate_types().contains(&CrateType::Executable);
+    let any_exe = tcx.crate_types().iter().any(|ty| tcx.sess.is_program(*ty));
     if !any_exe {
         // No need to find a main function.
         return None;

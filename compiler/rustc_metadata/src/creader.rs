@@ -639,7 +639,11 @@ impl CStore {
                 None => (&source, &crate_root),
             };
             let dlsym_dylib = dlsym_source.dylib.as_ref().expect("no dylib for a proc-macro crate");
-            Some(self.dlsym_proc_macros(dlsym_dylib, dlsym_root.stable_crate_id())?)
+            Some(self.dlsym_proc_macros(
+                dlsym_dylib,
+                dlsym_root.stable_crate_id(),
+                dlsym_root.proc_macro_count(),
+            )?)
         } else {
             None
         };
@@ -958,8 +962,9 @@ impl CStore {
         &self,
         path: &Path,
         stable_crate_id: StableCrateId,
+        count: usize,
     ) -> Result<&'static [ProcMacroClient], CrateError> {
-        Ok(crate::host_dylib::dlsym_proc_macros(path, stable_crate_id)?)
+        Ok(crate::host_dylib::dlsym_proc_macros(path, stable_crate_id, count)?)
     }
 
     fn inject_panic_runtime(&mut self, tcx: TyCtxt<'_>, krate: &ast::Crate) {

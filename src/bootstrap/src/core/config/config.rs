@@ -951,6 +951,7 @@ impl Config {
                     rpath: target_rpath,
                     rustflags: target_rustflags,
                     crt_static: target_crt_static,
+                    rustc_cargo_config: target_rustc_cargo_config,
                     musl_root: target_musl_root,
                     musl_libdir: target_musl_libdir,
                     wasi_root: target_wasi_root,
@@ -1024,6 +1025,7 @@ impl Config {
                 target.ranlib = target_ranlib.map(PathBuf::from);
                 target.linker = target_linker.map(PathBuf::from);
                 target.crt_static = target_crt_static;
+                target.rustc_cargo_config = target_rustc_cargo_config;
                 target.default_linker = target_default_linker;
                 target.default_linker_linux_override = default_linker_linux_override;
                 target.musl_root = target_musl_root.map(PathBuf::from);

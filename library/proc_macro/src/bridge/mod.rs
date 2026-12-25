@@ -104,6 +104,9 @@ mod panic_message;
 mod selfless_reify;
 #[forbid(unsafe_code)]
 pub mod server;
+#[cfg(target_os = "silica")]
+#[allow(unsafe_code)]
+pub mod silica;
 #[allow(unsafe_code)]
 mod symbol;
 

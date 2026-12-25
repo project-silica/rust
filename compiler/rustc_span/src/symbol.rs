@@ -1952,6 +1952,7 @@ symbols! {
         shr,
         shr_assign,
         signed,
+        silica,
         simd,
         simd_add,
         simd_and,

@@ -490,6 +490,7 @@ fn main() {
         || target.contains("windows-gnullvm")
         || target.contains("aix")
         || target.contains("ohos")
+        || target.contains("silica")
     {
         "c++"
     } else if target.contains("netbsd") && llvm_static_stdcpp.is_some() {
@@ -531,6 +532,10 @@ fn main() {
     if target.contains("aix") {
         println!("cargo:rustc-link-lib=c++abi");
         println!("cargo:rustc-link-lib=unwind");
+    }
+    // On Silica as well, where std has libunwind.
+    if target.contains("silica") {
+        println!("cargo:rustc-link-lib=c++abi");
     }
 
     // Libstdc++ depends on pthread which Rust doesn't link on MinGW
