@@ -55,7 +55,7 @@ cfg_select! {
         mod os;
     }
     all(target_os = "silica", target_arch = "aarch64") => {
-        #[allow(dead_code)] // Silica does not use the MRS reader.
+        #[allow(dead_code)]
         #[path = "os/aarch64.rs"]
         mod aarch64;
         #[path = "os/silica.rs"]

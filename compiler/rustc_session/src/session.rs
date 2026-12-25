@@ -761,14 +761,10 @@ impl Session {
         self.opts.unstable_opts.split_lto_unit == Some(true)
     }
 
-    /// Whether a procedural macro crate is a program that the compiler starts
-    /// to expand its macros (`proc_macro::bridge::silica`), as it is where no
-    /// program loads code into itself.
     pub fn proc_macros_are_programs(&self) -> bool {
         self.target.os == Os::Silica
     }
 
-    /// Whether a crate of this type is linked as a program.
     pub fn is_program(&self, crate_type: CrateType) -> bool {
         match crate_type {
             CrateType::Executable => true,

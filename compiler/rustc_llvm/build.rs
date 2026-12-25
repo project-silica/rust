@@ -533,7 +533,6 @@ fn main() {
         println!("cargo:rustc-link-lib=c++abi");
         println!("cargo:rustc-link-lib=unwind");
     }
-    // On Silica as well, where std has libunwind.
     if target.contains("silica") {
         println!("cargo:rustc-link-lib=c++abi");
     }

@@ -119,8 +119,6 @@ jobs:
       - name: checkout the source code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The profile dry-runs set --ci=false, so bootstrap needs the
-          # upstream bors commit behind the fork's own merge commits.
           fetch-depth: ${{ github.repository == 'project-silica/rust' && endsWith(matrix.name, 'test-pr-check-1') && '0' || '2' }}
 
       # Free up disk space on Linux by removing preinstalled components that

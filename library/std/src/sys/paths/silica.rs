@@ -15,7 +15,6 @@ pub fn getcwd() -> io::Result<PathBuf> {
             let len = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }.to_bytes().len();
             unsafe { buf.set_len(len) };
             buf.shrink_to_fit();
-            // SAFETY: Silica OsString uses raw bytes encoding.
             return Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(buf) }));
         }
         if rc != abi::ERANGE {
@@ -42,7 +41,6 @@ pub fn split_paths(unparsed: &OsStr) -> SplitPaths<'_> {
     }
 
     fn into_pathbuf(part: &[u8]) -> PathBuf {
-        // SAFETY: Silica OsStr uses raw bytes encoding.
         PathBuf::from(unsafe { OsStr::from_encoded_bytes_unchecked(part) })
     }
 
@@ -68,7 +66,6 @@ where
         }
         joined.extend_from_slice(bytes);
     }
-    // SAFETY: Silica OsString uses raw bytes encoding.
     Ok(unsafe { OsString::from_encoded_bytes_unchecked(joined) })
 }
 
@@ -80,11 +77,6 @@ impl fmt::Display for JoinPathsError {
 
 impl crate::error::Error for JoinPathsError {}
 
-/// The file this program was started from, by the name its parent gave it.
-///
-/// No service knows the path of a program: its parent read the file, and names
-/// it in the first argument. A name without a directory was looked for in
-/// `PATH`, as `Command` and `posix_spawnp` do.
 pub fn current_exe() -> io::Result<PathBuf> {
     let is_file = |path: &PathBuf| path.metadata().is_ok_and(|m| m.is_file());
     let named = |name: PathBuf| {

@@ -34,7 +34,6 @@ pub fn env() -> Env {
             return None;
         }
         let pos = memchr::memchr(b'=', &input[1..]).map(|p| p + 1)?;
-        // SAFETY: Silica OsString uses raw bytes encoding.
         unsafe {
             Some((
                 OsString::from_encoded_bytes_unchecked(input[..pos].to_vec()),
@@ -52,7 +51,6 @@ pub fn getenv(k: &OsStr) -> Option<OsString> {
             Ok(None)
         } else {
             let bytes = unsafe { CStr::from_ptr(v) }.to_bytes().to_vec();
-            // SAFETY: Silica OsString uses raw bytes encoding.
             Ok(Some(unsafe { OsString::from_encoded_bytes_unchecked(bytes) }))
         }
     })

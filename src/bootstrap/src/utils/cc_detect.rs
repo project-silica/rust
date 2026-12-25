@@ -30,13 +30,9 @@ use crate::core::config::{CompressDebuginfo, TargetSelection};
 use crate::core::session::{CLang, Session};
 use crate::utils::exec::{BootstrapCommand, command};
 
-/// Probes and native test helpers must use the same target configuration.
 pub(crate) fn configure_target(cfg: &mut cc::Build, target: TargetSelection) {
     cfg.target(&target.triple);
     if &*target.triple == "amd64-projectsilica-silica" {
-        // cc-rs probes without Cargo's target cfg during bootstrap. Give its
-        // parser the backend ISA name, but pass only the registered triple
-        // to Clang. In particular, suppress cc-rs's inferred --target flag.
         let isa = target.triple.replacen("amd64", "x86_64", 1);
         cfg.target(&isa).no_default_flags(true).flag(format!("--target={target}"));
     }

@@ -548,7 +548,6 @@ impl Iterator for ReadDir {
                 if raw == b"." || raw == b".." {
                     continue;
                 }
-                // SAFETY: Silica OsString uses raw bytes encoding.
                 let name = unsafe { OsString::from_encoded_bytes_unchecked(raw.to_vec()) };
                 return Some(Ok(DirEntry { root: Arc::clone(&self.root), name, d_type }));
             }
@@ -703,7 +702,6 @@ pub fn lstat(p: &Path) -> io::Result<FileAttr> {
 }
 
 pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
-    // Verify the path actually exists under the process's capability namespace first.
     let _ = stat(p)?;
     let base = if p.is_absolute() { p.to_path_buf() } else { env::current_dir()?.join(p) };
     let mut parts: Vec<&OsStr> = Vec::new();
@@ -724,7 +722,6 @@ pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
     for part in parts {
         out.push(part);
     }
-    // Verify normalized path is still reachable within capability bounds.
     let _ = stat(&out)?;
     Ok(out)
 }

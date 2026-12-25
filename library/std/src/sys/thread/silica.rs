@@ -5,10 +5,6 @@ use crate::thread::ThreadInit;
 use crate::time::Duration;
 use crate::{io, mem, ptr};
 
-// Silica's `mlibc` sysdeps adapts default thread stacks to available Untyped
-// memory (64 KiB on small sandboxes, 512 KiB / 2 MiB on larger ones). Keep
-// `DEFAULT_MIN_STACK_SIZE` at 64 KiB so small sandboxes don't OOM when callers
-// don't request a larger stack.
 pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;
 
 pub struct Thread {
@@ -26,8 +22,6 @@ impl Thread {
             return Err(io::Error::from_raw_os_error(rc));
         }
 
-        // Only override stack size when caller explicitly asks for > 64 KiB;
-        // otherwise let mlibc's adaptive stack sizer pick for this sandbox.
         if stack > DEFAULT_MIN_STACK_SIZE {
             let stack = stack.max(DEFAULT_MIN_STACK_SIZE);
             let _ = unsafe { abi::pthread_attr_setstacksize(&mut attr, stack) };

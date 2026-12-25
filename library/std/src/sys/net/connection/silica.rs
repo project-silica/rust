@@ -850,7 +850,6 @@ pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
             )
         };
         if rc == abi::EACCES && host.eq_ignore_ascii_case("localhost") {
-            // Even without `net:dns`, `localhost` is an in-machine loopback name.
             return Ok(LookupHost {
                 iter: vec![
                     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),

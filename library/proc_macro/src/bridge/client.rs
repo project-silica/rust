@@ -220,7 +220,6 @@ pub(crate) fn is_available() -> bool {
 #[derive(Copy, Clone)]
 pub struct Client {
     pub(super) run: extern "C" fn(BridgeConfig<'_>) -> Buffer,
-    /// Where the macro is if it is in another program.
     #[cfg(target_os = "silica")]
     pub(super) elsewhere: Option<super::silica::Elsewhere>,
 }

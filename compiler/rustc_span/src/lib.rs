@@ -422,9 +422,6 @@ impl RealFileName {
         }
     }
 
-    /// Keeps the local name for reading the file and for messages, and has
-    /// everything the compiler makes call it `name`, unless a remapping
-    /// already gave it another.
     pub fn embedded_as(mut self, name: &Path) -> RealFileName {
         if self.was_not_remapped() {
             self.maybe_remapped = InnerRealFileName {

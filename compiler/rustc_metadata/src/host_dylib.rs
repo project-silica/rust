@@ -123,7 +123,6 @@ pub unsafe fn load_symbol_from_dylib<T: Copy>(
     Ok(*sym)
 }
 
-/// A program loads no code into itself here: the crate is a program of its own.
 #[cfg(target_os = "silica")]
 pub(crate) fn dlsym_proc_macros(
     path: &Path,
