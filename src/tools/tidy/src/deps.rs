@@ -245,9 +245,15 @@ const EXCEPTIONS_STDLIB: ExceptionList = &[
 
 const EXCEPTIONS_CARGO: ExceptionList = &[
     // tidy-alphabetical-start
+    ("aws-lc-rs", "ISC AND (Apache-2.0 OR ISC)"),
+    (
+        "aws-lc-sys",
+        "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)",
+    ),
     ("bitmaps", "MPL-2.0+"),
     ("im-rc", "MPL-2.0+"),
     ("sized-chunks", "MPL-2.0+"),
+    ("webpki-root-certs", "CDLA-Permissive-2.0"),
     // tidy-alphabetical-end
 ];
 
