@@ -11,7 +11,7 @@ use super::client::Client;
 use super::server::{Dispatcher, Server};
 use super::{BridgeConfig, Buffer};
 
-const MEMORY_BITS: u8 = 27;
+const MEMORY: u64 = 128 << 20;
 
 const STACK: usize = 2 << 20;
 
@@ -87,7 +87,7 @@ struct Running {
 impl Program {
     fn start(&self) -> io::Result<Running> {
         let mut child = Command::new(&self.path)
-            .image(&Image::open(&self.path)?, MEMORY_BITS)
+            .image(&Image::open(&self.path)?, MEMORY)
             .grant_all_dirs_to_read()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
