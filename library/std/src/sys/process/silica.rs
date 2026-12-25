@@ -27,7 +27,9 @@ struct Spawn {
     aspace_bits: u8,
     space_bits: u8,
     stack_bits: u8,
-    isolated: u32,
+    isolated: u8,
+    mem_eighths: u8,
+    reserved: u16,
     id: u64,
     exit_ep: u64,
     fault_ep: u64,
@@ -45,6 +47,7 @@ const _: () = {
     use crate::mem::{offset_of, size_of};
     assert!(size_of::<Spawn>() == 136);
     assert!(offset_of!(Spawn, mem_bits) == 40);
+    assert!(offset_of!(Spawn, mem_eighths) == 45);
     assert!(offset_of!(Spawn, id) == 48);
     assert!(offset_of!(Spawn, exit_ep) == 56);
     assert!(offset_of!(Spawn, fault_ep) == 64);
@@ -217,8 +220,8 @@ pub fn getpid() -> u32 {
 }
 
 impl Command {
-    pub fn set_image(&mut self, image: Image, memory_bits: u8) {
-        self.image = Some((image, memory_bits));
+    pub fn set_image(&mut self, image: Image, memory: u64) {
+        self.image = Some((image, memory));
     }
 
     pub fn grant_dir(&mut self, name: &str, path: PathBuf, access: u64) {
@@ -283,10 +286,13 @@ impl Command {
                 Stdio::InheritFile(file) => descriptors[i] = file.as_raw_fd(),
             }
         }
-        let (image, mem_bits) = match &self.image {
-            Some((_, 0)) => return Err(io::ErrorKind::InvalidInput.into()),
-            Some((image, mem_bits)) => (image.clone(), *mem_bits),
-            None => (self.find_program()?, 0),
+        let (image, mem_bits, mem_eighths) = match &self.image {
+            Some((image, memory)) => {
+                let bits = memory.checked_ilog2().ok_or(io::ErrorKind::InvalidInput)?;
+                let eighths = if bits < 19 { 0 } else { (memory >> (bits - 3)) as u8 & 7 };
+                (image.clone(), bits as u8, eighths)
+            }
+            None => (self.find_program()?, 0, 0),
         };
         let args: Vec<_> = self.args.iter().map(|a| Bytes::of(a.as_encoded_bytes())).collect();
         let entries = self.environment()?;
@@ -326,6 +332,7 @@ impl Command {
         let spec = Spawn {
             prepared: image.0.0,
             mem_bits,
+            mem_eighths,
             id: id.into(),
             exit_ep: endpoint.slot,
             fault_ep: endpoint.slot,

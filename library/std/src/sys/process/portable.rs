@@ -12,7 +12,7 @@ use crate::{fmt, io};
 
 pub struct Command {
     #[cfg(target_os = "silica")]
-    pub(super) image: Option<(super::Image, u8)>,
+    pub(super) image: Option<(super::Image, u64)>,
     #[cfg(target_os = "silica")]
     pub(super) dirs: Vec<super::DirGrant>,
     #[cfg(target_os = "silica")]

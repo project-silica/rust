@@ -165,7 +165,7 @@ pub mod process {
     #[stable(feature = "rust1", since = "1.0.0")]
     pub trait CommandExt {
         #[stable(feature = "rust1", since = "1.0.0")]
-        fn image(&mut self, executable: &Image, memory_bits: u8) -> &mut Self;
+        fn image(&mut self, executable: &Image, memory: u64) -> &mut Self;
 
         #[stable(feature = "rust1", since = "1.0.0")]
         fn grant_dir<P: AsRef<Path>>(
@@ -187,8 +187,8 @@ pub mod process {
 
     #[stable(feature = "rust1", since = "1.0.0")]
     impl CommandExt for Command {
-        fn image(&mut self, executable: &Image, memory_bits: u8) -> &mut Self {
-            self.as_inner_mut().set_image(executable.0.clone(), memory_bits);
+        fn image(&mut self, executable: &Image, memory: u64) -> &mut Self {
+            self.as_inner_mut().set_image(executable.0.clone(), memory);
             self
         }
 
