@@ -1774,7 +1774,8 @@ impl CrateMetadata {
                             tcx.sess
                                 .source_map()
                                 .path_mapping()
-                                .to_real_filename(&rustc_span::RealFileName::empty(), new_path),
+                                .to_real_filename(&rustc_span::RealFileName::empty(), new_path)
+                                .embedded_as(virtual_path),
                         );
                     }
                 }

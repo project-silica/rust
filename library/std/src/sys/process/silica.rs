@@ -1,17 +1,10 @@
-//! Children launched from an executable the caller prepared, or by name from
-//! a directory of programs the caller's own parent gave it to run.
-//! A private endpoint per child carries its exit and kernel fault messages.
-//! A child reaches the directories its command names and nothing else, and
-//! one started by name those of the caller: no service and no scheduling
-//! authority passes on from here.
-
 use crate::ffi::OsStr;
 use crate::num::NonZero;
 use crate::os::fd::{AsRawFd, FromRawFd};
 use crate::path::{Path, PathBuf};
 use crate::process::StdioPipes;
-use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::Arc;
+use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sys::pal::{abi, cvt_errno};
 use crate::sys::{AsInner, FromInner};
 use crate::thread::{Builder, JoinHandle};
@@ -22,8 +15,6 @@ mod portable;
 pub use portable::{Command, CommandArgs, EnvKey, ExitCode, Stdio};
 pub type ChildPipe = crate::sys::pipe::Pipe;
 
-// mlibc's NativeSpawnEx. All pointer fields borrow data only during spawn.
-// The zero defaults select the parent's scheduling context and no grants.
 #[repr(C)]
 #[derive(Default)]
 struct Spawn {
@@ -50,8 +41,6 @@ struct Spawn {
     options_len: usize,
 }
 
-// NativeSpawnEx crosses the runtime boundary by pointer. Check the LP64
-// layout at compile time, especially the fields carrying authority.
 const _: () = {
     use crate::mem::{offset_of, size_of};
     assert!(size_of::<Spawn>() == 136);
@@ -64,8 +53,6 @@ const _: () = {
     assert!(offset_of!(Spawn, options) == 120);
 };
 
-// mlibc's NativeCommand, and the NativeBytes and NativeDir in it. mlibc
-// checks every string and refuses one no program could be given.
 #[repr(C)]
 struct Bytes {
     ptr: *const u8,
@@ -85,7 +72,6 @@ struct Dir {
     access: u64,
 }
 
-/// Whether a command gets the directories of this program's, as `Start` says.
 #[derive(Copy, Clone)]
 pub enum AllDirs {
     No = 0,
@@ -118,8 +104,6 @@ const _: () = {
     assert!(offset_of!(Start, fds) == 88);
 };
 
-/// An executable loaded once. The children started from it share its code
-/// and constants, and mlibc keeps those for as long as one runs.
 #[derive(Clone)]
 pub struct Image(Arc<Prepared>);
 
@@ -127,7 +111,6 @@ struct Prepared(u64);
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        // SAFETY: the one owner of the handle.
         unsafe { __silica_sys_native_proc_prepare_free(self.0) };
     }
 }
@@ -140,7 +123,6 @@ impl Image {
     }
 
     pub fn new(executable: &[u8]) -> io::Result<Self> {
-        // SAFETY: borrowed for this call, which copies what it keeps.
         Self::loaded(|prepared| unsafe {
             __silica_sys_native_proc_load(executable.as_ptr(), executable.len(), prepared)
         })
@@ -148,18 +130,14 @@ impl Image {
 
     pub fn open(path: &Path) -> io::Result<Self> {
         let path = path.as_os_str().as_encoded_bytes();
-        // SAFETY: borrowed for this call.
         Self::loaded(|prepared| unsafe {
             __silica_sys_native_proc_open(path.as_ptr(), path.len(), prepared)
         })
     }
 
-    /// The program a command names: at that path, or by that name in the
-    /// first directory of `search` that has it.
     fn find(name: &OsStr, search: Option<&OsStr>) -> io::Result<Self> {
         let name = name.as_encoded_bytes();
         let search = search.unwrap_or_default().as_encoded_bytes();
-        // SAFETY: borrowed for this call.
         let found = Self::loaded(|prepared| unsafe {
             __silica_sys_native_proc_find(
                 name.as_ptr(),
@@ -169,7 +147,6 @@ impl Image {
                 prepared,
             )
         });
-        // This program was given no programs to run.
         found.map_err(|e| match e.raw_os_error() {
             Some(abi::ENOTSUP) => io::ErrorKind::Unsupported.into(),
             _ => e,
@@ -177,11 +154,9 @@ impl Image {
     }
 }
 
-/// A directory of the parent's a command is given.
 pub struct DirGrant {
     pub name: String,
     pub path: PathBuf,
-    /// As mlibc has it: 0 to read, 1 to change, 2 to run.
     pub access: u64,
 }
 
@@ -238,7 +213,6 @@ const EXIT: u64 = 1;
 const FAULT: u64 = 1 << 62;
 
 pub fn getpid() -> u32 {
-    // SAFETY: reads only the current process's startup information.
     unsafe { abi::__silica_sys_getpid() as u32 }
 }
 
@@ -257,7 +231,10 @@ impl Command {
         self.dirs.clear();
     }
 
-    /// The program this command names, by the `PATH` its child gets.
+    pub fn grant_network(&mut self) {
+        self.network = true;
+    }
+
     fn find_program(&self) -> io::Result<Image> {
         let changed = self.env.iter().find(|(name, _)| *name == OsStr::new("PATH"));
         let path = match changed {
@@ -267,13 +244,11 @@ impl Command {
         Image::find(&self.program, path.as_deref())
     }
 
-    /// `name=value` for every variable the child gets.
     fn environment(&self) -> io::Result<Vec<Vec<u8>>> {
         self.env
             .capture()
             .into_iter()
             .map(|(name, value)| {
-                // Joined, a name with a "=" would be another name.
                 let name = name.as_encoded_bytes();
                 if name.is_empty() || name.contains(&b'=') {
                     return Err(io::ErrorKind::InvalidInput.into());
@@ -288,9 +263,6 @@ impl Command {
         default: Stdio,
         needs_stdin: bool,
     ) -> io::Result<(Process, StdioPipes)> {
-        // No raw descriptor ever crosses the boundary. mlibc lends a frame
-        // for each pipe, and for each descriptor of this program's that the
-        // child is to use it moves the bytes.
         let stdin = if needs_stdin { &default } else { &Stdio::Null };
         let streams = [
             self.stdin.as_ref().unwrap_or(stdin),
@@ -298,7 +270,9 @@ impl Command {
             self.stderr.as_ref().unwrap_or(&default),
         ];
         let mut modes = 0;
-        let mut descriptors = [0, 1, 2, 0];
+        let names_nothing = self.image.is_none() && self.dirs.is_empty();
+        let network = self.network || names_nothing && matches!(self.all_dirs, AllDirs::No);
+        let mut descriptors = [0, 1, 2, i32::from(network)];
         for (i, stream) in streams.into_iter().enumerate() {
             match stream {
                 Stdio::MakePipe => modes |= 1 << i,
@@ -312,7 +286,6 @@ impl Command {
         let (image, mem_bits) = match &self.image {
             Some((_, 0)) => return Err(io::ErrorKind::InvalidInput.into()),
             Some((image, mem_bits)) => (image.clone(), *mem_bits),
-            // Half of what is free.
             None => (self.find_program()?, 0),
         };
         let args: Vec<_> = self.args.iter().map(|a| Bytes::of(a.as_encoded_bytes())).collect();
@@ -332,7 +305,6 @@ impl Command {
             })
             .collect();
         let cwd = self.cwd.as_ref().map(|path| Bytes::of(path.as_encoded_bytes()));
-        // IDs are local to the parent. Never reuse one on overflow.
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let next = || {
             NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -345,7 +317,6 @@ impl Command {
             id = next()?;
         }
         let endpoint = Object::new(ENDPOINT)?;
-        // SAFETY: the first three of these are read during this call.
         let needs = unsafe { __silica_sys_native_proc_needs_event(modes, descriptors.as_ptr()) };
         if needs < 0 {
             return Err(io::Error::from_raw_os_error(-needs));
@@ -375,27 +346,20 @@ impl Command {
         };
         let mut handle = 0;
         let mut fds = [-1; 3];
-        // SAFETY: mlibc borrows both records and all they point to, which
-        // outlive this call, and keeps none of it. The private endpoint and optional notification outlive the child. Both
-        // result slots are live and the descriptor array has three entries.
         cvt_errno(unsafe {
             __silica_sys_native_proc_spawn_command(&spec, &start, &mut handle, fds.as_mut_ptr())
         })?;
-        let [stdin, stdout, stderr] = fds.map(|fd| {
-            // SAFETY: mlibc transfers each nonnegative descriptor once.
-            (fd >= 0).then(|| unsafe { ChildPipe::from_raw_fd(fd) })
-        });
-        let mut process =
-            Process { id, state: State::Running(Child { handle, endpoint }) };
+        let [stdin, stdout, stderr] =
+            fds.map(|fd| (fd >= 0).then(|| unsafe { ChildPipe::from_raw_fd(fd) }));
+        let mut process = Process { id, state: State::Running(Child { handle, endpoint }) };
         if let Some(event) = event {
-            // A reader must see EOF even if nobody calls wait, including
-            // when the writer faults without closing its stream. Keep
-            // exactly one owner of exit, fault and stream notifications.
             let thread = Builder::new().no_hooks().spawn(move || {
                 process.receive(true, note)?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
             })?;
-            process =
-                Process { id, state: State::Watching(Watcher { event, thread: Some(thread) }) };
+            process = Process {
+                id,
+                state: State::Watching(Watcher { event: Arc::new(event), thread: Some(thread) }),
+            };
         }
         Ok((process, StdioPipes { stdin, stdout, stderr }))
     }
@@ -409,7 +373,6 @@ struct Object {
 impl Object {
     fn new(kind: u32) -> io::Result<Self> {
         let mut slot = 0;
-        // SAFETY: the output slot belongs to this invocation.
         let object = unsafe { __silica_sys_native_obj_new(kind, 0, &mut slot) };
         if object == 0 {
             return Err(io::ErrorKind::OutOfMemory.into());
@@ -420,7 +383,6 @@ impl Object {
 
 impl Drop for Object {
     fn drop(&mut self) {
-        // SAFETY: unique owner, after the child has been destroyed.
         unsafe { __silica_sys_native_obj_destroy(self.object) };
     }
 }
@@ -436,28 +398,33 @@ impl Child {
         if handle == 0 {
             return Ok(());
         }
-        // SAFETY: this consumes the unique runtime handle exactly once.
         cvt_errno(unsafe { __silica_sys_native_proc_destroy(handle) })
     }
 }
 
 impl Drop for Child {
     fn drop(&mut self) {
-        // An unreaped child is backed by this owner's Untyped.
         let _ = self.destroy();
     }
 }
 
 struct Watcher {
-    event: Object,
+    event: Arc<Object>,
     thread: Option<JoinHandle<io::Result<ExitStatus>>>,
+}
+
+#[derive(Clone)]
+pub struct Stopper(Arc<Object>);
+
+impl Stopper {
+    pub fn stop(&self) -> io::Result<()> {
+        cvt_errno(unsafe { __silica_sys_native_notify_signal(self.0.slot) })
+    }
 }
 
 impl Watcher {
     fn cancel(&self) -> io::Result<()> {
-        // SAFETY: the unbadged, parent-only slot is owned until join.
-        // The child can only signal data readiness on its badged grant.
-        cvt_errno(unsafe { __silica_sys_native_notify_signal(self.event.slot) })
+        Stopper(self.event.clone()).stop()
     }
 
     fn join(&mut self) -> io::Result<ExitStatus> {
@@ -490,6 +457,13 @@ pub struct Process {
 impl Process {
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    pub fn stopper(&self) -> io::Result<Stopper> {
+        match &self.state {
+            State::Watching(watcher) => Ok(Stopper(watcher.event.clone())),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
     }
 
     fn finish(&mut self, status: ExitStatus) -> io::Result<ExitStatus> {
@@ -528,8 +502,6 @@ impl Process {
         };
         loop {
             let (mut badge, mut label, mut words) = (0, 0, [0; 4]);
-            // SAFETY: the owned endpoint stays live. The receive ABI
-            // writes a badge, label and at most four message words.
             let rc = unsafe {
                 if note != 0 {
                     __silica_sys_native_proc_listen(
@@ -560,7 +532,6 @@ impl Process {
             let status = if badge == u64::from(self.id) && label == EXIT {
                 ExitStatus::Exited(words[0] as i32)
             } else if badge == (FAULT | u64::from(self.id)) {
-                // SAFETY: the message came from this child's private fault endpoint.
                 let handled = unsafe {
                     __silica_sys_native_proc_answer_peer_fault(
                         child.handle,
@@ -663,11 +634,7 @@ pub fn read_output(
     let dest = [stdout, stderr];
     loop {
         let mut ready = 0;
-        // SAFETY: both pipe descriptors and the writable poll records
-        // remain valid until the wait returns.
         cvt_errno(unsafe { abi::__silica_sys_poll(fds.as_mut_ptr(), fds.len(), -1, &mut ready) })?;
-        // Drain at most one chunk per ready stream per pass. A hangup
-        // can still have unread bytes. Only a zero-length read is EOF.
         for (i, pipe) in [&out, &err].into_iter().enumerate() {
             if fds[i].revents == 0 {
                 continue;

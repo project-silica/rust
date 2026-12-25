@@ -187,8 +187,6 @@ else
   # true for all builds. In practice it's probably a good idea to keep building
   # LLVM continuously on at least some builders to ensure it works, though.
   # (And PGO is its own can of worms).
-  # Upstream CI has no artifacts keyed by Project Silica merge commits.
-  # Build both backends from the revisions checked out for this job.
   if [ "$GITHUB_REPOSITORY" = "project-silica/rust" ]; then
     NO_DOWNLOAD_CI_LLVM=1
     RUST_CONFIGURE_ARGS="$RUST_CONFIGURE_ARGS --set llvm.download-ci-llvm=false"

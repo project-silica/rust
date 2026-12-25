@@ -36,7 +36,7 @@ pub use env::CommandResolvedEnvs;
 #[cfg(target_os = "linux")]
 pub use imp::PidFd;
 #[cfg(target_os = "silica")]
-pub use imp::Image;
+pub use imp::{Image, Stopper};
 #[cfg(target_family = "unix")]
 pub use imp::getppid;
 pub use imp::{
@@ -44,7 +44,6 @@ pub use imp::{
     getpid,
 };
 
-/// Drain both streams before waiting so a full pipe cannot stall the child.
 pub fn collect_output(
     out: Option<ChildPipe>,
     err: Option<ChildPipe>,
@@ -56,8 +55,6 @@ pub fn collect_output(
         (None, Some(err)) => err.read_to_end(&mut stderr).map(drop),
         (Some(out), Some(err)) => imp::read_output(out, &mut stdout, err, &mut stderr),
     };
-    // A Silica peer can invalidate a shared ring. Return that I/O error
-    // to the parent. Preserve the established behavior of the other ports.
     #[cfg(target_os = "silica")]
     result?;
     #[cfg(not(target_os = "silica"))]

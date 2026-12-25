@@ -1,19 +1,6 @@
-//! Native C ABI bindings to Silica's `mlibc` sysroot (`libc.a` + `__silica_sys_*`).
-//!
-//! Every capability-scoped I/O, filesystem, network, futex, clock, and entropy
-//! operation goes directly through `sysdeps/silica` (`__silica_sys_*`), sharing
-//! one unified Untyped heap (`malloc`/`free`/`realloc`/`calloc`), one thread/TLS
-//! implementation (`pthread_*`), one descriptor table, and one `environ` with C
-//! and C++ code linked into the same Silica process.
-
 #![allow(non_camel_case_types, dead_code)]
 
 use crate::ffi::{c_char, c_int, c_void};
-
-// Every value and structure here is also in the headers of Silica's C library,
-// whose build compares the two (`build-sysroot --check-abi`).
-
-// ---- Errors -----------------------------------------------------------------
 
 pub const EPERM: i32 = 18;
 pub const ENOENT: i32 = 33;
@@ -84,8 +71,6 @@ pub const EDQUOT: i32 = 17;
 pub const EBADMSG: i32 = 41;
 pub const ENOLCK: i32 = 113;
 pub const ECANCELED: i32 = 114;
-
-// ---- File, clock, and socket constants --------------------------------------
 
 pub const STDIN_FILENO: i32 = 0;
 pub const STDOUT_FILENO: i32 = 1;
@@ -168,8 +153,6 @@ pub const POLLOUT: i16 = 0x02;
 pub const POLLERR: i16 = 0x08;
 pub const POLLHUP: i16 = 0x10;
 
-// ---- ABI structs ------------------------------------------------------------
-
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SilicaStatAbi {
@@ -241,7 +224,6 @@ pub struct Linger {
     pub l_linger: i32,
 }
 
-/// Matches `struct dirent` header emitted by `__silica_sys_read_entries`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DirentHeader {
@@ -251,40 +233,31 @@ pub struct DirentHeader {
     pub d_type: u8,
 }
 
-/// Matches `mlibc` `typedef struct __mlibc_thread_data *pthread_t`.
 pub type pthread_t = *mut c_void;
 
-/// Matches `mlibc` `typedef __mlibc_uintptr pthread_key_t`.
 pub type pthread_key_t = usize;
 
-/// Matches `mlibc` `typedef struct { void *__heap_ptr; } pthread_attr_t`.
 #[repr(C)]
 pub struct pthread_attr_t {
     pub heap_ptr: *mut c_void,
 }
 
-// ---- External symbols provided by mlibc (`libc.a`) --------------------------
-
 unsafe extern "C" {
-    // Heap (unified Untyped allocator via mlibc -> __silica_sys_{malloc,free,realloc})
     pub fn malloc(size: usize) -> *mut c_void;
     pub fn calloc(nmemb: usize, size: usize) -> *mut c_void;
     pub fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
     pub fn free(ptr: *mut c_void);
     pub fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
 
-    // Process exit / abort / errno
     pub fn exit(status: c_int) -> !;
     pub fn abort() -> !;
     pub fn __errno_location() -> *mut c_int;
 
-    // Environment (shared with C/C++ in mlibc)
     pub static mut environ: *const *const c_char;
     pub fn getenv(name: *const c_char) -> *const c_char;
     pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
     pub fn unsetenv(name: *const c_char) -> c_int;
 
-    // Threads (shared with C++ std::thread & PT_TLS in mlibc)
     pub fn pthread_attr_init(attr: *mut pthread_attr_t) -> c_int;
     pub fn pthread_attr_destroy(attr: *mut pthread_attr_t) -> c_int;
     pub fn pthread_attr_setstacksize(attr: *mut pthread_attr_t, stacksize: usize) -> c_int;
@@ -304,7 +277,6 @@ unsafe extern "C" {
     pub fn pthread_getspecific(key: pthread_key_t) -> *mut c_void;
     pub fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
 
-    // Core Silica sysdeps
     pub fn __silica_sys_yield();
     pub fn __silica_sys_getpid() -> i32;
     pub fn __silica_sys_gettid() -> i32;
@@ -315,7 +287,6 @@ unsafe extern "C" {
     pub fn __silica_sys_getentropy(buf: *mut c_void, len: usize) -> i32;
     pub fn __silica_sys_num_cpus() -> u64;
 
-    // Futex
     pub fn __silica_sys_futex_wait(
         word: *const i32,
         expected: i32,
@@ -325,7 +296,6 @@ unsafe extern "C" {
     ) -> i32;
     pub fn __silica_sys_futex_wake(word: *const i32, all: i32) -> i32;
 
-    // Capability-confined filesystem and descriptors
     pub fn __silica_sys_openat(
         dirfd: i32,
         path: *const c_char,
@@ -369,6 +339,12 @@ unsafe extern "C" {
     pub fn __silica_sys_fsync(fd: i32) -> i32;
     pub fn __silica_sys_copy(from: i32, to: i32, copied: *mut u64) -> i32;
     pub fn __silica_sys_ftruncate(fd: i32, size: u64) -> i32;
+    pub fn __silica_sys_set_modified(
+        target: i32,
+        fd: i32,
+        path: *const c_char,
+        modified_ns: u64,
+    ) -> i32;
     pub fn __silica_sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> i32;
     pub fn __silica_sys_unlinkat(dirfd: i32, path: *const c_char, flags: i32) -> i32;
     pub fn __silica_sys_renameat(
@@ -383,7 +359,6 @@ unsafe extern "C" {
     pub fn __silica_sys_chdir(path: *const c_char) -> i32;
     pub fn __silica_sys_pipe(fds: *mut i32, flags: i32) -> i32;
 
-    // Capability-scoped networking and polling
     pub fn __silica_sys_socket(family: i32, ty: i32, protocol: i32, fd_out: *mut i32) -> i32;
     pub fn __silica_sys_bind(fd: i32, addr: *const c_void, addrlen: u32) -> i32;
     pub fn __silica_sys_listen(fd: i32, backlog: i32) -> i32;

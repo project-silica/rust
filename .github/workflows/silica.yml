@@ -11,14 +11,13 @@ jobs:
     name: check / pre-merge
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Test built-in targets with the pinned bootstrap compiler
         run: |
           set -euo pipefail
           version=$(sed -n 's/^compiler_version=//p' src/stage0)
-          # A release's number names it. A beta is one of a day's.
           if [ "$version" = beta ]; then
             version=$version-$(sed -n 's/^compiler_date=//p' src/stage0)
           fi
@@ -31,3 +30,7 @@ jobs:
           for arch in amd64 aarch64 riscv64; do
             grep -Fx "test spec::tests::${arch}_projectsilica_silica ... ok" "$RUNNER_TEMP/targets"
           done
+  rules:
+    uses: project-silica/.github/.github/workflows/rules.yml@main
+    with:
+      paths: '*silica*'

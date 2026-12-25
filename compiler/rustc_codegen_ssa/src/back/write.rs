@@ -1861,8 +1861,6 @@ fn start_executing_work<B: WriteBackendMethods>(
 #[must_use]
 pub(crate) struct WorkerFatalError;
 
-/// A thread for the backend to run on, with the stack most systems give a
-/// thread that names none. Some give less.
 fn backend_thread(name: String) -> std::thread::Builder {
     let thread = std::thread::Builder::new().name(name);
     if cfg!(target_os = "silica") { thread.stack_size(2 << 20) } else { thread }

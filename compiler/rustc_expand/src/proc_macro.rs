@@ -20,8 +20,6 @@ fn exec_strategy(sess: &Session) -> impl pm::bridge::server::ExecutionStrategy +
     }
 }
 
-/// Every macro of the crate is expanded: gives back the memory of the programs
-/// that did it, if they were programs.
 pub fn expansion_is_over() {
     #[cfg(target_os = "silica")]
     pm::bridge::silica::end_idle_programs();

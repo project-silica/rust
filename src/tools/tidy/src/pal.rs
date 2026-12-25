@@ -40,7 +40,7 @@ const EXCEPTION_PATHS: &[&str] = &[
     "library/std_detect",
     "library/windows_link",
     "library/panic_abort",
-    "library/proc_macro/src/bridge", // On Silica a macro is a program of its own.
+    "library/proc_macro/src/bridge",
     "library/panic_unwind",
     "library/unwind",
     "library/rtstartup", // Not sure what to do about this. magic stuff for mingw

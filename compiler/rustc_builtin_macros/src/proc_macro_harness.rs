@@ -269,13 +269,6 @@ impl<'a> Visitor<'a> for CollectProcMacros<'a> {
 //              // ...
 //          ];
 //      }
-//
-// Where the crate is a program, the block has its entry as well:
-//
-//      #[rustc_main]
-//      fn main() {
-//          proc_macro::bridge::silica::main(_DECLS)
-//      }
 fn mk_decls(cx: &mut ExtCtxt<'_>, macros: &[ProcMacro]) -> Box<ast::Item> {
     let expn_id = cx.resolver.expansion_for_ast_pass(
         DUMMY_SP,

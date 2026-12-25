@@ -28,7 +28,6 @@ pub fn args() -> Args {
         }
         let cstr = unsafe { CStr::from_ptr(ptr) };
         let bytes = cstr.to_bytes().to_vec();
-        // SAFETY: Silica OsString uses raw bytes encoding (`sys/os_str/bytes.rs`).
         vec.push(unsafe { OsString::from_encoded_bytes_unchecked(bytes) });
     }
     Args::new(vec)

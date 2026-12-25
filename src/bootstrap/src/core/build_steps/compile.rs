@@ -1437,8 +1437,6 @@ fn rustc_llvm_env(builder: &Builder<'_>, cargo: &mut Cargo, target: TargetSelect
         cargo.env("LLVM_OFFLOAD", "1");
     }
 
-    // `rustc_llvm` executes this, so it has to run here: the host's, which describes this target's
-    // LLVM by the names of the two, or the one the configuration says does.
     let llvm_config = match builder.config.target_config.get(&target) {
         Some(Target { llvm_config: Some(config), .. }) => config.clone(),
         _ => builder.host_llvm_config(),
@@ -2762,10 +2760,7 @@ pub fn run_cargo(
 
     // Ok now we need to actually find all the files listed in `toplevel`. We've
     // got a list of prefix/extensions and we need to find the file in the
-    // `build` folder that each one was made from. Builds with other flags leave
-    // files of the same name and often the same length there, and Cargo does not
-    // rewrite one that is still fresh, so the newest may be another build's:
-    // only the contents tell them apart.
+    // `build` folder that each one was made from.
     //
     // Cargo's build folder is structured as `build/<pkg>/<hash>/out/<artifacts>` so
     // we need to traverse multiple directory layers to get to actual files.

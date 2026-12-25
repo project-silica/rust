@@ -8,9 +8,9 @@ use crate::sys::fd::FileDesc;
 pub use crate::sys::fs::common::{Dir, remove_dir_all};
 use crate::sys::helpers::run_path_with_cstr;
 use crate::sys::pal::{abi, cvt_errno, unsupported};
-use crate::sys::time::SystemTime;
+use crate::sys::time::{SystemTime, UNIX_EPOCH};
 use crate::sys::{AsInner, FromInner, IntoInner};
-use crate::{env, fmt, fs};
+use crate::{env, fmt, fs, ptr};
 
 #[derive(Debug)]
 pub struct File(FileDesc);
@@ -88,7 +88,10 @@ pub struct FilePermissions {
 }
 
 #[derive(Copy, Clone, Debug, Default)]
-pub struct FileTimes {}
+pub struct FileTimes {
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct FileType {
@@ -190,8 +193,25 @@ impl FilePermissions {
 }
 
 impl FileTimes {
-    pub fn set_accessed(&mut self, _t: SystemTime) {}
-    pub fn set_modified(&mut self, _t: SystemTime) {}
+    pub fn set_accessed(&mut self, t: SystemTime) {
+        self.accessed = Some(t);
+    }
+
+    pub fn set_modified(&mut self, t: SystemTime) {
+        self.modified = Some(t);
+    }
+
+    fn set_on(&self, set: impl FnOnce(u64) -> i32) -> io::Result<()> {
+        let Some(modified) = self.modified else {
+            return if self.accessed.is_some() { unsupported() } else { Ok(()) };
+        };
+        let since = modified.sub_time(&UNIX_EPOCH).ok();
+        let nanos = since.and_then(|since| u64::try_from(since.as_nanos()).ok());
+        cvt_errno(set(nanos.ok_or(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "a file's time is from 1970 to 2554",
+        ))?))
+    }
 }
 
 impl FileType {
@@ -506,8 +526,10 @@ impl File {
         unsupported()
     }
 
-    pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
-        unsupported()
+    pub fn set_times(&self, times: FileTimes) -> io::Result<()> {
+        times.set_on(|at| unsafe {
+            abi::__silica_sys_set_modified(abi::STAT_TARGET_FD, self.raw_fd(), ptr::null(), at)
+        })
     }
 }
 
@@ -548,7 +570,6 @@ impl Iterator for ReadDir {
                 if raw == b"." || raw == b".." {
                     continue;
                 }
-                // SAFETY: Silica OsString uses raw bytes encoding.
                 let name = unsafe { OsString::from_encoded_bytes_unchecked(raw.to_vec()) };
                 return Some(Ok(DirEntry { root: Arc::clone(&self.root), name, d_type }));
             }
@@ -660,12 +681,16 @@ pub fn set_perm_nofollow(_p: &Path, _perm: FilePermissions) -> io::Result<()> {
     unsupported()
 }
 
-pub fn set_times(_p: &Path, _times: FileTimes) -> io::Result<()> {
-    unsupported()
+pub fn set_times(p: &Path, times: FileTimes) -> io::Result<()> {
+    run_path_with_cstr(p, &|cpath| {
+        times.set_on(|at| unsafe {
+            abi::__silica_sys_set_modified(abi::STAT_TARGET_PATH, -1, cpath.as_ptr(), at)
+        })
+    })
 }
 
-pub fn set_times_nofollow(_p: &Path, _times: FileTimes) -> io::Result<()> {
-    unsupported()
+pub fn set_times_nofollow(p: &Path, times: FileTimes) -> io::Result<()> {
+    set_times(p, times)
 }
 
 pub fn rmdir(p: &Path) -> io::Result<()> {
@@ -703,7 +728,6 @@ pub fn lstat(p: &Path) -> io::Result<FileAttr> {
 }
 
 pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
-    // Verify the path actually exists under the process's capability namespace first.
     let _ = stat(p)?;
     let base = if p.is_absolute() { p.to_path_buf() } else { env::current_dir()?.join(p) };
     let mut parts: Vec<&OsStr> = Vec::new();
@@ -724,7 +748,6 @@ pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
     for part in parts {
         out.push(part);
     }
-    // Verify normalized path is still reachable within capability bounds.
     let _ = stat(&out)?;
     Ok(out)
 }

@@ -89,7 +89,6 @@ impl Pipe {
                 &mut n,
             )
         })?;
-        // SAFETY: kernel/sysdeps initialized `n` bytes in `buf.as_mut()`.
         unsafe {
             buf.advance(n as usize);
         }

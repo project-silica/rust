@@ -33,8 +33,6 @@ pub fn futex_wake(futex: &Atomic<u32>) -> bool {
     unsafe {
         abi::__silica_sys_futex_wake(futex.as_ptr().cast::<i32>(), 0);
     }
-    // `__silica_sys_futex_wake` does not report a wake count; returning `false`
-    // is conservatively sound for `RwLock::wake_writer` (matches Fuchsia/FreeBSD).
     false
 }
 
